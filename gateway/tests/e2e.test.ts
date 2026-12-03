@@ -26,7 +26,10 @@ const attestor = new Attestor('http://attest', (async (_: string, init: any) => 
 }) as any);
 const registered = new Set<string>();
 const seeded = new Map<string, string>();
-const hub = new Hub({ attestor, fingerprints: new Map([[MODEL, makeFingerprint(MODEL, 'qwen-real', 8)]]),
+const FIRST_HOST = 'amazon/first-host-test';
+const unseeded = makeFingerprint(FIRST_HOST, 'unused', 8);
+unseeded.probes = unseeded.probes.map(p => ({ ...p, positions: [] }));
+const hub = new Hub({ attestor, fingerprints: new Map([[MODEL, makeFingerprint(MODEL, 'qwen-real', 8)], [FIRST_HOST, unseeded]]),
   isRegistered: h => registered.size === 0 || registered.has(h),
   events: { check: (h, k, ok, m, d) => epochs.recordCheck(h, k, ok, m, d) }, attestationTtlMs: 3_600_000, requestTimeoutMs: 1500, openTier: true,
   seedReference: async (m, h, k) => { const key = m + '|' + h; if (seeded.has(key)) return false; seeded.set(key, k); return true; } });
@@ -66,6 +69,16 @@ test('honest attested miner is admitted after the token-spread test', async () =
   expect(verdict.results[MODEL].pass).toBe(true);
   expect((await (await fetch(base + '/internal/v1/models', { headers: { authorization: `Bearer ${INTERNAL}` } })).json()).data.map((m: any) => m.id)).toEqual([MODEL]);
 });
+test('a model shipped without a reference: the first host becomes it, later hosts must match', async () => {
+  const first = await join_({ ...honest, seed: 'ergo-real', gpu: 'b300' }, [FIRST_HOST]);
+  expect(first.verdict.type).toBe('admit');
+  expect(seeded.get(FIRST_HOST + '|b300')).toBeDefined();
+  expect(hub['o'].fingerprints.get(FIRST_HOST)!.probes[0].positions.length).toBe(8);
+  expect((await join_({ ...honest, seed: 'other-weights', gpu: 'b300' }, [FIRST_HOST])).verdict.type).toBe('deny');
+  expect((await join_({ ...honest, seed: 'ergo-real', gpu: 'b300' }, [FIRST_HOST])).verdict.type).toBe('admit');
+  seeded.delete(FIRST_HOST + '|b300');
+});
+
 test('miner running different weights is refused', async () => {
   const { verdict } = await join_({ ...honest, seed: 'qwen-cheap' });
   expect(verdict).toMatchObject({ type: 'deny', reason: 'no_verified_models' });

@@ -70,6 +70,17 @@ export const gpuType = (hardware: string) => {
 export const MAX_SEEDED_PER_GPU = 3;
 export const referenceCount = (fp: Fingerprint, hardware: string) =>
   [fp.hardware, ...(fp.variants ?? []).map(v => v.hardware)].filter(h => h !== undefined && gpuType(h) === gpuType(hardware)).length;
+/** A fingerprint shipped with prompts but no positions: the first host that passes the sanity checks
+ *  becomes the primary reference (see Hub.adoptFirstHost). Revoke it by deleting its subnet_references row
+ *  and restarting the gateway. */
+export const awaitingFirstHost = (fp: Fingerprint) => fp.probes.length > 0 && fp.probes.every(p => p.positions.length === 0);
+/** Every probe produced at least `max_tokens` positions, each with 5+ alternatives: a real logprob stream. */
+export const usableAsReference = (fp: Fingerprint, observed: Map<string, Position[]>) =>
+  fp.probes.every(p => { const got = observed.get(p.id) ?? []; return got.length >= fp.max_tokens && got.every(x => x.top.length >= 5); });
+/** Turn a first-host capture into the primary reference (in place, so every holder of `fp` sees it). */
+export function adoptPrimary(fp: Fingerprint, ref: Fingerprint) {
+  fp.probes = ref.probes; fp.hardware = ref.hardware; fp.thresholds = seededThresholds(fp.thresholds);
+}
 export const hasReference = (fp: Fingerprint, hardware: string) => referenceCount(fp, hardware) > 0;
 
 /** Score against every reference for the model; the first that passes wins, else the closest failure. */
