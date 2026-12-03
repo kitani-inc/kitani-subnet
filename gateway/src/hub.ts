@@ -154,7 +154,7 @@ export class Hub {
       results[model] = score;
       slot.verified = score.pass;
       await this.o.events.check(s.hello!.hotkey, 'admission', score.pass, model, score.reason);
-      logScore('admission', s.hello!.hotkey, model, score);
+      logScore('admission', `${s.hello!.hotkey} gpu=${s.hello!.gpu_class ?? '-'}`, model, score);
     }
     if ((s.state as Session['state']) === 'closed') return;  // socket may close during probes
     const admitted = [...s.models].filter(([, m]) => m.verified).map(([id]) => id);
