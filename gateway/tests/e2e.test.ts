@@ -462,6 +462,16 @@ test('the first close-enough miner of a GPU class seeds its reference; a wrong m
   expect([...seeded.keys()].some(k => k.includes('blackwell'))).toBe(false);   // stored under the chip name only
 });
 
+test('every miner gets at least the minimum share, even next to a much larger one', async () => {
+  const big = await join_({ seed: 'qwen-real', tier: 'open', slots: 200 }), small = await join_({ seed: 'qwen-real', tier: 'open', slots: 1 });
+  const rnd = (hub as any).o.random; let i = 0; (hub as any).o.random = () => (i++ % 1000) / 1000;
+  const counts = new Map<string, number>();
+  for (let k = 0; k < 1000; k++) { const h = hub.pick(MODEL, OPEN)!; counts.set(h, (counts.get(h) ?? 0) + 1); }
+  (hub as any).o.random = rnd;
+  expect(counts.get(small.m.hotkey) ?? 0).toBeGreaterThanOrEqual(30);
+  expect(counts.get(big.m.hotkey) ?? 0).toBeGreaterThan(900);
+});
+
 test('requests are spread over miners in proportion to free capacity', async () => {
   const a = await join_({ seed: 'qwen-real', tier: 'open' }), b = await join_({ seed: 'qwen-real', tier: 'open' });
   const counts = new Map<string, number>();

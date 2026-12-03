@@ -12,6 +12,8 @@ function logScore(when: string, hotkey: string, model: string, r: Score | { pass
 /** Anything that can carry text frames to one miner (a Bun ServerWebSocket in production). */
 export interface Socket { send(data: string): unknown; close(code?: number, reason?: string): unknown }
 
+/** Share of a model's traffic each available miner gets at minimum, whatever its declared capacity. */
+export const MIN_SHARE = 0.03;
 export type CheckKind = 'liveness' | 'admission' | 'verify' | 'attest' | 'spot' | 'verifier';
 export interface Events {
   check(hotkey: string, kind: CheckKind, ok: boolean, model?: string, detail?: string): void | Promise<void>;
@@ -275,7 +277,9 @@ export class Hub {
   }
 
   /** Pick a verified miner among the tiers the customer allows, at random in proportion to its free
-   *  capacity, so every admitted miner gets traffic and a bigger one gets more. */
+   *  capacity, so every admitted miner gets traffic and a bigger one gets more. Every miner with a free
+   *  slot is guaranteed MIN_SHARE of the model's picks, so one large declared capacity cannot starve
+   *  single-GPU miners; the rest is split by free capacity. */
   pick(model: string, tiers: ReadonlySet<Tier> = PRIVATE, exclude?: ReadonlySet<string>, allowed?: ReadonlySet<string>): string | null {
     const free: [string, number][] = [];
     for (const s of this.byHotkey.values()) {
@@ -283,8 +287,9 @@ export class Hub {
       if (s.state !== 'serving' || !m?.verified || m.holding || !tiers.has(s.tier) || exclude?.has(s.hello!.hotkey) || (allowed && !allowed.has(s.hello!.hotkey))) continue;
       if (m.max > m.active) free.push([s.hello!.hotkey, m.max - m.active]);
     }
-    let r = (this.o.random ?? Math.random)() * free.reduce((a, [, f]) => a + f, 0);
-    for (const [hotkey, f] of free) if ((r -= f) < 0) return hotkey;
+    const total = free.reduce((a, [, f]) => a + f, 0), floor = Math.min(MIN_SHARE, 1 / free.length);
+    let r = (this.o.random ?? Math.random)();
+    for (const [hotkey, f] of free) if ((r -= floor + (1 - floor * free.length) * f / total) < 0) return hotkey;
     return free.at(-1)?.[0] ?? null;
   }
 

@@ -32,6 +32,7 @@ export interface MinerBehaviour {
   seed: string;              // which "weights" it runs
   noise?: number;            // logprob jitter (different GPU numerics)
   gpu?: string;              // gpu_class reported in hello
+  slots?: number;            // max_concurrency declared per model
   dieAfter?: number;         // close socket after N customer chunks
   stall?: boolean;           // never answer serve requests
   forgeOtherStream?: boolean;// try to inject frames into a stream id it did not get
@@ -59,7 +60,7 @@ export async function connectMiner(url: string, models: string[], b: MinerBehavi
     const f = JSON.parse(String(ev.data));
     events.push(f);
     if (f.type === 'challenge') {
-      const hello = { hotkey, session_key: sessionKey, models: models.map(id => ({ id, max_concurrency: 4 })), tier: b.tier };
+      const hello = { hotkey, session_key: sessionKey, models: models.map(id => ({ id, max_concurrency: b.slots ?? 4 })), tier: b.tier };
       const signed = { ...hello, tier: b.signedTier ?? b.tier };
       ws.send(JSON.stringify({ type: 'hello', ...hello, version: 'test', ...(b.gpu ? { gpu_class: b.gpu } : {}),
         signature: u8aToHex(sr25519Sign(helloMessage(f.nonce, signed), pair)) }));
