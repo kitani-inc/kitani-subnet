@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import sys
 import logging
 import time
 
@@ -44,7 +45,7 @@ class Validator:
         result = self.subtensor.set_weights(wallet=self.wallet, netuid=self.netuid, uids=uids, weights=weights,
                                             wait_for_inclusion=True, wait_for_finalization=False)
         if not getattr(result, "success", bool(result)):
-            log.warning("set_weights failed for epoch %s: %s", ep.epoch, getattr(result, "message", result))
+            log.warning("set_weights failed for epoch %s: %s", ep.epoch, getattr(result, "message", None) or getattr(result, "error", None) or repr(result))
             return "set_weights_failed"
         self.state.save(ep.epoch)
         log.info("epoch %s applied: %s", ep.epoch, dict(zip(uids, weights)))
@@ -65,7 +66,10 @@ def main():
     a.add_argument("--state", default="~/.kitani-validator/state.json")
     a.add_argument("--interval", type=int, default=300)
     args = a.parse_args()
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    # bittensor takes over the root logger (its own queue and filters), so give ours a handler of its own.
+    handler = logging.StreamHandler(sys.stderr)
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+    log.handlers[:] = [handler]; log.setLevel(logging.INFO); log.propagate = False
     import os
     v = Validator(bt.Subtensor(network=args.network), Wallet(name=args.wallet, hotkey=args.hotkey), args.netuid,
                   args.gateway, args.epoch_pubkey, args.owner_hotkey, State(os.path.expanduser(args.state)))
