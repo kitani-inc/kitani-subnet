@@ -1,3 +1,4 @@
+import {DatabaseZdrPolicy} from './zdr';
 import { join } from 'node:path';
 import { database } from './lib/database';
 import { loadConfig } from './config';
@@ -28,6 +29,12 @@ catch (e: any) {
   if (e?.errno !== '42501') throw e;
   try { await sql`SELECT 1 FROM subnet_served, subnet_checks, subnet_epochs, subnet_verifications LIMIT 0`; }
   catch { throw new Error('subnet tables missing and this database login cannot create them: apply gateway/schema/100-subnet.sql as the owner'); }
+}
+
+try {await sql.unsafe(await Bun.file(join(import.meta.dir,'../schema/101-subnet-zdr.sql')).text());}
+catch(e:any){
+  if(e?.errno!=='42501')throw e;
+  await sql`SELECT hotkey FROM subnet_zdr_providers LIMIT 0`;
 }
 
 const epochs = new Epochs(sql, config.epochSigningKey, config.netuid, config.epochBlocks, config.ownerHotkey);
@@ -70,7 +77,7 @@ metrics.gauge('kitani_subnet_active_streams', () => hub.stats().streams);
 const spot = new SpotChecker({ hub, store: epochs, fingerprints, rate: config.spotRate, knownAnswerRate: config.knownAnswerRate,
   reference, log: e => console.log(JSON.stringify(e)), onCaught: (miner, model) => hub.penalize(miner, model, 'spot_check_failed'),
   onOutcome: (outcome, model, tier) => metrics.inc('kitani_subnet_spot_checks_total', { outcome, model, tier }) });
-const deps = { context, hub, epochs, spot, tokenizers, metrics, metricsToken: config.metricsToken, draining: false, trustProxy: config.trustProxy, defaultTier: config.defaultTier,
+const deps = { zdrPolicy: new DatabaseZdrPolicy(sql), context, hub, epochs, spot, tokenizers, metrics, metricsToken: config.metricsToken, draining: false, trustProxy: config.trustProxy, defaultTier: config.defaultTier,
   limits: { handshakes: new RateLimiter(30, 30) }, internalKey: config.internalKey };
 const server = serve(deps, config.port);
 
