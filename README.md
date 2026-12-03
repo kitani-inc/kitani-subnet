@@ -77,3 +77,9 @@ Gateway: https://subnet.kitani.ai · Epochs: https://subnet.kitani.ai/v1/subnet/
 Owner hotkey: `5CSEvx7KDfj47iSkwQoNVaT1WWkfw3uDmJgmNZZsAMQaJpgs`.
 This is a public verification key, not a wallet or signing secret. Verify it against Kitani's
 published announcement before pinning it; do not trust a replacement key supplied in an epoch response.
+
+### Operator-approved ZDR providers
+
+Kitani admins manage no-retention provider approvals at **Admin → ZDR providers** using the provider's canonical SS58 hotkey. The shared `subnet_zdr_providers` table is installed with `gateway/schema/101-subnet-zdr.sql`. Approval is operational trust, not TEE attestation; providers must still pass normal registration and model verification.
+
+API2 sends eligible ZDR traffic only to `/internal/v1/zdr/chat/completions`. The gateway reads enabled approvals on each dispatch and retry and also permits currently verified TEE providers. It fails closed when the policy is unavailable. Revocation excludes new dispatches; it does not cancel requests already in flight. ZDR requests are never replayed to spot-check peers or reference servers. No approved capacity returns 429 for API2's existing ZDR-capable fallback. Deploy the schema and gateway before enabling this endpoint in API2.

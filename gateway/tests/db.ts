@@ -8,6 +8,6 @@ export function testDatabase() {
   return database(url);
 }
 export async function initializeTestDatabase(sql: ReturnType<typeof database>) {
-  for (const f of ['tests/api-schema.sql', 'schema/100-subnet.sql']) await sql.unsafe(await Bun.file(join(import.meta.dir, '..', f)).text());
-  await sql.unsafe('TRUNCATE models, jobs, subnet_served, subnet_checks, subnet_epochs, subnet_verifications');
+  for (const f of ['tests/api-schema.sql', 'schema/100-subnet.sql', 'schema/101-subnet-zdr.sql']) await sql.unsafe(await Bun.file(join(import.meta.dir, '..', f)).text());
+  await sql.unsafe('TRUNCATE models, jobs, subnet_served, subnet_checks, subnet_epochs, subnet_verifications, subnet_zdr_providers');
 }

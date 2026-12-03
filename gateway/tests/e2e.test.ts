@@ -7,6 +7,7 @@ import { Attestor } from '../src/attestation';
 import { Hub } from '../src/hub';
 import { Epochs } from '../src/scoring';
 import { serve, type AppDeps } from '../src/app';
+import { DatabaseZdrPolicy } from '../src/zdr';
 import { SpotChecker } from '../src/spot';
 import { toyGenerate } from './fake-miner';
 import { RateLimiter } from '../src/limits';
@@ -45,7 +46,7 @@ beforeEach(async () => {
   await initializeTestDatabase(sql);
   await sql`INSERT INTO models(id,context_length) VALUES(${MODEL},32768)`;
   deps.internalKey = INTERNAL; deps.defaultTier = undefined; context['context' as never] && (context as any).context.clear();
-  deps.spot = undefined; deps.limits = undefined; deps.metrics = undefined; deps.metricsToken = undefined; deps.draining = false;
+  deps.zdrPolicy = undefined; deps.spot = undefined; deps.limits = undefined; deps.metrics = undefined; deps.metricsToken = undefined; deps.draining = false;
   (hub as any).o.allowSameIpPeers = false;
 });
 const join_ = async (b: any, models = [MODEL]) => { const m = await connectMiner(wsUrl, models, b); miners.push(m); return { m, verdict: await m.admitted }; };
@@ -378,4 +379,38 @@ test('leaderboard: online miners, this epoch\'s traffic and the last epoch, noth
   expect(b.epoch.ends).toBeGreaterThan(b.epoch.started);
   expect(JSON.stringify(b)).not.toContain('127.0.0.1');            // no IPs
   expect(JSON.stringify(b)).not.toContain('usd');                  // no revenue
+});
+
+const zdrChat=(key=INTERNAL)=>fetch(base+'/internal/v1/zdr/chat/completions',{method:'POST',headers:{authorization:`Bearer ${key}`,'content-type':'application/json','x-kitani-job-id':'zdr_'+ ++jobSeq},body:JSON.stringify(msg)});
+test('ZDR requires approval, takes effect immediately, revokes immediately, and never implies TEE',async()=>{
+ const {m}=await join_(open);await join_(open);
+ deps.zdrPolicy=new DatabaseZdrPolicy(sql);
+ expect((await zdrChat('wrong')).status).toBe(401);
+ expect((await zdrChat()).status).toBe(429);
+ await sql`INSERT INTO subnet_zdr_providers(hotkey,label) VALUES(${m.hotkey},'Approved test provider')`;
+ let replays=0;deps.spot={maybe:()=>{replays++;}} as any;
+ const r=await zdrChat();expect(r.status).toBe(200);expect(r.headers.get('x-kitani-tier')).toBe('open');expect(r.headers.get('x-kitani-zdr')).toBe('true');await r.json();
+ await Bun.sleep(50);
+ expect(replays).toBe(0);
+ expect((await sql`SELECT hotkey FROM subnet_served`).map((x:any)=>x.hotkey)).toEqual([m.hotkey]);
+ expect(hub.teeVerified(m.hotkey)).toBe(false);
+ await sql`UPDATE subnet_zdr_providers SET enabled=false WHERE hotkey=${m.hotkey}`;
+ expect((await zdrChat()).status).toBe(429);
+ expect((await chat(msg,INTERNAL,'open')).status).toBe(200);
+});
+test('ZDR fails closed when the policy is missing or unavailable',async()=>{
+ await join_(open);expect((await zdrChat()).status).toBe(429);
+ deps.zdrPolicy={approvedHotkeys:async()=>{throw new Error('database unavailable')}};
+ expect((await zdrChat()).status).toBe(429);
+});
+test('genuinely attested miners remain eligible for ZDR without operator approval',async()=>{
+ const {m}=await join_(honest);deps.zdrPolicy=new DatabaseZdrPolicy(sql);
+ expect(hub.teeVerified(m.hotkey)).toBe(true);
+ const r=await zdrChat();expect(r.status).toBe(200);expect(r.headers.get('x-kitani-tier')).toBe('private');await r.json();
+});
+test('ZDR retries recheck approval and cannot fall through to an unapproved miner',async()=>{
+ const dying:any={...open};const {m}=await join_(dying);await join_(open);dying.dieAfter=0;
+ let reads=0;deps.zdrPolicy={approvedHotkeys:async()=>{reads++;return new Set(reads===1?[m.hotkey]:[])}};
+ expect((await zdrChat()).status).toBe(429);expect(reads).toBeGreaterThan(1);
+ expect(await sql`SELECT * FROM subnet_served`).toHaveLength(0);
 });

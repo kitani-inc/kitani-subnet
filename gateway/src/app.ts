@@ -1,3 +1,4 @@
+import type {ZdrPolicy} from './zdr';
 import type { Server, ServerWebSocket } from 'bun';
 import { validateChat, type ChatRequest } from './lib/chat';
 import { estimatePrompt, OutputCounter } from './lib/tokens';
@@ -16,6 +17,7 @@ const MAX_OUTPUT = 32_768;
 const DEFAULT_OUTPUT = 4_096;
 
 export interface AppDeps {
+  zdrPolicy?: ZdrPolicy;
   context: ContextLimits; hub: Hub; epochs: Epochs; spot?: SpotChecker;
   limits?: { handshakes: RateLimiter };
   /** Shared secret api2 presents on /internal/*; unset = no traffic is accepted. */
@@ -120,7 +122,7 @@ function sameKey(a: string, b: string) {
  * enforces their limits, reserves and settles the bill, and falls back to managed capacity on 429. The gateway
  * picks a miner, counts usage itself (miner-reported usage is ignored) and returns it for api2 to bill.
  */
-export async function chat(deps: AppDeps, request: Request): Promise<Response> {
+export async function chat(deps: AppDeps, request: Request, zdr=false): Promise<Response> {
   const started = performance.now();
   const token = request.headers.get('authorization')?.match(/^Bearer\s+(\S+)$/i)?.[1];
   if (!deps.internalKey || !token || !sameKey(token, deps.internalKey)) throw new ApiError(401, 'Unauthorized.', 'authentication_error');
@@ -129,7 +131,18 @@ export async function chat(deps: AppDeps, request: Request): Promise<Response> {
   if (!JOB_ID.test(jobId)) throw new ApiError(422, 'x-kitani-job-id is required.');
   let body: ChatRequest;
   try { body = validateChat(await request.json()); } catch (e) { if (e instanceof ApiError) throw e; throw new ApiError(422, 'Invalid JSON body.'); }
-  const tiers = tiersFor(request, deps.defaultTier);
+  const tiers = tiersFor(request, zdr?'open':deps.defaultTier);
+  const pick = async (exclude?: ReadonlySet<string>) => {
+    let allowed: Set<string>|undefined;
+    if(zdr){
+      // Missing policy/database errors fail closed before sending any prompt.
+      if(!deps.zdrPolicy)throw unavailable('ZDR routing is unavailable.');
+      try {allowed=new Set(await deps.zdrPolicy.approvedHotkeys());}
+      catch {throw unavailable('ZDR approvals are unavailable.');}
+      for(const hotkey of deps.hub.hotkeys())if(deps.hub.teeVerified(hotkey))allowed.add(hotkey);
+    }
+    return deps.hub.pick(body.model,tiers,exclude,allowed);
+  };
   if (!deps.hub.models(tiers).includes(body.model)) throw unavailable(`No subnet miner serves ${body.model}.`);
   if (Number(body.n ?? 1) !== 1) throw new ApiError(422, 'n must be 1.');
   const explicit = body.max_tokens !== undefined || body.max_completion_tokens !== undefined;
@@ -137,8 +150,8 @@ export async function chat(deps: AppDeps, request: Request): Promise<Response> {
   const inputTokens = estimatePrompt(body);
   try { maxOutput = await deps.context.checkContext(body.model, inputTokens, maxOutput, explicit); }
   catch { throw unavailable('Request does not fit the subnet context window.'); }
-  const picked = deps.hub.pick(body.model, tiers);
-  if (!picked) throw unavailable('No subnet miner is free.');
+  const picked = await pick();
+  if (!picked) throw unavailable(zdr?'No approved ZDR subnet miner is free.':'No subnet miner is free.');
 
   const wantLogprobs = body.logprobs === true ? Math.min(Math.max(Number(body.top_logprobs ?? 0), 0), 20) : null;
   const upstream = minerRequest(body, maxOutput, Math.max(5, wantLogprobs ?? 0));
@@ -159,7 +172,7 @@ export async function chat(deps: AppDeps, request: Request): Promise<Response> {
       first = await iterator.next(); served = true; break;
     } catch {
       deps.metrics?.inc('kitani_subnet_miner_failures_total', { tier: deps.hub.tierOf(hotkey) ?? 'gone' });
-      hotkey = deps.hub.pick(body.model, tiers, tried);
+      hotkey = await pick(tried);
     }
   }
   if (!served || !hotkey) throw unavailable('Subnet miners did not respond.');
@@ -178,7 +191,8 @@ export async function chat(deps: AppDeps, request: Request): Promise<Response> {
       deps.metrics?.inc('kitani_subnet_missing_logprobs_total', { tier });
       await deps.epochs.recordCheck(minerHotkey, 'spot', false, body.model, 'missing_logprobs').catch(e => console.error('record check', e));
       deps.hub.penalize(minerHotkey, body.model, 'missing_logprobs');
-    } else deps.spot?.maybe(body.model, upstream, minerHotkey, tier, positions);
+    } else if(!zdr) deps.spot?.maybe(body.model, upstream, minerHotkey, tier, positions);
+    // ZDR conversations are never retained for or replayed to spot verifiers/reference workers.
     deps.metrics?.inc('kitani_subnet_completion_tokens_total', { tier }, completion);
     return { prompt_tokens: inputTokens, completion_tokens: completion, total_tokens: inputTokens + completion };
   })();
@@ -186,7 +200,7 @@ export async function chat(deps: AppDeps, request: Request): Promise<Response> {
     if (!first.done) yield first.value;
     while (true) { const n = await iterator.next(); if (n.done) return; yield n.value; }
   };
-  const headers = { 'x-kitani-job': jobId, 'x-kitani-tier': tier };
+  const headers = { 'x-kitani-job': jobId, 'x-kitani-tier': tier, ...(zdr?{'x-kitani-zdr':'true'}:{}) };
 
   if (body.stream) {
     const stream = new ReadableStream<Uint8Array>({
@@ -298,6 +312,7 @@ export function serve(deps: AppDeps, port: number) {
         if (url.pathname === '/v1/subnet/leaderboard' && request.method === 'GET')
           return Response.json(await leaderboard(deps), { headers: { 'cache-control': 'public, max-age=30' } });
         // Customers use api.kitani.ai; only api2 calls this, with the internal key.
+        if (url.pathname === '/internal/v1/zdr/chat/completions' && request.method === 'POST') return await chat(deps, request, true);
         if (url.pathname === '/internal/v1/chat/completions' && request.method === 'POST') return await chat(deps, request);
         if (url.pathname === '/internal/v1/models' && request.method === 'GET') {
           const token = request.headers.get('authorization')?.match(/^Bearer\s+(\S+)$/i)?.[1];
@@ -317,7 +332,7 @@ export function serve(deps: AppDeps, port: number) {
     maxRequestBodySize: 16 * 1024 * 1024,
     async fetch(request: Request, server: Server<{ ip: string }>) {
       const response = await respond(request, server);
-      if (response && new URL(request.url).pathname === '/internal/v1/chat/completions')
+      if (response && ['/internal/v1/chat/completions','/internal/v1/zdr/chat/completions'].includes(new URL(request.url).pathname))
         deps.metrics?.inc('kitani_subnet_requests_total', { status: String(response.status) });
       return response;
     },
