@@ -31,7 +31,7 @@ token-spread test and spot checks.
 | Model id (`--served-model-name`) | Hugging Face repo @ revision | Notes |
 |---|---|---|
 | `z-ai/glm-5.3-flash-uncensored` | `dealignai/GLM-5.3-Flash-UNCENSORED-NVFP4` @ `745aac2ff0f10acf961f396df3f9418598aa7327` | NVFP4 (Blackwell). `--reasoning-parser glm45 --tool-call-parser glm47` |
-| `qwen/qwen3.8-27b-uncensored` | `orcarouter/Qwen3.8-27B-Uncensored-NVFP4` @ `8d4383a4105f9a53adae560fd34c3afca9fb84ac` | NVFP4 + FP8. `--reasoning-parser qwen3 --tool-call-parser qwen3_coder --limit-mm-per-prompt '{"image":0,"video":0}'` (vLLM 0.27.1 does not start without the last flag) |
+| `qwen/qwen3.8-27b-uncensored` | `orcarouter/Qwen3.8-27B-Uncensored-NVFP4` @ `8d4383a4105f9a53adae560fd34c3afca9fb84ac` | NVFP4 + FP8. Run with the reference config [`configs/qwen3.8-27b-uncensored.yaml`](https://github.com/kitani-inc/kitani-subnet-miner/blob/main/configs/qwen3.8-27b-uncensored.yaml) and transformers 5.15.0: it sets `enable_thinking: false` and the YaRN `hf-overrides`, without which the model test fails |
 
 ```bash
 pip install vllm==0.27.1
