@@ -177,6 +177,18 @@ test('reverification removes a miner that swaps weights after admission', async 
   expect(m.events.some((e: any) => e.type === 'deny' && e.reason === 'verification_failed')).toBe(true);
 });
 
+test('a re-check that fails under load is retried idle and keeps an honest miner', async () => {
+  const b: any = { ...honest };
+  const { m } = await join_(b);
+  b.seed = 'qwen-cheap';                                           // numerics off while "batched"...
+  const log = console.log; let busy = false;
+  console.log = (...a: unknown[]) => { if (String(a[0]).includes('recheck-busy')) { busy = true; b.seed = 'qwen-real'; } else log(...a); };
+  try { await hub.reverify(m.hotkey); } finally { console.log = log; } // ...fine once idle
+  expect(busy).toBe(true);
+  expect(hub.models()).toEqual(['openai/gpt-oss-20b']);
+  expect(m.events.some((e: any) => e.type === 'deny')).toBe(false);
+});
+
 const open = { seed: 'qwen-real', tier: 'open' as const };
 test('open-tier miner joins without a TEE; it serves when the gateway default or api2 allows open', async () => {
   const { m, verdict } = await join_(open);

@@ -27,6 +27,9 @@ export interface HubOptions {
   /** Tests only: allow verifiers on the same IP as the miner they check (everything is localhost). */
   allowSameIpPeers?: boolean;
   requestTimeoutMs?: number;
+  /** A failed re-check is retried with the model idle (no new traffic routed to it) for up to this
+   *  long, because batching shifts NVFP4 numerics enough to fail an honest miner under load. */
+  recheckIdleWaitMs?: number;
   now?: () => number;
 }
 
@@ -51,7 +54,7 @@ interface Session {
   socket: Socket; nonce: string; state: 'challenged' | 'attesting' | 'verifying' | 'serving' | 'closed';
   ip: string; tier: Tier;
   hello?: Hello; attestedAt?: number; verdict?: Verdict; servingSince?: number;
-  models: Map<string, { max: number; active: number; verified: boolean }>;
+  models: Map<string, { max: number; active: number; verified: boolean; holding?: boolean }>;
 }
 
 /**
@@ -163,17 +166,34 @@ export class Hub {
       catch (e) { return { top1: 0, overlap: 0, distance: Infinity, compared: 0, pass: false, reason: 'probe_failed:' + (e as Error).message }; }
       observed.set(probe.id, positionsFromChunks(chunks));
     }
-    return scoreAny(fp, observed);
+    const score = scoreAny(fp, observed);
+    if (!score.pass && fp.probes.length) {
+      // First tokens only (never the prompt): enough to tell GPU noise from a template or reasoning mismatch.
+      const p = fp.probes[0], got = observed.get(p.id) ?? [];
+      console.log(`miner verify tokens hotkey=${s.hello?.hotkey ?? '-'} model=${fp.model} expected=${JSON.stringify(p.positions.slice(0, 6).map(x => x.token))} got=${JSON.stringify(got.slice(0, 6).map(x => x.token))}`);
+    }
+    return score;
   }
 
-  /** Re-verify a serving miner's models (called periodically). Failing a model removes it. */
+  /** Re-verify a serving miner's models (called periodically). A failure under load is retried once
+   *  with the model idle; only a failure on an idle miner removes the model. */
   async reverify(hotkey: string) {
     const s = this.byHotkey.get(hotkey);
     if (!s || s.state !== 'serving') return;
     for (const [model, slot] of s.models) {
       if (!slot.verified) continue;
       const fp = this.o.fingerprints.get(model)!;
-      const score = await this.verify(s, fp);
+      let score = await this.verify(s, fp);
+      if (!score.pass && (s.state as Session['state']) === 'serving') {
+        logScore('recheck-busy', hotkey, model, score);
+        slot.holding = true;                       // stop routing new requests to this model
+        try {
+          const until = this.now() + (this.o.recheckIdleWaitMs ?? 120_000);
+          while (slot.active > 0 && this.now() < until && (s.state as Session['state']) === 'serving') await Bun.sleep(250);
+          if ((s.state as Session['state']) !== 'serving') return;
+          score = await this.verify(s, fp);
+        } finally { slot.holding = false; }
+      }
       await this.o.events.check(hotkey, 'verify', score.pass, model, score.reason);
       if (!score.pass) { slot.verified = false; logScore('recheck', hotkey, model, score); }
     }
@@ -215,7 +235,7 @@ export class Hub {
     let best: Session | null = null, free = 0;
     for (const s of this.byHotkey.values()) {
       const m = s.models.get(model);
-      if (s.state !== 'serving' || !m?.verified || !tiers.has(s.tier) || exclude?.has(s.hello!.hotkey) || (allowed && !allowed.has(s.hello!.hotkey))) continue;
+      if (s.state !== 'serving' || !m?.verified || m.holding || !tiers.has(s.tier) || exclude?.has(s.hello!.hotkey) || (allowed && !allowed.has(s.hello!.hotkey))) continue;
       const f = m.max - m.active;
       if (f > free || (f === free && f > 0 && best?.tier === 'open' && s.tier === 'private')) { free = f; best = s; }
     }
