@@ -7,13 +7,19 @@
 		not remote_ip {$API_HOST_IP}
 	}
 	respond @internal_denied 404
-	@other not path / /leaderboard /health /v1/subnet/miner /v1/subnet/epochs/latest /v1/subnet/leaderboard /internal/*
+	@other not path / /leaderboard /services.json /health /v1/subnet/miner /v1/subnet/epochs/latest /v1/subnet/leaderboard /internal/*
 	respond @other `{"error":{"message":"Not found. The Kitani API is at https://api.kitani.ai/v1","type":"not_found"}}` 404
 	# Minimal landing page; everything else is the gateway.
 	@site path / /leaderboard
 	handle @site {
 		root * /srv/site
 		rewrite * /index.html
+		file_server
+	}
+	# Debot Store listing (registered on chain with set_service).
+	handle /services.json {
+		root * /srv/site
+		header Access-Control-Allow-Origin *
 		file_server
 	}
 	reverse_proxy gateway:8090 {
