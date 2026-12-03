@@ -112,6 +112,13 @@ test('verification work earns 5%; a lying verifier or a caught miner is gated', 
   expect(w.C).toBeUndefined(); expect(w.D).toBeUndefined();
   expect(w.A).toBeCloseTo(0.15 + 0.325 + 0.05); expect(w.B).toBeCloseTo(0.15 + 0.325);
 });
+test('a failed admission test does not gate the epoch; a failed re-check does', () => {
+  const live = (h: string) => ({ hotkey: h, kind: 'liveness', ok: true });
+  const { stats } = computeWeights([live('A'), { hotkey: 'A', kind: 'admission', ok: false }, live('B'), { hotkey: 'B', kind: 'verify', ok: false }],
+    [{ hotkey: 'A', usd: 1 }, { hotkey: 'B', usd: 1 }], 'OWNER');
+  expect(stats.A.gated).toBe(false);
+  expect(stats.B.gated).toBe(true);
+});
 test('no qualifying miner burns to owner; served without liveness is gated', () => {
   expect(computeWeights([], [], 'OWNER').weights).toEqual([{ hotkey: 'OWNER', weight: 1 }]);
   expect(computeWeights([], [{ hotkey: 'X', usd: 5 }], 'OWNER').weights).toEqual([{ hotkey: 'OWNER', weight: 1 }]);

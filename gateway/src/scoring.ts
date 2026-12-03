@@ -20,7 +20,7 @@ export interface EpochResult {
 
 /**
  * score = gate * (0.30 * uptime_share + 0.65 * served_share + 0.05 * verification_share)
- * gate is 0 if, in the epoch, the miner failed attestation, model verification, a confirmed spot check,
+ * gate is 0 if, in the epoch, the miner failed attestation, a model re-check (not the admission test), a confirmed spot check,
  * or was caught lying as a verifier; or never passed liveness.
  * Only settled, paid USD counts toward served. No qualifying miner: all weight to the owner hotkey.
  */
@@ -34,7 +34,8 @@ export function computeWeights(
   const live = new Map<string, [number, number]>();
   for (const c of checks) {
     stats[c.hotkey] ??= { uptime: 0, usd: 0, gated: false };
-    if (c.kind !== 'liveness' && !c.ok) stats[c.hotkey].gated = true;
+    // A failed admission test only keeps the model out (the miner is never routed it); it does not gate the epoch.
+    if (c.kind !== 'liveness' && c.kind !== 'admission' && !c.ok) stats[c.hotkey].gated = true;
     if (c.kind === 'liveness') { const v = live.get(c.hotkey) ?? [0, 0]; v[1]++; if (c.ok) v[0]++; live.set(c.hotkey, v); }
   }
   for (const s of served) { stats[s.hotkey] ??= { uptime: 0, usd: 0, gated: false }; stats[s.hotkey].usd += s.usd; }
@@ -62,7 +63,9 @@ export class Epochs {
   get publicKey() { return this.signer.publicHex; }
   current() { return epochOf(this.now(), this.epochBlocks); }
 
+  /** Admission tests are stored as kind 'verify' with detail 'admission:...' (the table's kind constraint is fixed). */
   async recordCheck(hotkey: string, kind: string, ok: boolean, model?: string, detail?: string) {
+    if (kind === 'admission') { kind = 'verify'; detail = 'admission:' + (detail ?? (ok ? 'pass' : 'fail')); }
     await this.sql`INSERT INTO subnet_checks(hotkey,epoch,kind,model,ok,detail)
       VALUES(${hotkey},${this.current()},${kind},${model ?? null},${ok},${detail?.slice(0, 500) ?? null})`;
   }
@@ -91,7 +94,8 @@ export class Epochs {
     if (epoch >= this.current()) throw new Error('epoch_not_finished');
     const [existing] = await this.sql`SELECT payload,signature FROM subnet_epochs WHERE epoch=${epoch}`;
     if (existing) return { payload: existing.payload as string, signature: existing.signature as string };
-    const checks = await this.sql`SELECT hotkey,kind,ok FROM subnet_checks WHERE epoch=${epoch}`;
+    const checks = await this.sql`SELECT hotkey,CASE WHEN detail LIKE 'admission:%' THEN 'admission' ELSE kind END AS kind,ok
+      FROM subnet_checks WHERE epoch=${epoch}`;
     // Paid USD per miner = api2's final charge for each job it served; unsettled or failed jobs count 0.
     const served = (await this.sql`SELECT s.hotkey,COALESCE(SUM(j.charged_cost_usd),0)::float8 AS usd FROM subnet_served s
       LEFT JOIN jobs j ON j.id=s.job_id AND j.status='completed' WHERE s.epoch=${epoch} GROUP BY s.hotkey`)

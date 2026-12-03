@@ -12,7 +12,7 @@ function logScore(when: string, hotkey: string, model: string, r: Score | { pass
 /** Anything that can carry text frames to one miner (a Bun ServerWebSocket in production). */
 export interface Socket { send(data: string): unknown; close(code?: number, reason?: string): unknown }
 
-export type CheckKind = 'liveness' | 'verify' | 'attest' | 'spot' | 'verifier';
+export type CheckKind = 'liveness' | 'admission' | 'verify' | 'attest' | 'spot' | 'verifier';
 export interface Events {
   check(hotkey: string, kind: CheckKind, ok: boolean, model?: string, detail?: string): void | Promise<void>;
 }
@@ -153,7 +153,7 @@ export class Hub {
       delete score.observed;
       results[model] = score;
       slot.verified = score.pass;
-      await this.o.events.check(s.hello!.hotkey, 'verify', score.pass, model, score.reason);
+      await this.o.events.check(s.hello!.hotkey, 'admission', score.pass, model, score.reason);
       logScore('admission', s.hello!.hotkey, model, score);
     }
     if ((s.state as Session['state']) === 'closed') return;  // socket may close during probes

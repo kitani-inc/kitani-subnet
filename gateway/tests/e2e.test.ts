@@ -70,7 +70,7 @@ test('miner running different weights is refused', async () => {
   const { verdict } = await join_({ ...honest, seed: 'qwen-cheap' });
   expect(verdict).toMatchObject({ type: 'deny', reason: 'no_verified_models' });
   const [c] = await sql`SELECT ok,detail FROM subnet_checks WHERE kind='verify'`;
-  expect(c).toMatchObject({ ok: false, detail: 'spread_mismatch' });
+  expect(c).toMatchObject({ ok: false, detail: 'admission:spread_mismatch' });
 });
 test('bad or replayed attestation is refused', async () => {
   expect((await join_({ ...honest, attestation: () => ({ tdx_quote: 'ab'.repeat(40) }) })).verdict.reason).toStartWith('attestation_failed');
