@@ -78,7 +78,7 @@ export class Epochs {
   // SpotStore: spot-check verifiers must be long-running with a clean record.
   async eligible(hotkey: string, minAgeMs = 7 * 86_400_000, lookbackMs = 30 * 86_400_000) {
     const [row] = await this.sql`SELECT MIN(created_at) AS first_seen,
-        COUNT(*) FILTER (WHERE NOT ok AND kind <> 'liveness' AND created_at > ${new Date(this.now() - lookbackMs)})::int AS failures
+        COUNT(*) FILTER (WHERE NOT ok AND kind <> 'liveness' AND COALESCE(detail,'') NOT LIKE 'admission:%' AND created_at > ${new Date(this.now() - lookbackMs)})::int AS failures
       FROM subnet_checks WHERE hotkey=${hotkey}`;
     return !!row?.first_seen && new Date(row.first_seen).getTime() <= this.now() - minAgeMs && Number(row.failures) === 0;
   }

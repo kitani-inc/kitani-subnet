@@ -278,15 +278,17 @@ test('a miner flooding a stream is cut off at the stream limit', async () => {
   expect((text.match(/"content":"x"/g) ?? []).length).toBeLessThanOrEqual(76);
   expect(text).toContain('data: [DONE]');
 });
-test('verifier eligibility: 7 days of history and no failures in 30 days', async () => {
+test('verifier eligibility: 7 days of history and no failures in 30 days; failed admission attempts do not count', async () => {
   const at = (days: number) => new Date(clock - days * 86_400_000);
   await sql`INSERT INTO subnet_checks(hotkey,epoch,kind,ok,created_at) VALUES
     ('OLD',1,'liveness',true,${at(10)}), ('NEW',1,'liveness',true,${at(2)}),
     ('FLAGGED',1,'liveness',true,${at(40)}), ('FLAGGED',1,'spot',false,${at(5)}),
     ('REFORMED',1,'liveness',true,${at(60)}), ('REFORMED',1,'verifier',false,${at(45)}),
-    ('FLAKY',1,'liveness',true,${at(20)}), ('FLAKY',1,'liveness',false,${at(1)})`;
-  const got = Object.fromEntries(await Promise.all(['OLD', 'NEW', 'FLAGGED', 'REFORMED', 'FLAKY', 'NEVER'].map(async h => [h, await epochs.eligible(h)])));
-  expect(got).toEqual({ OLD: true, NEW: false, FLAGGED: false, REFORMED: true, FLAKY: true, NEVER: false });
+    ('FLAKY',1,'liveness',true,${at(20)}), ('FLAKY',1,'liveness',false,${at(1)}),
+    ('RETRIED',1,'liveness',true,${at(20)})`;
+  await sql`INSERT INTO subnet_checks(hotkey,epoch,kind,ok,detail,created_at) VALUES ('RETRIED',1,'verify',false,'admission:spread_mismatch',${at(1)})`;
+  const got = Object.fromEntries(await Promise.all(['OLD', 'NEW', 'FLAGGED', 'REFORMED', 'FLAKY', 'NEVER', 'RETRIED'].map(async h => [h, await epochs.eligible(h)])));
+  expect(got).toEqual({ OLD: true, NEW: false, FLAGGED: false, REFORMED: true, FLAKY: true, NEVER: false, RETRIED: true });
 });
 
 test('context window: a request that cannot fit goes elsewhere (429); the default output is clamped', async () => {
