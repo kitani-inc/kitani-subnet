@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { testDatabase, initializeTestDatabase } from './db';
 import { ContextLimits } from '../src/context';
 import { Attestor } from '../src/attestation';
-import { Hub } from '../src/hub';
+import { Hub, OPEN } from '../src/hub';
 import { Epochs } from '../src/scoring';
 import { serve, type AppDeps } from '../src/app';
 import { DatabaseZdrPolicy } from '../src/zdr';
@@ -442,4 +442,14 @@ test('the first close-enough miner of a GPU class seeds its reference; a wrong m
   const again = await join_({ seed: 'qwen-cheap', tier: 'open', gpu: 'rtx5090' });
   expect(again.verdict.type).toBe('deny');                         // the class has a reference now
   expect(seeded.size).toBe(1);
+  const maxq = await join_({ seed: 'qwen-cheap', tier: 'open', gpu: 'rtxpro6000blackwellmaxqworkstationeditio' });
+  expect(maxq.verdict.type).toBe('deny');
+  expect([...seeded.keys()].some(k => k.includes('blackwell'))).toBe(false);   // stored under the chip name only
+});
+
+test('requests are spread over miners in proportion to free capacity', async () => {
+  const a = await join_({ seed: 'qwen-real', tier: 'open' }), b = await join_({ seed: 'qwen-real', tier: 'open' });
+  const counts = new Map<string, number>();
+  for (let i = 0; i < 400; i++) { const h = hub.pick(MODEL, OPEN)!; counts.set(h, (counts.get(h) ?? 0) + 1); }
+  for (const m of [a.m, b.m]) expect(counts.get(m.hotkey) ?? 0).toBeGreaterThan(20);
 });

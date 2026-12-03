@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test';
 import { createPublicKey, verify } from 'node:crypto';
 import { sr25519PairFromSeed, sr25519Sign, encodeAddress, cryptoWaitReady } from '@polkadot/util-crypto';
 import { u8aToHex } from '@polkadot/util';
-import { scoreFingerprint, scoreAny, loadFingerprints, positionsFromChunks, type Position } from '../src/verify';
+import { gpuType, hasReference, scoreFingerprint, scoreAny, loadFingerprints, positionsFromChunks, type Position } from '../src/verify';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -123,4 +123,11 @@ test('epoch signing key produces verifiable ed25519 signatures', () => {
   const pub = createPublicKey({ key: Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), Buffer.from(k.publicHex, 'hex')]), format: 'der', type: 'spki' });
   expect(verify(null, Buffer.from('x'), pub, sig)).toBe(true);
   expect(verify(null, Buffer.from('y'), pub, sig)).toBe(false);
+});
+
+test('RTX PRO 6000 editions are one GPU type', () => {
+  expect(gpuType('rtxpro6000blackwellserveredition')).toBe('rtxpro6000');
+  expect(gpuType('rtxpro6000blackwellmaxqworkstationeditio')).toBe('rtxpro6000');
+  expect(gpuType('rtx5090')).toBe('rtx5090');
+  expect(hasReference({ ...fp, variants: [{ ...fp, hardware: 'rtxpro6000blackwellserveredition' }] }, 'rtxpro6000blackwellworkstationedition')).toBe(true);
 });

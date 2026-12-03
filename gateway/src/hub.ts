@@ -1,6 +1,6 @@
 import { Challenges, verifyHello, type Hello, type Tier } from './identity';
 import type { Attestor, AttestationFrame, Verdict } from './attestation';
-import { minerRequest, positionsFromChunks, probeBody, realisticMaxTokens, scoreAny, nearPrimary, hasReference, MAX_SEEDED_PER_MODEL, type Fingerprint, type Position, type Score } from './verify';
+import { minerRequest, positionsFromChunks, probeBody, realisticMaxTokens, scoreAny, nearPrimary, hasReference, gpuType, MAX_SEEDED_PER_MODEL, type Fingerprint, type Position, type Score } from './verify';
 
 /** One log line per model test, so a failed admission can be diagnosed from the gateway side. */
 function logScore(when: string, hotkey: string, model: string, r: Score | { pass: false; reason: string }) {
@@ -30,6 +30,8 @@ export interface HubOptions {
   /** A failed re-check is retried with the model idle (no new traffic routed to it) for up to this
    *  long, because batching shifts NVFP4 numerics enough to fail an honest miner under load. */
   recheckIdleWaitMs?: number;
+  /** Tests only: the random source for picking among miners. */
+  random?: () => number;
   /** Store a reference for a GPU class (first come). Resolves false if one already exists. */
   seedReference?: (model: string, hardware: string, hotkey: string, fp: Fingerprint) => Promise<boolean>;
   now?: () => number;
@@ -164,7 +166,7 @@ export class Hub {
   /** The first miner of a GPU class with no reference yet, whose answers are close to the primary
    *  reference, becomes that class's reference. */
   private async seed(s: Session, model: string, fp: Fingerprint, score: Score & { observed?: Map<string, Position[]> }) {
-    const gpu = s.hello?.gpu_class, observed = score.observed!;
+    const gpu = s.hello?.gpu_class ? gpuType(s.hello.gpu_class) : undefined, observed = score.observed!;
     if (!gpu || !this.o.seedReference || hasReference(fp, gpu) || (fp.variants?.length ?? 0) >= MAX_SEEDED_PER_MODEL
       || !nearPrimary(fp, observed)) return score;
     const ref: Fingerprint = { model, max_tokens: fp.max_tokens, thresholds: fp.thresholds, hardware: gpu,
@@ -248,17 +250,18 @@ export class Hub {
     return [...out].sort();
   }
 
-  /** Pick the verified miner with the most free capacity, among the tiers the customer allows.
-   *  Ties go to the private tier. */
+  /** Pick a verified miner among the tiers the customer allows, at random in proportion to its free
+   *  capacity, so every admitted miner gets traffic and a bigger one gets more. */
   pick(model: string, tiers: ReadonlySet<Tier> = PRIVATE, exclude?: ReadonlySet<string>, allowed?: ReadonlySet<string>): string | null {
-    let best: Session | null = null, free = 0;
+    const free: [string, number][] = [];
     for (const s of this.byHotkey.values()) {
       const m = s.models.get(model);
       if (s.state !== 'serving' || !m?.verified || m.holding || !tiers.has(s.tier) || exclude?.has(s.hello!.hotkey) || (allowed && !allowed.has(s.hello!.hotkey))) continue;
-      const f = m.max - m.active;
-      if (f > free || (f === free && f > 0 && best?.tier === 'open' && s.tier === 'private')) { free = f; best = s; }
+      if (m.max > m.active) free.push([s.hello!.hotkey, m.max - m.active]);
     }
-    return best?.hello!.hotkey ?? null;
+    let r = (this.o.random ?? Math.random)() * free.reduce((a, [, f]) => a + f, 0);
+    for (const [hotkey, f] of free) if ((r -= f) < 0) return hotkey;
+    return free.at(-1)?.[0] ?? null;
   }
 
   stats() {

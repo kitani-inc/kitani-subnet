@@ -49,13 +49,15 @@ export function sameProbes(a: Fingerprint, b: Fingerprint) {
 /** Close to the primary reference but outside its thresholds: same model on GPUs whose kernels round
  *  differently. A wrong or reasoning-first model scores far lower (top1 ~0, overlap < 0.1). */
 export const SEED_BOUNDS: Thresholds = { top1: 0.5, overlap: 0.8, distance: 0.6 };
-export const MAX_SEEDED_PER_MODEL = 4;
+export const MAX_SEEDED_PER_MODEL = 8;
 export function nearPrimary(fp: Fingerprint, observed: Map<string, Position[]>): boolean {
   const r = scoreFingerprint({ ...fp, thresholds: SEED_BOUNDS }, observed);
   return r.pass && fp.probes.every(p => (observed.get(p.id)?.length ?? 0) >= Math.min(p.positions.length, fp.max_tokens) / 2);
 }
+/** One GPU type per chip: the RTX PRO 6000 editions (Server, Workstation, Max-Q) share one reference. */
+export const gpuType = (hardware: string) => hardware.startsWith('rtxpro6000') ? 'rtxpro6000' : hardware;
 export const hasReference = (fp: Fingerprint, hardware: string) =>
-  fp.hardware === hardware || !!fp.variants?.some(v => v.hardware === hardware);
+  [fp.hardware, ...(fp.variants ?? []).map(v => v.hardware)].some(h => h !== undefined && gpuType(h) === gpuType(hardware));
 
 /** Score against every reference for the model; the first that passes wins, else the closest failure. */
 export function scoreAny(fp: Fingerprint, observed: Map<string, Position[]>, only?: string[]): Score {
