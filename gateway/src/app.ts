@@ -242,8 +242,8 @@ export async function chat(deps: AppDeps, request: Request): Promise<Response> {
 
 const boards = new WeakMap<AppDeps, { at: number; value: Promise<unknown> }>();
 /**
- * Public leaderboard: miners online now, what each served this epoch, and the last closed epoch's
- * weights and stats. Everything here is public anyway (hotkeys, weights); cached 30 s.
+ * Public leaderboard: miners online now, requests each served this epoch, and the last closed epoch's
+ * weights and uptime. Revenue is not shown. Hotkeys and weights are public on chain anyway; cached 30 s.
  */
 export function leaderboard(deps: AppDeps) {
   const cached = boards.get(deps);
@@ -259,9 +259,9 @@ export function leaderboard(deps: AppDeps) {
     const miners = [...hotkeys].map(hotkey => {
       const o = online.get(hotkey), s = served.get(hotkey), st = closed?.stats[hotkey];
       return { hotkey, online: !!o, tier: o?.tier ?? null, models: o?.models ?? [], online_since: o?.since ?? null,
-        epoch_requests: s?.requests ?? 0, epoch_usd: s?.usd ?? 0,
-        last_weight: weight.get(hotkey) ?? 0, last_uptime: st?.uptime ?? null, last_usd: st?.usd ?? null, last_gated: st?.gated ?? null };
-    }).sort((a, b) => b.last_weight - a.last_weight || b.epoch_usd - a.epoch_usd || b.epoch_requests - a.epoch_requests || a.hotkey.localeCompare(b.hotkey));
+        epoch_requests: s?.requests ?? 0,
+        last_weight: weight.get(hotkey) ?? 0, last_uptime: st?.uptime ?? null, last_gated: st?.gated ?? null };
+    }).sort((a, b) => b.last_weight - a.last_weight || b.epoch_requests - a.epoch_requests || a.hotkey.localeCompare(b.hotkey));
     return { updated: Date.now(),
       epoch: { current: live.epoch, started: live.started, ends: live.ends, last_closed: closed?.epoch ?? null }, miners };
   })();

@@ -67,25 +67,23 @@
     <div class="stats">
       <div class="stat"><b id="s-online">–</b><span>Miners online</span></div>
       <div class="stat"><b id="s-requests">–</b><span>Requests this epoch</span></div>
-      <div class="stat"><b id="s-usd">–</b><span>Paid traffic this epoch</span></div>
       <div class="stat"><b id="s-ends">–</b><span>Epoch closes in</span></div>
     </div>
     <div class="scroll">
       <table>
         <thead><tr>
           <th>#</th><th>Miner</th><th>Models</th><th>Tier</th>
-          <th class="num">Requests</th><th class="num">Paid</th><th class="num">Uptime</th><th class="num">Weight</th>
+          <th class="num">Requests</th><th class="num">Uptime</th><th class="num">Weight</th>
         </tr></thead>
-        <tbody id="lb-rows"><tr><td colspan="8" class="empty">Loading…</td></tr></tbody>
+        <tbody id="lb-rows"><tr><td colspan="7" class="empty">Loading…</td></tr></tbody>
       </table>
     </div>
-    <p class="note">Requests and Paid are for the current epoch (about 72 minutes). Uptime and Weight are from the last closed epoch, the signed result validators set on chain. Refreshes every 30 seconds.</p>
+    <p class="note">Requests are for the current epoch (about 72 minutes). Uptime and Weight are from the last closed epoch, the signed result validators set on chain. Refreshes every 30 seconds.</p>
   </section>
 </main>
 <script>
 (() => {
   const $ = id => document.getElementById(id);
-  const usd = n => n >= 100 ? '$' + n.toFixed(0) : n >= 0.01 ? '$' + n.toFixed(2) : n > 0 ? '<$0.01' : '$0';
   const short = h => h.slice(0, 6) + '…' + h.slice(-4);
   const model = m => m.split('/').pop();
   let ends = 0;
@@ -109,11 +107,10 @@
       const miners = b.miners;
       $('s-online').textContent = miners.filter(m => m.online).length;
       $('s-requests').textContent = miners.reduce((a, m) => a + m.epoch_requests, 0).toLocaleString();
-      $('s-usd').textContent = usd(miners.reduce((a, m) => a + m.epoch_usd, 0));
       $('lb-meta').textContent = 'Epoch ' + b.epoch.current + (b.epoch.last_closed ? ' · last closed ' + b.epoch.last_closed : '') +
         ' · updated ' + new Date(b.updated).toLocaleTimeString();
       const body = $('lb-rows'); body.replaceChildren();
-      if (!miners.length) { const tr = el('tr'); tr.append(el('td', { colspan: 8, class: 'empty' }, 'No miners yet. Be the first.')); body.append(tr); return; }
+      if (!miners.length) { const tr = el('tr'); tr.append(el('td', { colspan: 7, class: 'empty' }, 'No miners yet. Be the first.')); body.append(tr); return; }
       const top = Math.max(...miners.map(m => m.last_weight), 0.0001);
       miners.forEach((m, i) => {
         const tr = el('tr');
@@ -125,7 +122,6 @@
         tr.append(models);
         tr.append(el('td', { class: 'muted' }, m.tier || '–'));
         tr.append(el('td', { class: 'num' }, m.epoch_requests.toLocaleString()));
-        tr.append(el('td', { class: 'num' }, usd(m.epoch_usd)));
         tr.append(el('td', { class: 'num' }, m.last_uptime === null ? '–' : Math.round(m.last_uptime * 100) + '%'));
         const w = el('td', { class: 'num' }); const wrap = el('span', { class: 'w' });
         const bar = el('i'); bar.style.width = Math.round(40 * m.last_weight / top) + 'px';

@@ -377,4 +377,5 @@ test('leaderboard: online miners, this epoch\'s traffic and the last epoch, noth
   expect(me).toMatchObject({ online: true, models: [MODEL], epoch_requests: 1 });
   expect(b.epoch.ends).toBeGreaterThan(b.epoch.started);
   expect(JSON.stringify(b)).not.toContain('127.0.0.1');            // no IPs
+  expect(JSON.stringify(b)).not.toContain('usd');                  // no revenue
 });
