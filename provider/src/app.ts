@@ -1,6 +1,7 @@
 import type { SQL } from 'bun';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { Challenges, GoogleVerifier, Sessions, Vault, safeEqual, sha256hex, validHotkey, verifyHotkeySignature } from './crypto';
+import type { Mailer } from './crypto';
+import { Challenges, LoginLinks, Sessions, Vault, safeEqual, sha256hex, validHotkey, verifyHotkeySignature } from './crypto';
 
 export const AGREEMENT_VERSION = 'v1';
 const MAX_DOC_BYTES = 10 * 1024 * 1024;
@@ -12,9 +13,10 @@ export interface Deps {
   challenges: Challenges;
   vault: Vault;
   sessions: Sessions;
-  google: GoogleVerifier;
+  links: LoginLinks;
+  mail: Mailer | null;                     // Resend; null disables admin sign-in and applicant emails
   adminEmails: string[];                   // lower-case
-  googleClientId: string;
+  baseUrl: string;                         // https://provider.kitani.ai
   gateway: (path: string) => Promise<any>; // public gateway JSON (leaderboard)
   registered: (hotkey: string) => Promise<boolean | null>;
   now?: () => Date;
@@ -198,6 +200,16 @@ export function createApp(deps: Deps) {
       }
     });
     await audit(email, decision, id, note, r);
+    if (deps.mail) {
+      const [a] = await deps.sql`SELECT email, hotkey FROM provider_applications WHERE id=${id}`;
+      const text = decision === 'approve'
+        ? `Your ZDR provider application for hotkey ${a.hotkey} is approved. ZDR traffic is routed to it from its next connection; no restart is needed.\n\nStatus: ${deps.baseUrl}/#account?hotkey=${a.hotkey}`
+        : decision === 'reject'
+        ? `Your ZDR provider application for hotkey ${a.hotkey} was not approved.${note ? `\n\nReviewer's note: ${note}` : ''}\n\nQuestions: zdrp@kitani.ai`
+        : `ZDR approval for hotkey ${a.hotkey} has been revoked.${note ? `\n\nReason: ${note}` : ''}\n\nQuestions: zdrp@kitani.ai`;
+      await deps.mail(a.email, decision === 'approve' ? 'Your Kitani ZDR application is approved' : 'Your Kitani ZDR application', text)
+        .catch(e => console.error('decision email', e));
+    }
     return { ok: true };
   }
 
@@ -218,14 +230,14 @@ export function createApp(deps: Deps) {
   const page = (file: string, csp: string) => new Response(Bun.file(`${deps.publicDir}/${file}`), {
     headers: { ...headers, 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-cache', 'content-security-policy': csp } });
   const siteCsp = "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
-  const adminCsp = "default-src 'self'; img-src 'self' blob: data:; frame-src 'self' blob: https://accounts.google.com; style-src 'self' 'unsafe-inline' https://accounts.google.com; script-src 'self' 'unsafe-inline' https://accounts.google.com/gsi/client; connect-src 'self' https://accounts.google.com; frame-ancestors 'none'; base-uri 'none'";
+  const adminCsp = "default-src 'self'; img-src 'self' blob: data:; frame-src 'self' blob:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 
   async function handle(r: Request): Promise<Response> {
     const url = new URL(r.url), p = url.pathname, m = r.method;
     if (m === 'GET' && (p === '/' || p === '/index.html')) return page('index.html', siteCsp);
     if (m === 'GET' && p === '/admin') return page('admin.html', adminCsp);
     if (m === 'GET' && p === '/health') return new Response('ok');
-    if (m === 'GET' && p === '/api/config') return json({ google_client_id: deps.googleClientId, agreement_version: AGREEMENT_VERSION });
+    if (m === 'GET' && p === '/api/config') return json({ agreement_version: AGREEMENT_VERSION, email_login: !!deps.mail });
     if (m === 'GET' && p === '/api/account') return json(await account(url.searchParams.get('hotkey') ?? ''));
     if (m === 'GET' && p === '/api/challenge') {
       const hotkey = url.searchParams.get('hotkey') ?? '';
@@ -250,17 +262,28 @@ export function createApp(deps: Deps) {
     }
 
     // Admin
-    if (m === 'POST' && p === '/api/admin/session') {
-      if (!admin.take(ip(r))) throw new HttpError(429, 'too many attempts');
+    if (m === 'POST' && p === '/api/admin/login') {
+      if (!admin.take(ip(r))) throw new HttpError(429, 'too many attempts; try again later');
+      if (!deps.mail) throw new HttpError(503, 'email sign-in is not configured');
       const body = await r.json().catch(() => null);
-      const who = await deps.google.verify(String(body?.credential ?? ''));
-      if (!who || !deps.adminEmails.includes(who.email)) {
-        await audit(who?.email ?? 'unknown', 'login_denied', null, '', r);
-        throw new HttpError(403, 'this account is not allowed');
-      }
-      await audit(who.email, 'login', null, '', r);
-      return json({ email: who.email }, 200, {
-        'set-cookie': `kp_admin=${deps.sessions.issue(who.email)}; Path=/api/admin; HttpOnly; Secure; SameSite=Strict; Max-Age=28800` });
+      const email = String(body?.email ?? '').trim().toLowerCase();
+      // Same answer whether or not the address is allowed, so this can't be used to find the admin address.
+      if (deps.adminEmails.includes(email)) {
+        const link = `${deps.baseUrl}/admin#login=${deps.links.issue(email)}`;
+        await deps.mail(email, 'Sign in to Kitani provider review',
+          `Sign in to the Kitani provider review page:\n\n${link}\n\nThe link works once and expires in 15 minutes. Requested from IP ${ip(r)}. If this wasn't you, ignore this email.`);
+        await audit(email, 'login_link_sent', null, '', r);
+      } else await audit(email.slice(0, 254) || 'unknown', 'login_denied', null, '', r);
+      return json({ ok: true });
+    }
+    if (m === 'POST' && p === '/api/admin/session') {
+      if (!admin.take(ip(r))) throw new HttpError(429, 'too many attempts; try again later');
+      const body = await r.json().catch(() => null);
+      const email = deps.links.consume(String(body?.token ?? ''));
+      if (!email || !deps.adminEmails.includes(email)) throw new HttpError(403, 'this sign-in link is invalid or has expired');
+      await audit(email, 'login', null, '', r);
+      return json({ email }, 200, {
+        'set-cookie': `kp_admin=${deps.sessions.issue(email)}; Path=/api/admin; HttpOnly; Secure; SameSite=Strict; Max-Age=28800` });
     }
     if (p === '/api/admin/logout' && m === 'POST')
       return json({ ok: true }, 200, { 'set-cookie': 'kp_admin=; Path=/api/admin; HttpOnly; Secure; SameSite=Strict; Max-Age=0' });

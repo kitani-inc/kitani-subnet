@@ -43,9 +43,9 @@ services:
     image: kitani-subnet-provider:${TAG:-latest}
     restart: unless-stopped
     environment:
-      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
       KITANI_PROVIDER_ADMINS: ${PROVIDER_ADMINS:-}
-    secrets: [database_url, postgres_ca, kitani_provider_document_key, kitani_provider_session_key]
+      KITANI_PROVIDER_MAIL_FROM: ${PROVIDER_MAIL_FROM:-Kitani <noreply@kitani.ai>}
+    secrets: [database_url, postgres_ca, kitani_provider_document_key, kitani_provider_session_key, kitani_provider_resend_key]
     extra_hosts: ["host.docker.internal:host-gateway", "kitani-postgres:host-gateway"]
     depends_on: [gateway, registry]
     networks: [internal]
@@ -71,3 +71,4 @@ secrets:
   # 32 random bytes as hex each (openssl rand -hex 32). Back up the document key: without it, uploaded IDs can't be read.
   kitani_provider_document_key: { file: ./secrets/kitani_provider_document_key }
   kitani_provider_session_key: { file: ./secrets/kitani_provider_session_key }
+  kitani_provider_resend_key: { file: ./secrets/kitani_provider_resend_key }   # Resend API key (sending only); empty disables email

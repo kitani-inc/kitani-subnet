@@ -1,4 +1,4 @@
-import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, timingSafeEqual, createPublicKey, verify as verifySig } from 'node:crypto';
+import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { cryptoWaitReady, decodeAddress, signatureVerify } from '@polkadot/util-crypto';
 import { u8aToHex } from '@polkadot/util';
 
@@ -78,31 +78,32 @@ export class Sessions {
   }
 }
 
-/** Verifies a Google Identity Services ID token (RS256) for one client ID. */
-export class GoogleVerifier {
-  private keys: { at: number; jwks: any[] } | null = null;
-  constructor(private clientId: string, private fetchJwks = async () => (await (await fetch('https://www.googleapis.com/oauth2/v3/certs')).json()).keys as any[],
-    private now = () => Date.now()) {}
-  private async jwks(kid: string) {
-    if (!this.keys || this.now() - this.keys.at > 3600_000 || !this.keys.jwks.some(k => k.kid === kid))
-      this.keys = { at: this.now(), jwks: await this.fetchJwks() };
-    return this.keys.jwks.find(k => k.kid === kid);
+/** One-time sign-in links for the admin page, kept in memory (one provider process). */
+export class LoginLinks {
+  private open = new Map<string, { email: string; exp: number }>();
+  constructor(private now = () => Date.now(), private ttlMs = 15 * 60_000) {}
+  issue(email: string) {
+    const t = this.now();
+    for (const [k, v] of this.open) if (v.exp < t) this.open.delete(k);
+    const token = randomBytes(32).toString('base64url');
+    this.open.set(sha256hex(token), { email, exp: t + this.ttlMs });
+    return token;
   }
-  async verify(token: string): Promise<{ email: string } | null> {
-    if (!this.clientId || typeof token !== 'string') return null;
-    const [h, p, s] = token.split('.');
-    if (!h || !p || !s) return null;
-    let header: any, payload: any;
-    try { header = JSON.parse(Buffer.from(h, 'base64url').toString()); payload = JSON.parse(Buffer.from(p, 'base64url').toString()); }
-    catch { return null; }
-    if (header.alg !== 'RS256' || typeof header.kid !== 'string') return null;
-    const jwk = await this.jwks(header.kid);
-    if (!jwk) return null;
-    const ok = verifySig('RSA-SHA256', Buffer.from(`${h}.${p}`), createPublicKey({ key: jwk, format: 'jwk' }), Buffer.from(s, 'base64url'));
-    if (!ok) return null;
-    const t = this.now() / 1000;
-    if (!['accounts.google.com', 'https://accounts.google.com'].includes(payload.iss) || payload.aud !== this.clientId
-      || !(payload.exp > t) || !(payload.iat < t + 300) || payload.email_verified !== true || typeof payload.email !== 'string') return null;
-    return { email: payload.email.toLowerCase() };
+  consume(token: string): string | null {
+    if (typeof token !== 'string' || token.length > 100) return null;
+    const k = sha256hex(token), v = this.open.get(k);
+    this.open.delete(k);
+    return v && v.exp >= this.now() ? v.email : null;
   }
+}
+
+/** Sends email through Resend. */
+export type Mailer = (to: string, subject: string, text: string) => Promise<void>;
+export function resendMailer(apiKey: string, from: string): Mailer {
+  return async (to, subject, text) => {
+    const r = await fetch('https://api.resend.com/emails', { method: 'POST', signal: AbortSignal.timeout(10_000),
+      headers: { authorization: `Bearer ${apiKey}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ from, to: [to], subject, text }) });
+    if (!r.ok) throw new Error(`resend ${r.status}: ${(await r.text()).slice(0, 200)}`);
+  };
 }

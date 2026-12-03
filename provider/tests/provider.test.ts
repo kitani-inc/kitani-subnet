@@ -1,28 +1,19 @@
 import { SQL } from 'bun';
 import { beforeAll, beforeEach, expect, test } from 'bun:test';
-import { generateKeyPairSync, randomBytes, sign as rsaSign } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { cryptoWaitReady, encodeAddress, sr25519PairFromSeed, sr25519Sign } from '@polkadot/util-crypto';
 import { u8aToHex } from '@polkadot/util';
 import { createApp, renderAgreement } from '../src/app';
-import { Challenges, GoogleVerifier, Sessions, Vault } from '../src/crypto';
+import { Challenges, LoginLinks, Sessions, Vault } from '../src/crypto';
 
 const url = process.env.TEST_DATABASE_URL;
 if (!url) throw new Error('TEST_DATABASE_URL is required (a disposable test database)');
 const sql = new SQL(url);
 const root = join(import.meta.dir, '..');
-const CLIENT = 'test-client.apps.googleusercontent.com', ADMIN = 'admin@example.com';
-
-// A fake Google: our own RSA key served as the JWKS.
-const rsa = generateKeyPairSync('rsa', { modulusLength: 2048 });
-const jwk = { ...rsa.publicKey.export({ format: 'jwk' }), kid: 'k1', alg: 'RS256', use: 'sig' };
-function idToken(claims: Record<string, unknown>) {
-  const h = Buffer.from(JSON.stringify({ alg: 'RS256', kid: 'k1', typ: 'JWT' })).toString('base64url');
-  const t = Math.floor(Date.now() / 1000);
-  const p = Buffer.from(JSON.stringify({ iss: 'https://accounts.google.com', aud: CLIENT, exp: t + 600, iat: t, email_verified: true, ...claims })).toString('base64url');
-  return `${h}.${p}.${rsaSign('RSA-SHA256', Buffer.from(`${h}.${p}`), rsa.privateKey).toString('base64url')}`;
-}
+const ADMIN = 'admin@example.com';
+const sent: { to: string; subject: string; text: string }[] = [];
 
 let app: ReturnType<typeof createApp>, pair: any, hotkey: string;
 const leaderboard = { epoch: { current: 10, last_closed: 9 }, miners: [] as any[] };
@@ -34,12 +25,13 @@ beforeAll(async () => {
   await sql.unsafe(readFileSync(join(root, 'schema/103-provider.sql'), 'utf8'));
   const key = randomBytes(32);
   app = createApp({ sql, agreement: readFileSync(join(root, 'agreement/v1.md'), 'utf8'), challenges: new Challenges(key), vault: new Vault(randomBytes(32)),
-    sessions: new Sessions(key), google: new GoogleVerifier(CLIENT, async () => [jwk]), googleClientId: CLIENT, adminEmails: [ADMIN],
+    sessions: new Sessions(key), links: new LoginLinks(), mail: async (to, subject, text) => { sent.push({ to, subject, text }); },
+    baseUrl: 'https://provider.test', adminEmails: [ADMIN],
     gateway: async () => leaderboard, registered: async () => true, publicDir: join(root, 'public') });
 });
 beforeEach(async () => {
   await sql`TRUNCATE provider_audit, provider_documents, provider_applications, subnet_zdr_providers, subnet_checks`;
-  leaderboard.miners = [];
+  leaderboard.miners = []; sent.length = 0;
 });
 
 const call = (path: string, init: RequestInit = {}) => app.fetch(new Request('http://provider.test' + path, init));
@@ -61,7 +53,9 @@ async function uploadId(id: string, token: string, files: Record<string, Uint8Ar
   return call(`/api/applications/${id}/documents`, { method: 'POST', body: f });
 }
 async function adminCookie() {
-  const r = await post('/api/admin/session', { credential: idToken({ email: ADMIN }) });
+  expect((await post('/api/admin/login', { email: ADMIN.toUpperCase() })).status).toBe(200);
+  const token = sent.pop()!.text.match(/#login=([A-Za-z0-9_-]+)/)![1];
+  const r = await post('/api/admin/session', { token });
   expect(r.status).toBe(200);
   return r.headers.get('set-cookie')!.split(';')[0];
 }
@@ -106,17 +100,20 @@ test('a signature by another key or over another message is refused', async () =
   expect((await signedApplication({ accept: false })).status).toBe(400);
 });
 
-test('admin: only the allowed Google account; approve turns on ZDR routing; documents open and are logged', async () => {
+test('admin: email sign-in link only for the allowed address; approve turns on ZDR routing; documents open and are logged', async () => {
   const { id, upload_token } = await (await signedApplication()).json();
   await uploadId(id, upload_token);
 
   expect((await call('/api/admin/applications')).status).toBe(401);
-  expect((await post('/api/admin/session', { credential: idToken({ email: 'someone@example.com' }) })).status).toBe(403);
-  expect((await post('/api/admin/session', { credential: idToken({ email: ADMIN, aud: 'other-client' }) })).status).toBe(403);
-  const forgedKey = generateKeyPairSync('rsa', { modulusLength: 2048 });
-  const [h, p] = idToken({ email: ADMIN }).split('.');
-  expect((await post('/api/admin/session', { credential: `${h}.${p}.${rsaSign('RSA-SHA256', Buffer.from(`${h}.${p}`), forgedKey.privateKey).toString('base64url')}` })).status).toBe(403);
-
+  expect((await post('/api/admin/login', { email: 'someone@example.com' })).status).toBe(200);   // same answer, no email
+  expect(sent).toHaveLength(0);
+  expect((await post('/api/admin/session', { token: 'made-up' })).status).toBe(403);
+  await post('/api/admin/login', { email: ADMIN });
+  const link = sent.pop()!;
+  expect(link.to).toBe(ADMIN);
+  const token = link.text.match(/#login=([A-Za-z0-9_-]+)/)![1];
+  expect((await post('/api/admin/session', { token })).status).toBe(200);
+  expect((await post('/api/admin/session', { token })).status).toBe(403);                         // one use only
   const cookie = await adminCookie();
   const list = await (await call('/api/admin/applications', { headers: { cookie } })).json();
   expect(list.applications.map((a: any) => a.id)).toEqual([id]);
@@ -131,12 +128,13 @@ test('admin: only the allowed Google account; approve turns on ZDR routing; docu
   expect((await post(`/api/admin/applications/${id}/decision`, { decision: 'approve' }, { cookie, 'x-kitani-admin': '1' })).status).toBe(200);
   expect([...await sql`SELECT enabled FROM subnet_zdr_providers WHERE hotkey=${hotkey}`] as any[]).toEqual([{ enabled: true }]);
   expect((await (await call('/api/account?hotkey=' + hotkey)).json()).zdr.approved).toBe(true);
+  expect(sent.pop()).toMatchObject({ to: 'ops@example.com', subject: 'Your Kitani ZDR application is approved' });
 
   expect((await post(`/api/admin/applications/${id}/decision`, { decision: 'revoke' }, { cookie, 'x-kitani-admin': '1' })).status).toBe(200);
   expect([...await sql`SELECT enabled FROM subnet_zdr_providers WHERE hotkey=${hotkey}`] as any[]).toEqual([{ enabled: false }]);
 
   const actions = (await sql`SELECT action FROM provider_audit ORDER BY id`).map((r: any) => r.action);
-  expect(actions).toEqual(expect.arrayContaining(['login_denied', 'login', 'view_application', 'view_document', 'approve', 'revoke']));
+  expect(actions).toEqual(expect.arrayContaining(['login_denied', 'login_link_sent', 'login', 'view_application', 'view_document', 'approve', 'revoke']));
 });
 
 test('a second application for an approved hotkey is refused; documents are purged after retention', async () => {

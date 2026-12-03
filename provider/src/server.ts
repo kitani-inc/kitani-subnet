@@ -2,7 +2,7 @@ import { SQL } from 'bun';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createApp } from './app';
-import { Challenges, GoogleVerifier, Sessions, Vault } from './crypto';
+import { Challenges, LoginLinks, Sessions, Vault, resendMailer } from './crypto';
 
 function secret(name: string) {
   const file = process.env[name + '_FILE'] ?? `/run/secrets/${name.toLowerCase()}`;
@@ -26,15 +26,17 @@ catch (e: any) {
 const key = (name: string) => Buffer.from(required(name), 'hex');
 const gatewayUrl = process.env.KITANI_GATEWAY_URL ?? 'http://gateway:8090';
 const registryUrl = process.env.KITANI_REGISTRY_URL ?? 'http://registry:8092';
-const googleClientId = process.env.GOOGLE_CLIENT_ID ?? '';
+const resendKey = secret('KITANI_PROVIDER_RESEND_KEY');
+if (!resendKey) console.warn('no Resend key: admin sign-in and applicant emails are off');
 const app = createApp({
   sql,
   agreement: readFileSync(join(import.meta.dir, '../agreement/v1.md'), 'utf8'),
   challenges: new Challenges(key('KITANI_PROVIDER_SESSION_KEY')),
   vault: new Vault(key('KITANI_PROVIDER_DOCUMENT_KEY')),
   sessions: new Sessions(key('KITANI_PROVIDER_SESSION_KEY')),
-  google: new GoogleVerifier(googleClientId),
-  googleClientId,
+  links: new LoginLinks(),
+  mail: resendKey ? resendMailer(resendKey, process.env.KITANI_PROVIDER_MAIL_FROM ?? 'Kitani <noreply@kitani.ai>') : null,
+  baseUrl: process.env.KITANI_PROVIDER_URL ?? 'https://provider.kitani.ai',
   adminEmails: (process.env.KITANI_PROVIDER_ADMINS ?? '').split(',').map(s => s.trim().toLowerCase()).filter(Boolean),
   gateway: async path => { const r = await fetch(gatewayUrl + path, { signal: AbortSignal.timeout(5000) }); if (!r.ok) throw new Error(String(r.status)); return r.json(); },
   registered: async hotkey => {
