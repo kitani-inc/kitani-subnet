@@ -202,20 +202,20 @@ export class Hub {
   }
 
   hotkeys() { return [...this.byHotkey.values()].filter(s => s.state === 'serving').map(s => s.hello!.hotkey); }
-  models(tiers: ReadonlySet<Tier> = ALL) {
+  models(tiers: ReadonlySet<Tier> = ALL, allowed?: ReadonlySet<string>) {
     const out = new Set<string>();
-    for (const s of this.byHotkey.values()) if (s.state === 'serving' && tiers.has(s.tier))
+    for (const s of this.byHotkey.values()) if (s.state === 'serving' && tiers.has(s.tier) && (!allowed || allowed.has(s.hello!.hotkey)))
       for (const [id, m] of s.models) if (m.verified) out.add(id);
     return [...out].sort();
   }
 
   /** Pick the verified miner with the most free capacity, among the tiers the customer allows.
    *  Ties go to the private tier. */
-  pick(model: string, tiers: ReadonlySet<Tier> = PRIVATE, exclude?: ReadonlySet<string>): string | null {
+  pick(model: string, tiers: ReadonlySet<Tier> = PRIVATE, exclude?: ReadonlySet<string>, allowed?: ReadonlySet<string>): string | null {
     let best: Session | null = null, free = 0;
     for (const s of this.byHotkey.values()) {
       const m = s.models.get(model);
-      if (s.state !== 'serving' || !m?.verified || !tiers.has(s.tier) || exclude?.has(s.hello!.hotkey)) continue;
+      if (s.state !== 'serving' || !m?.verified || !tiers.has(s.tier) || exclude?.has(s.hello!.hotkey) || (allowed && !allowed.has(s.hello!.hotkey))) continue;
       const f = m.max - m.active;
       if (f > free || (f === free && f > 0 && best?.tier === 'open' && s.tier === 'private')) { free = f; best = s; }
     }
@@ -245,6 +245,13 @@ export class Hub {
     return [...this.byHotkey.values()].filter(s => s.state === 'serving').map(s => ({
       hotkey: s.hello!.hotkey, tier: s.tier, since: s.servingSince ?? null,
       models: [...s.models].filter(([, m]) => m.verified).map(([id]) => id).sort() }));
+  }
+
+  /** An open-tier operator approval never sets or substitutes an attestation verdict. */
+  teeVerified(hotkey: string): boolean {
+    const s=this.byHotkey.get(hotkey);
+    return !!(s && s.state==='serving' && s.tier==='private' && s.verdict?.ok &&
+      s.attestedAt!==undefined && this.now()-s.attestedAt < this.o.attestationTtlMs);
   }
 
   tierOf(hotkey: string): Tier | undefined { return this.byHotkey.get(hotkey)?.tier; }
