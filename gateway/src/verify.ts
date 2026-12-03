@@ -50,6 +50,10 @@ export function sameProbes(a: Fingerprint, b: Fingerprint) {
  *  differently. A wrong or reasoning-first model scores far lower (top1 ~0, overlap < 0.1). */
 export const SEED_BOUNDS: Thresholds = { top1: 0.5, overlap: 0.8, distance: 0.6 };
 export const MAX_SEEDED_PER_MODEL = 8;
+/** Thresholds for a GPU-type reference seeded by a miner: two machines with the same card still drift
+ *  apart a little in how long their greedy tokens stay identical, so top1 is lower; the spread checks
+ *  (overlap, distance) stay as strict as the primary's. */
+export const seededThresholds = (primary: Thresholds): Thresholds => ({ ...primary, top1: Math.min(primary.top1, 0.75) });
 export function nearPrimary(fp: Fingerprint, observed: Map<string, Position[]>): boolean {
   const r = scoreFingerprint({ ...fp, thresholds: SEED_BOUNDS }, observed);
   return r.pass && fp.probes.every(p => (observed.get(p.id)?.length ?? 0) >= Math.min(p.positions.length, fp.max_tokens) / 2);

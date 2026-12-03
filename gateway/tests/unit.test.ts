@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test';
 import { createPublicKey, verify } from 'node:crypto';
 import { sr25519PairFromSeed, sr25519Sign, encodeAddress, cryptoWaitReady } from '@polkadot/util-crypto';
 import { u8aToHex } from '@polkadot/util';
-import { gpuType, hasReference, scoreFingerprint, scoreAny, loadFingerprints, positionsFromChunks, type Position } from '../src/verify';
+import { gpuType, seededThresholds, hasReference, scoreFingerprint, scoreAny, loadFingerprints, positionsFromChunks, type Position } from '../src/verify';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -130,4 +130,8 @@ test('RTX PRO 6000 editions are one GPU type', () => {
   expect(gpuType('rtxpro6000blackwellmaxqworkstationeditio')).toBe('rtxpro6000');
   expect(gpuType('rtx5090')).toBe('rtx5090');
   expect(hasReference({ ...fp, variants: [{ ...fp, hardware: 'rtxpro6000blackwellserveredition' }] }, 'rtxpro6000blackwellworkstationedition')).toBe(true);
+});
+
+test('seeded references relax only top1', () => {
+  expect(seededThresholds({ top1: 0.85, overlap: 0.85, distance: 0.25 })).toEqual({ top1: 0.75, overlap: 0.85, distance: 0.25 });
 });

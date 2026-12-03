@@ -1,6 +1,6 @@
 import { Challenges, verifyHello, type Hello, type Tier } from './identity';
 import type { Attestor, AttestationFrame, Verdict } from './attestation';
-import { minerRequest, positionsFromChunks, probeBody, realisticMaxTokens, scoreAny, nearPrimary, hasReference, gpuType, MAX_SEEDED_PER_MODEL, type Fingerprint, type Position, type Score } from './verify';
+import { minerRequest, positionsFromChunks, probeBody, realisticMaxTokens, scoreAny, nearPrimary, hasReference, gpuType, seededThresholds, MAX_SEEDED_PER_MODEL, type Fingerprint, type Position, type Score } from './verify';
 
 /** One log line per model test, so a failed admission can be diagnosed from the gateway side. */
 function logScore(when: string, hotkey: string, model: string, r: Score | { pass: false; reason: string }) {
@@ -169,7 +169,7 @@ export class Hub {
     const gpu = s.hello?.gpu_class ? gpuType(s.hello.gpu_class) : undefined, observed = score.observed!;
     if (!gpu || !this.o.seedReference || hasReference(fp, gpu) || (fp.variants?.length ?? 0) >= MAX_SEEDED_PER_MODEL
       || !nearPrimary(fp, observed)) return score;
-    const ref: Fingerprint = { model, max_tokens: fp.max_tokens, thresholds: fp.thresholds, hardware: gpu,
+    const ref: Fingerprint = { model, max_tokens: fp.max_tokens, thresholds: seededThresholds(fp.thresholds), hardware: gpu,
       probes: fp.probes.map(p => ({ id: p.id, messages: p.messages, positions: observed.get(p.id)! })) };
     if (!(await this.o.seedReference(model, gpu, s.hello!.hotkey, ref))) return score;
     (fp.variants ??= []).push(ref);

@@ -1,5 +1,5 @@
 import type { SQL } from 'bun';
-import { sameProbes, type Fingerprint } from './verify';
+import { sameProbes, seededThresholds, type Fingerprint } from './verify';
 
 /** GPU-class references kept in Postgres, so they survive restarts. */
 export class References {
@@ -12,7 +12,7 @@ export class References {
       const fp = fingerprints.get(r.model);
       const ref = (typeof r.fingerprint === 'string' ? JSON.parse(r.fingerprint) : r.fingerprint) as Fingerprint;
       if (!fp || !sameProbes(fp, ref) || fp.hardware === r.hardware || fp.variants?.some(v => v.hardware === r.hardware)) continue;
-      (fp.variants ??= []).push({ ...ref, hardware: r.hardware, thresholds: fp.thresholds });
+      (fp.variants ??= []).push({ ...ref, hardware: r.hardware, thresholds: seededThresholds(fp.thresholds) });
     }
   }
 
