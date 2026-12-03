@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>Provider Review</title>
+<style>
+  :root { --bg:#fafaf9; --fg:#18181b; --muted:#71717a; --line:#e4e4e7; --card:#fff; --code:#f4f4f5; --ok:#16a34a; --bad:#dc2626; --warn:#b45309; --accent:#18181b; --accent-fg:#fafafa; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#0a0a0a; --fg:#fafafa; --muted:#a1a1aa; --line:#27272a; --card:#111113; --code:#18181b; --ok:#22c55e; --bad:#f87171; --warn:#fbbf24; --accent:#fafafa; --accent-fg:#0a0a0a; } }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:15px/1.55 ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif; }
+  header { border-bottom:1px solid var(--line); } .bar { max-width:1100px; margin:0 auto; padding:12px 16px; display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap; }
+  main { max-width:1100px; margin:0 auto; padding:24px 16px 80px; }
+  h1 { font-size:22px; margin:0 0 12px; } h2 { font-size:17px; margin:20px 0 8px; }
+  .muted { color:var(--muted); } .small { font-size:13px; } .ok { color:var(--ok); } .bad { color:var(--bad); } .warn { color:var(--warn); }
+  code { font:12px ui-monospace,SFMono-Regular,Menlo,monospace; background:var(--code); padding:1px 5px; border-radius:4px; word-break:break-all; }
+  button { font:inherit; font-weight:500; border:0; border-radius:8px; padding:8px 14px; background:var(--accent); color:var(--accent-fg); cursor:pointer; }
+  button.ghost { background:transparent; color:var(--fg); border:1px solid var(--line); } button.danger { background:var(--bad); color:#fff; }
+  select, textarea { font:inherit; color:var(--fg); background:var(--card); border:1px solid var(--line); border-radius:8px; padding:8px 10px; }
+  textarea { width:100%; min-height:60px; }
+  .scroll { overflow-x:auto; border:1px solid var(--line); border-radius:8px; }
+  table { width:100%; border-collapse:collapse; font-size:14px; }
+  th, td { padding:8px 12px; text-align:left; border-bottom:1px solid var(--line); white-space:nowrap; }
+  th { font-size:12px; color:var(--muted); font-weight:500; text-transform:uppercase; } tr:last-child td { border-bottom:0; }
+  tr.click { cursor:pointer; } tr.click:hover td { background:var(--code); }
+  .card { border:1px solid var(--line); border-radius:10px; padding:16px; background:var(--card); margin:0 0 14px; }
+  dl { display:grid; grid-template-columns:max-content 1fr; gap:6px 18px; margin:0; font-size:14px; } dt { color:var(--muted); } dd { margin:0; word-break:break-word; }
+  .docs { display:grid; grid-template-columns:repeat(auto-fit,minmax(260px,1fr)); gap:12px; }
+  .doc { border:1px solid var(--line); border-radius:8px; padding:8px; } .doc img { width:100%; border-radius:6px; display:block; } .doc iframe { width:100%; height:360px; border:0; }
+  .agreement { white-space:pre-wrap; font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace; max-height:300px; overflow:auto; background:var(--code); padding:12px; border-radius:8px; }
+  .row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; } .hidden { display:none !important; }
+  .err { color:var(--bad); min-height:20px; }
+</style>
+<script src="https://accounts.google.com/gsi/client" async></script>
+</head>
+<body>
+<header><div class="bar"><b>Kitani provider review</b><div class="row small"><span id="who" class="muted"></span><button id="logout" class="ghost hidden">Sign out</button></div></div></header>
+<main>
+  <div id="login" class="card hidden"><h1>Sign in</h1><p class="muted">Only Kitani's reviewer account can open this page.</p><div id="gsi"></div><p id="login-err" class="err"></p></div>
+  <div id="app" class="hidden">
+    <div class="row" style="justify-content:space-between"><h1>Applications</h1>
+      <div class="row"><select id="filter"><option value="">Open and decided</option><option value="pending_review">Under review</option><option value="awaiting_id">Waiting for ID</option><option value="approved">Approved</option><option value="rejected">Rejected</option><option value="withdrawn">Withdrawn</option></select>
+      <button class="ghost" id="show-audit">Audit log</button></div></div>
+    <div class="scroll"><table><thead><tr><th>Submitted</th><th>Status</th><th>Operator</th><th>Hotkey</th><th>Host</th><th>ZDR</th></tr></thead><tbody id="rows"></tbody></table></div>
+    <div id="detail" style="margin-top:20px"></div>
+    <div id="audit" class="hidden" style="margin-top:20px"></div>
+  </div>
+</main>
+<script>
+(() => {
+  const $ = id => document.getElementById(id);
+  const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
+  const when = t => t ? new Date(t).toLocaleString() : '–';
+  const api = async (path, opts = {}) => {
+    const r = await fetch(path, { ...opts, credentials: 'same-origin', headers: { 'x-kitani-admin': '1', ...(opts.body ? { 'content-type': 'application/json' } : {}) } });
+    const b = await r.json().catch(() => ({}));
+    if (r.status === 401 && path !== '/api/admin/me') { showLogin(); throw new Error('signed out'); }
+    if (!r.ok) throw new Error(b.error || ('HTTP ' + r.status));
+    return b;
+  };
+  const STATUS = { awaiting_id: 'warn', pending_review: 'warn', approved: 'ok', rejected: 'bad', withdrawn: 'muted' };
+  const urls = [];
+
+  async function showLogin() {
+    $('app').classList.add('hidden'); $('login').classList.remove('hidden');
+    const cfg = await fetch('/api/config').then(r => r.json());
+    if (!cfg.google_client_id) { $('login-err').textContent = 'Google sign-in is not configured (GOOGLE_CLIENT_ID).'; return; }
+    const init = () => {
+      if (!window.google?.accounts?.id) return setTimeout(init, 200);
+      google.accounts.id.initialize({ client_id: cfg.google_client_id, callback: async ({ credential }) => {
+        try {
+          const r = await fetch('/api/admin/session', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ credential }) });
+          const b = await r.json(); if (!r.ok) throw new Error(b.error);
+          start();
+        } catch (e) { $('login-err').textContent = e.message; }
+      } });
+      google.accounts.id.renderButton($('gsi'), { theme: 'outline', size: 'large' });
+    };
+    init();
+  }
+  async function start() {
+    const me = await api('/api/admin/me');
+    $('who').textContent = me.email; $('logout').classList.remove('hidden');
+    $('login').classList.add('hidden'); $('app').classList.remove('hidden');
+    list();
+  }
+  $('logout').onclick = async () => { await fetch('/api/admin/logout', { method: 'POST' }); location.reload(); };
+  $('filter').onchange = list;
+
+  async function list() {
+    const { applications } = await api('/api/admin/applications' + ($('filter').value ? '?status=' + $('filter').value : ''));
+    $('rows').innerHTML = applications.length ? applications.map(a => `<tr class="click" data-id="${a.id}"><td>${when(a.id_submitted_at || a.created_at)}</td>
+      <td class="${STATUS[a.status]}">${esc(a.status.replace('_', ' '))}</td><td>${esc(a.legal_name)}<div class="small muted">${esc(a.email)}</div></td>
+      <td><code>${esc(a.hotkey.slice(0, 8))}…${esc(a.hotkey.slice(-4))}</code></td><td>${esc(a.hosting_provider)}</td><td>${a.zdr_enabled ? '<span class="ok">on</span>' : '–'}</td></tr>`).join('')
+      : '<tr><td colspan="6" class="muted">Nothing here.</td></tr>';
+    document.querySelectorAll('tr.click').forEach(tr => tr.onclick = () => open(tr.dataset.id));
+  }
+
+  async function open(id) {
+    urls.splice(0).forEach(u => URL.revokeObjectURL(u));
+    const { application: a, documents } = await api('/api/admin/applications/' + id);
+    const docs = await Promise.all(documents.map(async d => {
+      if (d.purged_at) return `<div class="doc"><b>${esc(d.kind)}</b><p class="muted small">Deleted ${when(d.purged_at)}</p></div>`;
+      const r = await fetch('/api/admin/documents/' + d.id, { headers: { 'x-kitani-admin': '1' } });
+      if (!r.ok) return `<div class="doc"><b>${esc(d.kind)}</b><p class="bad small">Could not open</p></div>`;
+      const u = URL.createObjectURL(await r.blob()); urls.push(u);
+      return `<div class="doc"><b>${esc(d.kind.replace('_', ' '))}</b> <span class="small muted">${Math.round(d.bytes / 1024)} KB</span>
+        ${d.mime === 'application/pdf' ? `<iframe src="${u}" sandbox></iframe>` : `<a href="${u}" target="_blank" rel="noopener"><img src="${u}" alt="${esc(d.kind)}"></a>`}</div>`;
+    }));
+    $('detail').innerHTML = `<div class="card">
+      <div class="row" style="justify-content:space-between"><h2 style="margin:0">${esc(a.legal_name)}</h2><span class="${STATUS[a.status]}">${esc(a.status.replace('_', ' '))}</span></div>
+      <dl style="margin-top:12px">
+        <dt>Hotkey</dt><dd><code>${esc(a.hotkey)}</code> <a class="small" href="https://subnet.kitani.ai/leaderboard" target="_blank" rel="noopener">leaderboard</a></dd>
+        <dt>Entity</dt><dd>${esc(a.entity)}</dd><dt>Registration no.</dt><dd>${esc(a.registration_number) || '–'}</dd>
+        <dt>Address</dt><dd>${esc(a.address)}</dd><dt>Email</dt><dd><a href="mailto:${esc(a.email)}">${esc(a.email)}</a></dd>
+        <dt>Host</dt><dd>${esc(a.hosting_provider)}</dd><dt>Models</dt><dd>${esc(a.models)}</dd>
+        <dt>Signed by</dt><dd>${esc(a.signer_name)}, ${esc(a.signer_title)} · ${when(a.signed_at)} · IP ${esc(a.signed_ip)}</dd>
+        <dt>Agreement</dt><dd>${esc(a.agreement_version)} · <code>${esc(a.agreement_sha256)}</code></dd>
+        <dt>Hotkey proof</dt><dd class="small"><code>${esc(a.hotkey_message)}</code><br><code>${esc(a.hotkey_signature)}</code></dd>
+        <dt>ID type</dt><dd>${esc(a.id_document_type || '–')} · uploaded ${when(a.id_submitted_at)}</dd>
+        ${a.reviewed_at ? `<dt>Reviewed</dt><dd>${when(a.reviewed_at)} by ${esc(a.reviewed_by)}${a.review_note ? ' · ' + esc(a.review_note) : ''}</dd>` : ''}
+      </dl>
+      <h2>Identity documents</h2>
+      <p class="small muted">Check that the name matches the signatory, the photo matches the selfie, and the document is valid. Each view is logged.</p>
+      <div class="docs">${docs.join('') || '<p class="muted">None uploaded.</p>'}</div>
+      <h2>Signed agreement</h2><div class="agreement">${esc(a.agreement_text)}</div>
+      <h2>Decision</h2>
+      <textarea id="note" placeholder="Note (shown to the applicant if rejected)"></textarea>
+      <div class="row" style="margin-top:8px">
+        ${a.status === 'pending_review' ? '<button data-d="approve">Approve for ZDR</button>' : ''}
+        ${['pending_review', 'awaiting_id'].includes(a.status) ? '<button class="ghost" data-d="reject">Reject</button>' : ''}
+        ${a.status === 'approved' ? '<button class="danger" data-d="revoke">Revoke ZDR approval</button>' : ''}
+        ${documents.some(d => !d.purged_at) ? '<button class="ghost" id="purge">Delete ID documents now</button>' : ''}
+      </div><p class="err" id="d-err"></p></div>`;
+    document.querySelectorAll('[data-d]').forEach(b => b.onclick = async () => {
+      if (!confirm(`${b.dataset.d} ${a.legal_name} (${a.hotkey.slice(0, 8)}…)?`)) return;
+      try { await api(`/api/admin/applications/${id}/decision`, { method: 'POST', body: JSON.stringify({ decision: b.dataset.d, note: $('note').value }) }); await list(); open(id); }
+      catch (e) { $('d-err').textContent = e.message; }
+    });
+    if ($('purge')) $('purge').onclick = async () => {
+      if (!confirm('Permanently delete this applicant\'s identity documents?')) return;
+      await api(`/api/admin/applications/${id}/purge`, { method: 'POST', body: '{}' }); open(id);
+    };
+    $('detail').scrollIntoView({ behavior: 'smooth' });
+  }
+
+  $('show-audit').onclick = async () => {
+    const { audit } = await api('/api/admin/audit');
+    $('audit').classList.toggle('hidden');
+    $('audit').innerHTML = `<h2>Audit log</h2><div class="scroll"><table><thead><tr><th>When</th><th>Who</th><th>Action</th><th>Detail</th><th>IP</th></tr></thead><tbody>${audit.map(x =>
+      `<tr><td>${when(x.at)}</td><td>${esc(x.actor)}</td><td>${esc(x.action)}</td><td>${esc(x.detail)}</td><td>${esc(x.ip)}</td></tr>`).join('')}</tbody></table></div>`;
+  };
+
+  api('/api/admin/me').then(start).catch(() => showLogin());
+})();
+</script>
+</body>
+</html>

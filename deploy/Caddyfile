@@ -25,3 +25,15 @@
 	}
 	# No response compression: token streams (SSE) must reach the client unbuffered.
 }
+
+# Provider portal. Identity documents are uploaded here, so allow larger bodies than the API.
+{$PROVIDER_DOMAIN:provider.kitani.ai} {
+	request_body {
+		max_size 40MB
+	}
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		-Server
+	}
+	reverse_proxy provider:8093
+}

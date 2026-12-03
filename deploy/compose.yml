@@ -37,13 +37,25 @@ services:
     restart: unless-stopped
     command: ["kitani-registry", "--network", "${SUBTENSOR_NETWORK:-finney}", "--netuid", "${NETUID}", "--host", "0.0.0.0"]
     networks: [internal]
+  provider:
+    # provider.kitani.ai: setup guide, miner status, ZDR applications and the reviewer portal.
+    build: { context: ../provider }
+    image: kitani-subnet-provider:${TAG:-latest}
+    restart: unless-stopped
+    environment:
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      KITANI_PROVIDER_ADMINS: ${PROVIDER_ADMINS:-}
+    secrets: [database_url, postgres_ca, kitani_provider_document_key, kitani_provider_session_key]
+    extra_hosts: ["host.docker.internal:host-gateway", "kitani-postgres:host-gateway"]
+    depends_on: [gateway, registry]
+    networks: [internal]
   caddy:
     image: caddy:2.10.2
     restart: unless-stopped
     ports: ["80:80", "443:443"]
-    environment: { SUBNET_DOMAIN: "${SUBNET_DOMAIN:-subnet.kitani.ai}", API_HOST_IP: "${API_HOST_IP:?set API_HOST_IP}" }
+    environment: { SUBNET_DOMAIN: "${SUBNET_DOMAIN:-subnet.kitani.ai}", PROVIDER_DOMAIN: "${PROVIDER_DOMAIN:-provider.kitani.ai}", API_HOST_IP: "${API_HOST_IP:?set API_HOST_IP}" }
     volumes: [./Caddyfile:/etc/caddy/Caddyfile:ro, ./site:/srv/site:ro, caddy_data:/data]
-    depends_on: [gateway]
+    depends_on: [gateway, provider]
     networks: [internal]
 networks:
   internal: {}
@@ -56,3 +68,6 @@ secrets:
   kitani_subnet_epoch_key: { file: ./secrets/kitani_subnet_epoch_key }
   kitani_subnet_metrics_token: { file: ./secrets/kitani_subnet_metrics_token }
   kitani_subnet_reference_key: { file: ./secrets/kitani_subnet_reference_key }
+  # 32 random bytes as hex each (openssl rand -hex 32). Back up the document key: without it, uploaded IDs can't be read.
+  kitani_provider_document_key: { file: ./secrets/kitani_provider_document_key }
+  kitani_provider_session_key: { file: ./secrets/kitani_provider_session_key }
