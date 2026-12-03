@@ -13,6 +13,8 @@ type JsonLike = Record<string, unknown>;
 /** Accumulates the text a model produced (content, reasoning, refusals, tool calls) across chunks. */
 export class OutputCounter {
   private text = '';
+  /** Text outside tool calls: vLLM <0.31 drops the logprobs of tool-call tokens its parser holds back. */
+  private plain = '';
   /** Tool calls seen (their JSON wrapper is not in the delivered text). */
   toolCalls = 0;
   private take(v: unknown) {
@@ -24,8 +26,8 @@ export class OutputCounter {
     for (const c of choices) {
       if (!isObject(c)) continue;
       const e = c.delta ?? c.message;
-      if (!isObject(e)) { this.take(c.text); continue; }
-      for (const f of ['content', 'reasoning_content', 'reasoning', 'refusal']) this.take(e[f]);
+      if (!isObject(e)) { const before = this.text.length; this.take(c.text); this.plain += this.text.slice(before); continue; }
+      for (const f of ['content', 'reasoning_content', 'reasoning', 'refusal']) { const before = this.text.length; this.take(e[f]); this.plain += this.text.slice(before); }
       const calls = [...(Array.isArray(e.tool_calls) ? e.tool_calls : []), ...(isObject(e.function_call) ? [{ function: e.function_call }] : [])];
       for (const call of calls) if (isObject(call) && isObject(call.function)) {
         if (typeof call.function.name === 'string' && call.function.name) this.toolCalls++;
@@ -34,5 +36,6 @@ export class OutputCounter {
     }
   }
   delivered() { return this.text; }
+  deliveredOutsideToolCalls() { return this.plain; }
   count() { return estimateTokens(this.text); }
 }

@@ -1,7 +1,7 @@
 import type {ZdrPolicy} from './zdr';
 import type { Server, ServerWebSocket } from 'bun';
 import { validateChat, type ChatRequest } from './lib/chat';
-import { estimatePrompt, OutputCounter } from './lib/tokens';
+import { estimatePrompt, estimateTokens, OutputCounter } from './lib/tokens';
 import { encodeEvent, DONE } from './lib/sse';
 import { ApiError, publicError } from './lib/errors';
 import type { ContextLimits } from './context';
@@ -74,9 +74,15 @@ export class TokenCounter {
   }
   count() {
     const d = this.delivered();
-    return this.positions > 0 ? Math.min(this.positions, this.allowance(d)) : d;
+    // Never below the gateway's own count of what was delivered (tool-call logprobs may be missing).
+    return this.positions > 0 ? Math.min(Math.max(this.positions, d), this.allowance(d)) : d;
   }
-  missingLogprobs() { const d = this.delivered(); return d >= 8 && this.positions < d * 0.5; }
+  /** Judged on text outside tool calls only: vLLM before 0.31 drops logprobs for tool-call argument tokens its
+   *  parser buffers (arrays, objects, numbers), so an honest tool call can arrive with far fewer positions. */
+  missingLogprobs() {
+    const t = this.text.deliveredOutsideToolCalls(), d = this.tokenizer ? this.tokenizer.count(t) : estimateTokens(t);
+    return d >= 8 && this.positions < d * 0.5;
+  }
   source() {
     if (this.positions === 0) return 'text';
     return this.positions <= this.allowance(this.delivered()) ? 'logprobs' : 'capped';

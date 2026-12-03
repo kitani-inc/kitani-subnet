@@ -149,3 +149,16 @@ test('a second reference of a GPU type counts toward that type', () => {
 test('seeded references have looser limits', () => {
   expect(seededThresholds({ top1: 0.85, overlap: 0.85, distance: 0.25 })).toEqual({ top1: 0.75, overlap: 0.82, distance: 0.5 });
 });
+
+test('a tool call whose argument tokens arrive without logprobs (vLLM < 0.31) is not missing_logprobs, and is billed in full', () => {
+  const { TokenCounter } = require('../src/app');
+  const c = new TokenCounter();
+  const args = JSON.stringify({ items: Array.from({ length: 200 }, (_, i) => i), opts: { deep: true, n: 1.5 } });
+  c.add({ choices: [{ delta: { content: 'Sure.' }, logprobs: { content: [{ token: 'Sure', top_logprobs: [] }, { token: '.', top_logprobs: [] }] } }] });
+  c.add({ choices: [{ delta: { tool_calls: [{ index: 0, function: { name: 'run', arguments: args } }] }, logprobs: { content: Array.from({ length: 10 }, () => ({ token: 'x', top_logprobs: [] })) } }] });
+  expect(c.missingLogprobs()).toBe(false);
+  expect(c.count()).toBeGreaterThanOrEqual(Math.ceil(Buffer.byteLength('Sure.' + 'run' + args) / 4));
+  const cheat = new TokenCounter();
+  cheat.add({ choices: [{ delta: { content: 'word '.repeat(100) } }] });
+  expect(cheat.missingLogprobs()).toBe(true);
+});
