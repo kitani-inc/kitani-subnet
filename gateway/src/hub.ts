@@ -315,7 +315,9 @@ export class Hub {
   miners() {
     return [...this.byHotkey.values()].filter(s => s.state === 'serving').map(s => ({
       hotkey: s.hello!.hotkey, tier: s.tier, since: s.servingSince ?? null,
-      models: [...s.models].filter(([, m]) => m.verified).map(([id]) => id).sort() }));
+      models: [...s.models].filter(([, m]) => m.verified).map(([id]) => id).sort(),
+      gpu: s.hello!.gpu_class ? gpuType(s.hello!.gpu_class) : null,
+      slots: Object.fromEntries([...s.models].filter(([, m]) => m.verified).map(([id, m]) => [id, { max: m.max, active: m.active }])) }));
   }
 
   /** An open-tier operator approval never sets or substitutes an attestation verdict. */

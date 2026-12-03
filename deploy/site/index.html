@@ -42,6 +42,22 @@
   .muted { color:var(--muted); }
   .empty { padding:24px; text-align:center; color:var(--muted); }
   .note { font-size:13px; margin-top:12px; }
+
+  :root { --water:#3b82f6; --water2:#60a5fa; --rim:#d4d4d8; }
+  @media (prefers-color-scheme: dark) { :root { --water:#2563eb; --water2:#3b82f6; --rim:#3f3f46; } }
+  .pools { display:grid; grid-template-columns:repeat(auto-fit,minmax(260px,1fr)); gap:16px; }
+  .pool { border:1px solid var(--line); border-radius:12px; padding:16px; }
+  .pool h3 { font-size:15px; font-weight:600; margin:0; }
+  .pool .sub { color:var(--muted); font-size:12px; font-variant-numeric:tabular-nums; margin-bottom:8px; }
+  .pool svg { display:block; width:100%; height:auto; }
+  .pool .legend { display:flex; flex-wrap:wrap; gap:4px 12px; font-size:12px; color:var(--muted); margin-top:8px; }
+  .pool .legend i { display:inline-block; width:8px; height:8px; border-radius:50%; margin-right:5px; vertical-align:0; }
+  .bub { transform-box:fill-box; transform-origin:center; animation:bob 4s ease-in-out infinite; }
+  .bub:hover circle { stroke:var(--fg); stroke-width:2; }
+  @keyframes bob { 0%,100% { transform:translateY(0); } 50% { transform:translateY(-3px); } }
+  .wave { animation:wave 6s linear infinite; }
+  @keyframes wave { from { transform:translateX(0); } to { transform:translateX(-200px); } }
+  @media (prefers-reduced-motion: reduce) { .bub, .wave { animation:none; } }
 </style>
 </head>
 <body>
@@ -58,6 +74,15 @@
       <dt>Epoch key</dt><dd><code>81dce40251c3505738716aabcf4b711e5fd47fa13630408427684d8dab794d8f</code></dd>
     </dl>
   </div>
+
+  <section id="capacity" aria-labelledby="cap-title">
+    <div class="head">
+      <h2 id="cap-title">Capacity</h2>
+      <div class="meta" id="cap-meta">Loading…</div>
+    </div>
+    <div class="pools" id="pools"><div class="empty">Loading…</div></div>
+    <p class="note">One pool per model. Each bubble is a miner, sized by the concurrent requests it accepts; the water is how much of the pool is busy right now.</p>
+  </section>
 
   <section id="leaderboard" aria-labelledby="lb-title">
     <div class="head">
@@ -98,6 +123,81 @@
     const s = Math.max(0, Math.round((ends - Date.now()) / 1000));
     $('s-ends').textContent = Math.floor(s / 60) + 'm ' + String(s % 60).padStart(2, '0') + 's';
   }
+
+  const NS = 'http://www.w3.org/2000/svg';
+  const PALETTE = ['#f97316','#a855f7','#10b981','#eab308','#ec4899','#06b6d4','#84cc16','#f43f5e'];
+  const gpuColor = new Map();
+  const colorOf = g => { g = g || 'unknown'; if (!gpuColor.has(g)) gpuColor.set(g, PALETTE[gpuColor.size % PALETTE.length]); return gpuColor.get(g); };
+  const gpuName = g => {
+    if (!g) return 'GPU not reported';
+    const m = g.match(/^(rtx)?(pro)?(\d{4})/) ;
+    if (m) return 'RTX ' + (m[2] ? 'PRO ' : '') + m[3];
+    const d = g.match(/^([a-z])(\d{2,3})/); return d ? d[1].toUpperCase() + d[2] : g.toUpperCase();
+  };
+  function sv(tag, attrs) { const e = document.createElementNS(NS, tag); for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v); return e; }
+  // Place circles inside a circle of radius R: biggest first, each at the first free spot on a spiral.
+  function pack(radii, R) {
+    const out = [];
+    for (const r of radii) {
+      let spot = null;
+      for (let t = 0; t < 4000 && !spot; t++) {
+        const a = t * 0.35, d = 1.2 * Math.sqrt(t) * 2.2, x = Math.cos(a) * d, y = Math.sin(a) * d;
+        if (Math.hypot(x, y) + r > R - 2) continue;
+        if (out.every(c => Math.hypot(c.x - x, c.y - y) >= c.r + r + 2)) spot = { x, y, r };
+      }
+      out.push(spot || { x: 0, y: 0, r: 0 });
+    }
+    return out;
+  }
+  function pool(model, miners) {
+    const max = miners.reduce((a, m) => a + m.slot.max, 0), active = miners.reduce((a, m) => a + m.slot.active, 0);
+    const card = el('div', { class: 'pool' });
+    card.append(el('h3', { title: model }, model.split('/').pop()));
+    card.append(el('div', { class: 'sub' }, miners.length + (miners.length === 1 ? ' miner' : ' miners') + ' · ' + max.toLocaleString() + ' slots · ' + active + ' busy'));
+    const R = 100, svg = sv('svg', { viewBox: '-110 -110 220 220', role: 'img', 'aria-label': model + ': ' + miners.length + ' miners, ' + max + ' slots' });
+    const id = 'clip' + Math.random().toString(36).slice(2);
+    const defs = sv('defs', {}); const clip = sv('clipPath', { id }); clip.append(sv('circle', { r: R })); defs.append(clip); svg.append(defs);
+    svg.append(sv('circle', { r: R + 4, fill: 'none', stroke: 'var(--rim)', 'stroke-width': 3 }));
+    const g = sv('g', { 'clip-path': 'url(#' + id + ')' });
+    g.append(sv('circle', { r: R, fill: 'var(--code)' }));
+    const level = R - 2 * R * Math.max(0.04, max ? active / max : 0);
+    let d = 'M-300 ' + level; for (let x = -300; x < 300; x += 50) d += ' q12.5 -6 25 0 t25 0'; d += ' V120 H-300 Z';
+    const w2 = sv('path', { d, fill: 'var(--water)', opacity: .25, class: 'wave', style: 'animation-duration:9s' });
+    const w1 = sv('path', { d, fill: 'var(--water2)', opacity: .35, class: 'wave', transform: 'translate(0 3)' });
+    g.append(w2, w1);
+    const sorted = [...miners].sort((a, b) => b.slot.max - a.slot.max);
+    // Area ∝ slots, but no bubble wider than ~45% of the pool, so small miners always fit around a big one.
+    let radii = sorted.map(m => Math.sqrt(m.slot.max));
+    const k = Math.min(Math.sqrt(0.5 * R * R / radii.reduce((a, r) => a + r * r, 1)), 0.45 * R / (radii[0] || 1));
+    radii = radii.map(r => Math.max(3.5, r * k));
+    let spots = pack(radii, R);
+    for (let shrink = 0.9; spots.some(c => !c.r) && shrink > 0.3; shrink -= 0.1) spots = pack(radii.map(r => Math.max(3, r * shrink)), R);
+    sorted.forEach((m, i) => {
+      const c = spots[i]; if (!c.r) return;
+      const b = sv('g', { class: 'bub', style: 'animation-delay:' + (-(i * 0.37) % 4).toFixed(2) + 's' });
+      const t = sv('title', {}); t.textContent = short(m.hotkey) + ' · ' + gpuName(m.gpu) + ' · ' + m.slot.active + '/' + m.slot.max + ' busy'; b.append(t);
+      b.append(sv('circle', { cx: c.x, cy: c.y, r: c.r, fill: colorOf(m.gpu), 'fill-opacity': .85, stroke: 'var(--bg)', 'stroke-width': 1 }));
+      if (m.slot.active) b.append(sv('circle', { cx: c.x, cy: c.y, r: Math.max(1.5, c.r * Math.sqrt(m.slot.active / m.slot.max)), fill: '#fff', 'fill-opacity': .45 }));
+      g.append(b);
+    });
+    svg.append(g); card.append(svg);
+    const legend = el('div', { class: 'legend' });
+    const byGpu = new Map(); for (const m of miners) byGpu.set(m.gpu, (byGpu.get(m.gpu) || 0) + 1);
+    for (const [gpu, n] of [...byGpu].sort((a, b) => b[1] - a[1])) { const s = el('span'); const dot = el('i'); dot.style.background = colorOf(gpu); s.append(dot, document.createTextNode(gpuName(gpu) + ' × ' + n)); legend.append(s); }
+    card.append(legend);
+    return card;
+  }
+  function pools(miners) {
+    const byModel = new Map();
+    for (const m of miners) if (m.online) for (const [model, slot] of Object.entries(m.slots || {})) {
+      if (!byModel.has(model)) byModel.set(model, []); byModel.get(model).push({ ...m, slot });
+    }
+    const box = $('pools'); box.replaceChildren();
+    const total = [...byModel.values()].flat().reduce((a, m) => a + m.slot.max, 0);
+    $('cap-meta').textContent = total.toLocaleString() + ' concurrent requests across ' + byModel.size + (byModel.size === 1 ? ' model' : ' models');
+    if (!byModel.size) { box.append(el('div', { class: 'empty' }, 'No miners online.')); return; }
+    for (const [model, ms] of [...byModel].sort((a, b) => b[1].length - a[1].length)) box.append(pool(model, ms));
+  }
   async function load() {
     try {
       const r = await fetch('/v1/subnet/leaderboard', { cache: 'no-store' });
@@ -105,6 +205,7 @@
       const b = await r.json();
       ends = b.epoch.ends; countdown();
       const miners = b.miners;
+      pools(miners);
       $('s-online').textContent = miners.filter(m => m.online).length;
       $('s-requests').textContent = miners.reduce((a, m) => a + m.epoch_requests, 0).toLocaleString();
       $('lb-meta').textContent = 'Epoch ' + b.epoch.current + (b.epoch.last_closed ? ' · last closed ' + b.epoch.last_closed : '') +
