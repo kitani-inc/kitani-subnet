@@ -1,6 +1,6 @@
 import { Challenges, verifyHello, type Hello, type Tier } from './identity';
 import type { Attestor, AttestationFrame, Verdict } from './attestation';
-import { minerRequest, positionsFromChunks, probeBody, realisticMaxTokens, scoreAny, type Fingerprint, type Position, type Score } from './verify';
+import { minerRequest, positionsFromChunks, probeBody, realisticMaxTokens, scoreAny, nearPrimary, hasReference, MAX_SEEDED_PER_MODEL, type Fingerprint, type Position, type Score } from './verify';
 
 /** One log line per model test, so a failed admission can be diagnosed from the gateway side. */
 function logScore(when: string, hotkey: string, model: string, r: Score | { pass: false; reason: string }) {
@@ -30,6 +30,8 @@ export interface HubOptions {
   /** A failed re-check is retried with the model idle (no new traffic routed to it) for up to this
    *  long, because batching shifts NVFP4 numerics enough to fail an honest miner under load. */
   recheckIdleWaitMs?: number;
+  /** Store a reference for a GPU class (first come). Resolves false if one already exists. */
+  seedReference?: (model: string, hardware: string, hotkey: string, fp: Fingerprint) => Promise<boolean>;
   now?: () => number;
 }
 
@@ -144,7 +146,9 @@ export class Hub {
     for (const [model, slot] of s.models) {
       const fp = this.o.fingerprints.get(model);
       if (!fp) { results[model] = { pass: false, reason: 'unknown_model' }; logScore('admission', s.hello!.hotkey, model, results[model]); continue; }
-      const score = await this.verify(s, fp);
+      let score = await this.verify(s, fp);
+      if (!score.pass && score.observed) score = await this.seed(s, model, fp, score);
+      delete score.observed;
       results[model] = score;
       slot.verified = score.pass;
       await this.o.events.check(s.hello!.hotkey, 'verify', score.pass, model, score.reason);
@@ -157,8 +161,22 @@ export class Hub {
     s.socket.send(JSON.stringify({ type: 'admit', models: admitted, results }));
   }
 
+  /** The first miner of a GPU class with no reference yet, whose answers are close to the primary
+   *  reference, becomes that class's reference. */
+  private async seed(s: Session, model: string, fp: Fingerprint, score: Score & { observed?: Map<string, Position[]> }) {
+    const gpu = s.hello?.gpu_class, observed = score.observed!;
+    if (!gpu || !this.o.seedReference || hasReference(fp, gpu) || (fp.variants?.length ?? 0) >= MAX_SEEDED_PER_MODEL
+      || !nearPrimary(fp, observed)) return score;
+    const ref: Fingerprint = { model, max_tokens: fp.max_tokens, thresholds: fp.thresholds, hardware: gpu,
+      probes: fp.probes.map(p => ({ id: p.id, messages: p.messages, positions: observed.get(p.id)! })) };
+    if (!(await this.o.seedReference(model, gpu, s.hello!.hotkey, ref))) return score;
+    (fp.variants ??= []).push(ref);
+    console.log(`reference seeded model=${model} hardware=${gpu} hotkey=${s.hello!.hotkey}`);
+    return { ...scoreAny(fp, observed), observed };
+  }
+
   /** Probe one model. Probes go through the same serve path as customer traffic. */
-  async verify(s: Session, fp: Fingerprint): Promise<Score> {
+  async verify(s: Session, fp: Fingerprint): Promise<Score & { observed?: Map<string, Position[]> }> {
     const observed = new Map<string, Position[]>();
     for (const probe of fp.probes) {
       const chunks: unknown[] = [];
@@ -166,7 +184,8 @@ export class Hub {
       catch (e) { return { top1: 0, overlap: 0, distance: Infinity, compared: 0, pass: false, reason: 'probe_failed:' + (e as Error).message }; }
       observed.set(probe.id, positionsFromChunks(chunks));
     }
-    const score = scoreAny(fp, observed);
+    const score: Score & { observed?: Map<string, Position[]> } = scoreAny(fp, observed);
+    if (!score.pass) score.observed = observed;
     if (!score.pass && fp.probes.length) {
       // First tokens only (never the prompt): enough to tell GPU noise from a template or reasoning mismatch.
       const p = fp.probes[0], got = observed.get(p.id) ?? [];

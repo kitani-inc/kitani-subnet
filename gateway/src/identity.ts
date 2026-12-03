@@ -32,6 +32,8 @@ export interface Hello {
   /** 'private' = TEE-attested (default). 'open' = any GPU, model-verified and spot-checked only. */
   tier?: Tier;
   version: string; signature: string;
+  /** Self-reported GPU model, e.g. 'rtx5090'. Unverified: only picks which reference may be seeded. */
+  gpu_class?: string;
 }
 
 /** The tier is signed too, so nobody between miner and gateway can downgrade or upgrade it. */
@@ -52,6 +54,7 @@ export async function verifyHello(nonce: string, hello: Hello) {
   if (!validHotkey(hello.hotkey) || !/^[0-9a-f]{64}$/.test(hello.session_key)) return false;
   if (!/^(0x)?[0-9a-f]{128}$/.test(hello.signature)) return false;
   if (hello.tier !== undefined && hello.tier !== 'private' && hello.tier !== 'open') return false;
+  if (hello.gpu_class !== undefined && (typeof hello.gpu_class !== 'string' || !/^[a-z0-9]{0,40}$/.test(hello.gpu_class))) return false;
   if (!Array.isArray(hello.models) || !hello.models.length || hello.models.length > 16) return false;
   for (const m of hello.models) if (typeof m?.id !== 'string' || !Number.isInteger(m.max_concurrency) || m.max_concurrency < 1 || m.max_concurrency > 256) return false;
   const sig = hello.signature.startsWith('0x') ? hello.signature : '0x' + hello.signature;

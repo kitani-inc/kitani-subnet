@@ -25,9 +25,11 @@ const attestor = new Attestor('http://attest', (async (_: string, init: any) => 
   return Response.json(ok ? { ok: true, gpus: 1 } : { ok: false, reason: 'report_data_mismatch' });
 }) as any);
 const registered = new Set<string>();
+const seeded = new Map<string, string>();
 const hub = new Hub({ attestor, fingerprints: new Map([[MODEL, makeFingerprint(MODEL, 'qwen-real', 8)]]),
   isRegistered: h => registered.size === 0 || registered.has(h),
-  events: { check: (h, k, ok, m, d) => epochs.recordCheck(h, k, ok, m, d) }, attestationTtlMs: 3_600_000, requestTimeoutMs: 1500, openTier: true });
+  events: { check: (h, k, ok, m, d) => epochs.recordCheck(h, k, ok, m, d) }, attestationTtlMs: 3_600_000, requestTimeoutMs: 1500, openTier: true,
+  seedReference: async (m, h, k) => { const key = m + '|' + h; if (seeded.has(key)) return false; seeded.set(key, k); return true; } });
 const context = new ContextLimits(sql);
 const deps: AppDeps = { context, hub, epochs, internalKey: INTERNAL };
 let server: ReturnType<typeof serve>, base = '', wsUrl = '';
@@ -425,4 +427,19 @@ test('ZDR retries recheck approval and cannot fall through to an unapproved mine
  let reads=0;deps.zdrPolicy={approvedHotkeys:async()=>{reads++;return new Set(reads===1?[m.hotkey]:[])}};
  expect((await zdrChat()).status).toBe(429);expect(reads).toBeGreaterThan(1);
  expect(await sql`SELECT * FROM subnet_served`).toHaveLength(0);
+});
+
+test('the first close-enough miner of a GPU class seeds its reference; a wrong model cannot', async () => {
+  const cheat = await join_({ seed: 'qwen-cheap', tier: 'open', gpu: 'fakegpu' });
+  expect(cheat.verdict.type).toBe('deny');
+  expect(seeded.size).toBe(0);
+  const noGpu = await join_({ seed: 'qwen-real', noise: 1.5, tier: 'open' });
+  expect(noGpu.verdict.type).toBe('deny');                         // near miss, but no GPU class reported
+  const first = await join_({ seed: 'qwen-real', noise: 1.5, tier: 'open', gpu: 'rtx5090' });
+  expect(first.verdict).toMatchObject({ type: 'admit', models: [MODEL] });
+  expect(seeded.get(MODEL + '|rtx5090')).toBeTruthy();
+  expect(first.verdict.results[MODEL].reference).toBe('rtx5090');
+  const again = await join_({ seed: 'qwen-cheap', tier: 'open', gpu: 'rtx5090' });
+  expect(again.verdict.type).toBe('deny');                         // the class has a reference now
+  expect(seeded.size).toBe(1);
 });

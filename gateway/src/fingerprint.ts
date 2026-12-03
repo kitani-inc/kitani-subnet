@@ -5,7 +5,7 @@
  *
  * Another GPU class (its kernels give slightly different numbers) gets its own reference with the same
  * prompts: `--like fingerprints/<model>.json --hardware rtx5090` reuses that file's prompts and thresholds
- * and writes `<model>@rtx5090.json` next to it. Capture it on a machine Kitani controls, never a miner's.
+ * and writes `<model>@rtx5090.json` next to it.
  */
 import { writeFileSync, readFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';

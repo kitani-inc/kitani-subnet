@@ -106,3 +106,9 @@ def test_upstream_alias_is_sent_upstream():
             await m.serve(http, lambda f: asyncio.sleep(0), "s", {"model": "qwen/qwen3.8-27b-uncensored", "messages": []})
     asyncio.run(go())
     assert seen == ["Qwen3.8-27B-Uncensored-NVFP4"]
+
+
+def test_gpu_class_is_normalised():
+    from kitani_miner.main import gpu_class_of
+    assert gpu_class_of("NVIDIA GeForce RTX 5090") == "rtx5090"
+    assert gpu_class_of("NVIDIA B200") == "b200"

@@ -7,6 +7,7 @@ import { Attestor } from './attestation';
 import { Hub } from './hub';
 import { Epochs } from './scoring';
 import { loadFingerprints } from './verify';
+import { References } from './references';
 import { loadTokenizers } from './tokenizer';
 import { serve } from './app';
 import { SpotChecker } from './spot';
@@ -46,6 +47,11 @@ const registry = process.env.KITANI_SUBNET_REGISTRY === 'off' && !config.product
         return r.ok && (await r.json() as any).registered === true; } catch { return false; }
     };
 const fingerprints = loadFingerprints(process.env.KITANI_SUBNET_FINGERPRINTS ?? join(import.meta.dir, '../fingerprints'));
+let references: References | null = new References(sql);
+try { await sql.unsafe(await Bun.file(join(import.meta.dir, '../schema/102-subnet-references.sql')).text()); }
+catch (e: any) { if (e?.errno !== '42501') throw e; }
+try { await references.load(fingerprints); }
+catch (e) { console.error('subnet_references unavailable (apply schema/102-subnet-references.sql); GPU-class references off', e); references = null; }
 // Billing counts tokens with each model's own tokenizer; in production every served model needs one.
 const tokenizers = loadTokenizers(process.env.KITANI_SUBNET_TOKENIZERS ?? join(import.meta.dir, '../tokenizers'), fingerprints.keys());
 const missingTokenizers = [...fingerprints.keys()].filter(m => !tokenizers.has(m));
@@ -53,6 +59,7 @@ if (missingTokenizers.length && config.production) throw new Error(`no tokenizer
 const hub = new Hub({
   attestor: config.tee ? new Attestor(config.attestUrl) : null,
   fingerprints,
+  seedReference: references ? (m, h, k, fp) => references!.add(m, h, k, fp) : undefined,
   isRegistered: registry,
   events: { check: (h, k, ok, m, d) => epochs.recordCheck(h, k, ok, m, d) },
   attestationTtlMs: config.attestationTtlSeconds * 1000,

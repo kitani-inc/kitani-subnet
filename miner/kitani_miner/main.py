@@ -8,7 +8,9 @@ import json
 import logging
 import os
 import random
+import re
 import secrets
+import subprocess
 
 import httpx
 import websockets
@@ -17,6 +19,21 @@ from .tee import attestation_frame
 
 log = logging.getLogger("kitani-miner")
 VERSION = "0.1.0"
+
+
+def detect_gpu_class() -> str:
+    """First GPU's name from nvidia-smi, normalised: 'NVIDIA GeForce RTX 5090' -> 'rtx5090'."""
+    try:
+        out = subprocess.run(["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
+                             capture_output=True, text=True, timeout=10).stdout.splitlines()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return gpu_class_of(out[0]) if out else ""
+
+
+def gpu_class_of(name: str) -> str:
+    n = re.sub(r"\b(nvidia|geforce)\b", "", name.lower())
+    return re.sub(r"[^a-z0-9]+", "", n)[:40]
 
 
 def hello_message(nonce: str, hotkey: str, session_key: str, models: list[dict], tier: str = "private") -> str:
@@ -35,10 +52,11 @@ class Miner:
     def __init__(self, keypair, gateway_ws: str, upstream: str, models: dict[str, int], tee: bool = True,
                  gpu: bool = True, upstream_key: str = "", attest=attestation_frame, tier: str = "private",
                  ca_file: str | None = None, upstream_models: dict[str, str] | None = None,
-                 upstream_ca: str | None = None):
+                 upstream_ca: str | None = None, gpu_class: str = ""):
         self.keypair, self.url, self.upstream = keypair, gateway_ws, upstream.rstrip("/")
         self.models = [{"id": m, "max_concurrency": c} for m, c in models.items()]
         self.tee, self.gpu, self.attest, self.tier = tee, gpu, attest, tier
+        self.gpu_class = gpu_class
         self.ssl = None
         if ca_file:
             import ssl
@@ -73,7 +91,7 @@ class Miner:
                     hk = self.keypair.ss58_address
                     sig = self.keypair.sign(hello_message(f["nonce"], hk, session_key, self.models, self.tier).encode())
                     await send({"type": "hello", "hotkey": hk, "session_key": session_key, "models": self.models, "tier": self.tier,
-                                "version": VERSION, "signature": sig.hex()})
+                                "version": VERSION, "signature": sig.hex(), "gpu_class": self.gpu_class})
                 elif t == "attest":
                     await send(await asyncio.to_thread(self.attest, f["nonce"], session_key, self.gpu))
                 elif t == "admit":
@@ -149,6 +167,7 @@ def main():
                    help="private: TEE-attested (TDX + NVIDIA CC). open: any GPU, model-verified and spot-checked")
     a.add_argument("--no-tee", action="store_true", help="development gateways only")
     a.add_argument("--no-gpu-evidence", action="store_true")
+    a.add_argument("--gpu-class", help="GPU model reported to the gateway (default: from nvidia-smi, e.g. rtx5090)")
     a.add_argument("--ca-file", help="trust this CA for the gateway's TLS certificate (private deployments)")
     a.add_argument("--upstream-model", action="append", default=[],
                    help="model_id=served_name when the local server uses another name, repeatable")
@@ -159,7 +178,7 @@ def main():
     gateways = args.gateway or ["wss://subnet.kitani.ai/v1/subnet/miner"]
     kp = Wallet(name=args.wallet, hotkey=args.hotkey).hotkey
     miners = [Miner(kp, url, args.upstream, share, tee=not (args.no_tee or args.tier == "open"),
-                    gpu=not args.no_gpu_evidence, tier=args.tier, ca_file=args.ca_file,
+                    gpu=not args.no_gpu_evidence, tier=args.tier, gpu_class=args.gpu_class or detect_gpu_class(), ca_file=args.ca_file,
                     upstream_key=os.environ.get("KITANI_MINER_UPSTREAM_KEY", ""),
                     upstream_models=dict(m.split("=", 1) for m in args.upstream_model), upstream_ca=args.upstream_ca)
               for url, share in zip(gateways, split_concurrency(models, len(gateways)))]
