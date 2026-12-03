@@ -271,8 +271,9 @@ export function createApp(deps: Deps) {
       if (deps.adminEmails.includes(email)) {
         const link = `${deps.baseUrl}/admin#login=${deps.links.issue(email)}`;
         await deps.mail(email, 'Sign in to Kitani provider review',
-          `Sign in to the Kitani provider review page:\n\n${link}\n\nThe link works once and expires in 15 minutes. Requested from IP ${ip(r)}. If this wasn't you, ignore this email.`);
-        await audit(email, 'login_link_sent', null, '', r);
+          `Sign in to the Kitani provider review page:\n\n${link}\n\nThe link works once and expires in 15 minutes. Requested from IP ${ip(r)}. If this wasn't you, ignore this email.`)
+          .then(() => audit(email, 'login_link_sent', null, '', r))
+          .catch(e => { console.error('login email', e); return audit(email, 'login_email_failed', null, String(e).slice(0, 300), r); });
       } else await audit(email.slice(0, 254) || 'unknown', 'login_denied', null, '', r);
       return json({ ok: true });
     }
