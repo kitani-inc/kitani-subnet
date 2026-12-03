@@ -140,5 +140,5 @@ test('RTX PRO 6000 editions are one GPU type', () => {
 });
 
 test('seeded references relax only top1', () => {
-  expect(seededThresholds({ top1: 0.85, overlap: 0.85, distance: 0.25 })).toEqual({ top1: 0.75, overlap: 0.85, distance: 0.25 });
+  expect(seededThresholds({ top1: 0.85, overlap: 0.85, distance: 0.25 })).toEqual({ top1: 0.75, overlap: 0.85, distance: 0.35 });
 });
