@@ -240,6 +240,36 @@ export async function chat(deps: AppDeps, request: Request): Promise<Response> {
     choices: [{ index: 0, message, finish_reason: finish_reason ?? 'stop' }], usage }, { headers });
 }
 
+const boards = new WeakMap<AppDeps, { at: number; value: Promise<unknown> }>();
+/**
+ * Public leaderboard: miners online now, what each served this epoch, and the last closed epoch's
+ * weights and stats. Everything here is public anyway (hotkeys, weights); cached 30 s.
+ */
+export function leaderboard(deps: AppDeps) {
+  const cached = boards.get(deps);
+  if (cached && Date.now() - cached.at < 30_000) return cached.value;
+  const value = (async () => {
+    const [live, last] = await Promise.all([deps.epochs.currentServed(), deps.epochs.latest().catch(() => null)]);
+    const closed = last ? JSON.parse(last.payload) as { epoch: number; weights: { hotkey: string; weight: number }[];
+      stats: Record<string, { uptime: number; usd: number; gated: boolean }> } : null;
+    const online = new Map(deps.hub.miners().map(m => [m.hotkey, m]));
+    const served = new Map<string, { requests: number; usd: number }>(live.miners.map((m: { hotkey: string; requests: number; usd: number }) => [m.hotkey, m]));
+    const weight = new Map((closed?.weights ?? []).map(w => [w.hotkey, w.weight]));
+    const hotkeys = new Set([...online.keys(), ...served.keys(), ...Object.keys(closed?.stats ?? {})]);
+    const miners = [...hotkeys].map(hotkey => {
+      const o = online.get(hotkey), s = served.get(hotkey), st = closed?.stats[hotkey];
+      return { hotkey, online: !!o, tier: o?.tier ?? null, models: o?.models ?? [], online_since: o?.since ?? null,
+        epoch_requests: s?.requests ?? 0, epoch_usd: s?.usd ?? 0,
+        last_weight: weight.get(hotkey) ?? 0, last_uptime: st?.uptime ?? null, last_usd: st?.usd ?? null, last_gated: st?.gated ?? null };
+    }).sort((a, b) => b.last_weight - a.last_weight || b.epoch_usd - a.epoch_usd || b.epoch_requests - a.epoch_requests || a.hotkey.localeCompare(b.hotkey));
+    return { updated: Date.now(),
+      epoch: { current: live.epoch, started: live.started, ends: live.ends, last_closed: closed?.epoch ?? null }, miners };
+  })();
+  boards.set(deps, { at: Date.now(), value });
+  value.catch(() => boards.delete(deps));
+  return value;
+}
+
 /** Bun server: HTTP API plus the miner websocket. */
 export function serve(deps: AppDeps, port: number) {
   const sockets = new WeakMap<ServerWebSocket<{ ip: string }>, Socket>();
@@ -265,6 +295,8 @@ export function serve(deps: AppDeps, port: number) {
           return new Response(deps.metrics.render(), { headers: { 'content-type': 'text/plain; version=0.0.4' } });
         }
         if (url.pathname === '/v1/subnet/epochs/latest' && request.method === 'GET') return Response.json(await deps.epochs.latest());
+        if (url.pathname === '/v1/subnet/leaderboard' && request.method === 'GET')
+          return Response.json(await leaderboard(deps), { headers: { 'cache-control': 'public, max-age=30' } });
         // Customers use api.kitani.ai; only api2 calls this, with the internal key.
         if (url.pathname === '/internal/v1/chat/completions' && request.method === 'POST') return await chat(deps, request);
         if (url.pathname === '/internal/v1/models' && request.method === 'GET') {

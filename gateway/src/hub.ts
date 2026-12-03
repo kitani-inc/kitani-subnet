@@ -43,7 +43,7 @@ const MAX_QUEUED = 4 * 1024 * 1024, MAX_STREAM_BYTES = 32 * 1024 * 1024, STREAM_
 interface Session {
   socket: Socket; nonce: string; state: 'challenged' | 'attesting' | 'verifying' | 'serving' | 'closed';
   ip: string; tier: Tier;
-  hello?: Hello; attestedAt?: number; verdict?: Verdict;
+  hello?: Hello; attestedAt?: number; verdict?: Verdict; servingSince?: number;
   models: Map<string, { max: number; active: number; verified: boolean }>;
 }
 
@@ -139,7 +139,7 @@ export class Hub {
     if ((s.state as Session['state']) === 'closed') return;  // socket may close during probes
     const admitted = [...s.models].filter(([, m]) => m.verified).map(([id]) => id);
     if (!admitted.length) return this.deny(s.socket, 'no_verified_models');
-    s.state = 'serving';
+    s.state = 'serving'; s.servingSince = this.now();
     s.socket.send(JSON.stringify({ type: 'admit', models: admitted, results }));
   }
 
@@ -227,6 +227,13 @@ export class Hub {
     if (!s || !slot) return;
     slot.verified = false;
     if (![...s.models.values()].some(m => m.verified)) this.deny(s.socket, reason);
+  }
+
+  /** Public view of connected miners for the leaderboard: no IPs, no internal state. */
+  miners() {
+    return [...this.byHotkey.values()].filter(s => s.state === 'serving').map(s => ({
+      hotkey: s.hello!.hotkey, tier: s.tier, since: s.servingSince ?? null,
+      models: [...s.models].filter(([, m]) => m.verified).map(([id]) => id).sort() }));
   }
 
   tierOf(hotkey: string): Tier | undefined { return this.byHotkey.get(hotkey)?.tier; }

@@ -107,6 +107,17 @@ export class Epochs {
     return { payload: row.payload as string, signature: row.signature as string };
   }
 
+  /** Live view of the current epoch: requests served and USD charged so far per miner. */
+  async currentServed() {
+    const epoch = this.current();
+    const rows = await this.sql`SELECT s.hotkey, COUNT(*)::int AS requests,
+      COALESCE(SUM(j.charged_cost_usd) FILTER (WHERE j.status='completed'),0)::float8 AS usd
+      FROM subnet_served s LEFT JOIN jobs j ON j.id=s.job_id WHERE s.epoch=${epoch} GROUP BY s.hotkey`;
+    const seconds = this.epochBlocks * 12;
+    return { epoch, started: epoch * seconds * 1000, ends: (epoch + 1) * seconds * 1000,
+      miners: rows.map((r: any) => ({ hotkey: r.hotkey as string, requests: Number(r.requests), usd: Number(r.usd) })) };
+  }
+
   /** Jobs finishing just after an epoch ends settle in api2 a little later: wait before closing it. */
   async latest(graceMs = 10 * 60_000) {
     const closable = epochOf(this.now() - graceMs, this.epochBlocks) - 1;

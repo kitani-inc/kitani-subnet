@@ -366,3 +366,15 @@ test('with the model tokenizer, billing allows only a few tokens of parser marku
   expect(dodger.missingLogprobs()).toBe(true); expect(dodger.count()).toBe(200);
   expect(honest.missingLogprobs()).toBe(false);
 });
+test('leaderboard: online miners, this epoch\'s traffic and the last epoch, nothing private', async () => {
+  const { m } = await join_(honest);
+  await (await chat(msg)).json();
+  await Bun.sleep(100);
+  const r = await fetch(base + '/v1/subnet/leaderboard');
+  expect(r.status).toBe(200);
+  const b = await r.json();
+  const me = b.miners.find((x: any) => x.hotkey === m.hotkey);
+  expect(me).toMatchObject({ online: true, models: [MODEL], epoch_requests: 1 });
+  expect(b.epoch.ends).toBeGreaterThan(b.epoch.started);
+  expect(JSON.stringify(b)).not.toContain('127.0.0.1');            // no IPs
+});

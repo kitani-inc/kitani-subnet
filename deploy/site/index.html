@@ -4,35 +4,140 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Kitani Subnet 132</title>
-<meta name="description" content="Kitani on Bittensor: one OpenAI-compatible API, served by a decentralized network of verified GPUs.">
+<meta name="description" content="Kitani on Bittensor: one OpenAI-compatible API, served by a decentralized network of verified GPUs. Live miner leaderboard.">
 <style>
-  :root { --bg:#fafaf9; --fg:#18181b; --muted:#71717a; --line:#e4e4e7; --code:#f4f4f5; }
-  @media (prefers-color-scheme: dark) { :root { --bg:#0a0a0a; --fg:#fafafa; --muted:#a1a1aa; --line:#27272a; --code:#18181b; } }
+  :root { --bg:#fafaf9; --fg:#18181b; --muted:#71717a; --line:#e4e4e7; --code:#f4f4f5; --ok:#16a34a; --off:#a1a1aa; --bar:#18181b; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#0a0a0a; --fg:#fafafa; --muted:#a1a1aa; --line:#27272a; --code:#18181b; --ok:#22c55e; --off:#52525b; --bar:#fafafa; } }
   * { box-sizing:border-box; }
   body { margin:0; background:var(--bg); color:var(--fg); font:16px/1.6 ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif; }
-  main { max-width:600px; margin:0 auto; padding:18vh 20px 64px; }
+  main { max-width:880px; margin:0 auto; padding:12vh 16px 64px; }
+  .intro { max-width:600px; }
   .tag { color:var(--muted); font-size:13px; letter-spacing:.08em; text-transform:uppercase; }
   h1 { font-size:32px; font-weight:600; letter-spacing:-.02em; margin:8px 0 12px; }
+  h2 { font-size:20px; font-weight:600; letter-spacing:-.01em; margin:0; }
   p { color:var(--muted); margin:0 0 16px; }
-  code, pre { font:13px/1.6 ui-monospace,SFMono-Regular,Menlo,monospace; }
-  pre { background:var(--code); border:1px solid var(--line); border-radius:8px; padding:14px 16px; overflow-x:auto; margin:0 0 28px; color:var(--fg); }
+  code { font:13px/1.6 ui-monospace,SFMono-Regular,Menlo,monospace; }
   dl { display:grid; grid-template-columns:max-content 1fr; gap:10px 24px; margin:32px 0 0; padding-top:24px; border-top:1px solid var(--line); font-size:14px; }
   dt { color:var(--muted); } dd { margin:0; word-break:break-all; }
   a { color:inherit; }
+  section { margin-top:56px; padding-top:24px; border-top:1px solid var(--line); }
+  .head { display:flex; flex-wrap:wrap; align-items:baseline; justify-content:space-between; gap:8px 24px; margin-bottom:16px; }
+  .meta { color:var(--muted); font-size:13px; font-variant-numeric:tabular-nums; }
+  .stats { display:grid; grid-template-columns:repeat(auto-fit,minmax(140px,1fr)); gap:12px; margin:0 0 20px; }
+  .stat { border:1px solid var(--line); border-radius:8px; padding:12px 14px; }
+  .stat b { display:block; font-size:22px; font-weight:600; font-variant-numeric:tabular-nums; }
+  .stat span { color:var(--muted); font-size:12px; }
+  .scroll { overflow-x:auto; border:1px solid var(--line); border-radius:8px; }
+  table { width:100%; border-collapse:collapse; font-size:14px; white-space:nowrap; }
+  th, td { padding:10px 12px; text-align:left; border-bottom:1px solid var(--line); }
+  th { color:var(--muted); font-weight:500; font-size:12px; text-transform:uppercase; letter-spacing:.04em; }
+  tr:last-child td { border-bottom:0; }
+  td.num, th.num { text-align:right; font-variant-numeric:tabular-nums; }
+  .dot { display:inline-block; width:8px; height:8px; border-radius:50%; background:var(--off); margin-right:6px; vertical-align:1px; }
+  .dot.on { background:var(--ok); }
+  .hk { font:13px ui-monospace,SFMono-Regular,Menlo,monospace; text-decoration:none; border-bottom:1px dotted var(--muted); }
+  .pill { display:inline-block; font-size:12px; border:1px solid var(--line); border-radius:999px; padding:0 8px; margin-right:4px; color:var(--muted); }
+  .w { display:inline-flex; align-items:center; gap:8px; justify-content:flex-end; }
+  .w i { display:inline-block; height:6px; border-radius:3px; background:var(--bar); opacity:.8; }
+  .muted { color:var(--muted); }
+  .empty { padding:24px; text-align:center; color:var(--muted); }
+  .note { font-size:13px; margin-top:12px; }
 </style>
 </head>
 <body>
 <main>
-  <div class="tag">Bittensor · Subnet 132</div>
-  <h1>Kitani Subnet</h1>
-  <p>Kitani's GPU network on Bittensor. Miners serve requests made to the Kitani API, and every miner is checked to be running the exact model it claims.</p>
-  <dl>
-    <dt>API</dt><dd><a href="https://api.kitani.ai">api.kitani.ai</a></dd>
-    <dt>Miners</dt><dd>Connect at <code>wss://subnet.kitani.ai/v1/subnet/miner</code></dd>
-    <dt>Validators</dt><dd>Epochs at <a href="/v1/subnet/epochs/latest"><code>/v1/subnet/epochs/latest</code></a></dd>
-    <dt>Epoch key</dt><dd><code>81dce40251c3505738716aabcf4b711e5fd47fa13630408427684d8dab794d8f</code></dd>
-    <dt>Main site</dt><dd><a href="https://kitani.ai">kitani.ai</a></dd>
-  </dl>
+  <div class="intro">
+    <div class="tag">Bittensor · Subnet 132</div>
+    <h1>Kitani Subnet</h1>
+    <p>Kitani's GPU network on Bittensor. Miners serve requests made to the Kitani API, and every miner is checked to be running the exact model it claims.</p>
+    <dl>
+      <dt>API</dt><dd><a href="https://api.kitani.ai">api.kitani.ai</a></dd>
+      <dt>Mine</dt><dd><a href="https://github.com/kitani-inc/kitani-subnet-miner">github.com/kitani-inc/kitani-subnet-miner</a></dd>
+      <dt>Validate</dt><dd><a href="https://github.com/kitani-inc/kitani-subnet-validator">github.com/kitani-inc/kitani-subnet-validator</a></dd>
+      <dt>Epochs</dt><dd><a href="/v1/subnet/epochs/latest"><code>/v1/subnet/epochs/latest</code></a></dd>
+      <dt>Epoch key</dt><dd><code>81dce40251c3505738716aabcf4b711e5fd47fa13630408427684d8dab794d8f</code></dd>
+    </dl>
+  </div>
+
+  <section id="leaderboard" aria-labelledby="lb-title">
+    <div class="head">
+      <h2 id="lb-title">Leaderboard</h2>
+      <div class="meta" id="lb-meta">Loading…</div>
+    </div>
+    <div class="stats">
+      <div class="stat"><b id="s-online">–</b><span>Miners online</span></div>
+      <div class="stat"><b id="s-requests">–</b><span>Requests this epoch</span></div>
+      <div class="stat"><b id="s-usd">–</b><span>Paid traffic this epoch</span></div>
+      <div class="stat"><b id="s-ends">–</b><span>Epoch closes in</span></div>
+    </div>
+    <div class="scroll">
+      <table>
+        <thead><tr>
+          <th>#</th><th>Miner</th><th>Models</th><th>Tier</th>
+          <th class="num">Requests</th><th class="num">Paid</th><th class="num">Uptime</th><th class="num">Weight</th>
+        </tr></thead>
+        <tbody id="lb-rows"><tr><td colspan="8" class="empty">Loading…</td></tr></tbody>
+      </table>
+    </div>
+    <p class="note">Requests and Paid are for the current epoch (about 72 minutes). Uptime and Weight are from the last closed epoch, the signed result validators set on chain. Refreshes every 30 seconds.</p>
+  </section>
 </main>
+<script>
+(() => {
+  const $ = id => document.getElementById(id);
+  const usd = n => n >= 100 ? '$' + n.toFixed(0) : n >= 0.01 ? '$' + n.toFixed(2) : n > 0 ? '<$0.01' : '$0';
+  const short = h => h.slice(0, 6) + '…' + h.slice(-4);
+  const model = m => m.split('/').pop();
+  let ends = 0;
+  function el(tag, attrs, text) {
+    const e = document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs || {})) e.setAttribute(k, v);
+    if (text !== undefined) e.textContent = text;
+    return e;
+  }
+  function countdown() {
+    if (!ends) return;
+    const s = Math.max(0, Math.round((ends - Date.now()) / 1000));
+    $('s-ends').textContent = Math.floor(s / 60) + 'm ' + String(s % 60).padStart(2, '0') + 's';
+  }
+  async function load() {
+    try {
+      const r = await fetch('/v1/subnet/leaderboard', { cache: 'no-store' });
+      if (!r.ok) throw new Error(r.status);
+      const b = await r.json();
+      ends = b.epoch.ends; countdown();
+      const miners = b.miners;
+      $('s-online').textContent = miners.filter(m => m.online).length;
+      $('s-requests').textContent = miners.reduce((a, m) => a + m.epoch_requests, 0).toLocaleString();
+      $('s-usd').textContent = usd(miners.reduce((a, m) => a + m.epoch_usd, 0));
+      $('lb-meta').textContent = 'Epoch ' + b.epoch.current + (b.epoch.last_closed ? ' · last closed ' + b.epoch.last_closed : '') +
+        ' · updated ' + new Date(b.updated).toLocaleTimeString();
+      const body = $('lb-rows'); body.replaceChildren();
+      if (!miners.length) { const tr = el('tr'); tr.append(el('td', { colspan: 8, class: 'empty' }, 'No miners yet. Be the first.')); body.append(tr); return; }
+      const top = Math.max(...miners.map(m => m.last_weight), 0.0001);
+      miners.forEach((m, i) => {
+        const tr = el('tr');
+        tr.append(el('td', { class: 'muted' }, String(i + 1)));
+        const who = el('td'); who.append(el('span', { class: 'dot' + (m.online ? ' on' : ''), title: m.online ? 'Online' : 'Offline' }));
+        who.append(el('a', { class: 'hk', href: 'https://taostats.io/hotkey/' + encodeURIComponent(m.hotkey), title: m.hotkey, target: '_blank', rel: 'noopener' }, short(m.hotkey)));
+        tr.append(who);
+        const models = el('td'); if (m.models.length) m.models.forEach(x => models.append(el('span', { class: 'pill', title: x }, model(x)))); else models.append(el('span', { class: 'muted' }, '–'));
+        tr.append(models);
+        tr.append(el('td', { class: 'muted' }, m.tier || '–'));
+        tr.append(el('td', { class: 'num' }, m.epoch_requests.toLocaleString()));
+        tr.append(el('td', { class: 'num' }, usd(m.epoch_usd)));
+        tr.append(el('td', { class: 'num' }, m.last_uptime === null ? '–' : Math.round(m.last_uptime * 100) + '%'));
+        const w = el('td', { class: 'num' }); const wrap = el('span', { class: 'w' });
+        const bar = el('i'); bar.style.width = Math.round(40 * m.last_weight / top) + 'px';
+        wrap.append(bar, el('span', {}, (m.last_weight * 100).toFixed(1) + '%')); w.append(wrap); tr.append(w);
+        body.append(tr);
+      });
+    } catch (e) {
+      $('lb-meta').textContent = 'Leaderboard unavailable right now';
+    }
+  }
+  load(); setInterval(load, 30000); setInterval(countdown, 1000);
+})();
+</script>
 </body>
 </html>

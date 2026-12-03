@@ -1,7 +1,7 @@
 localhost {
 	tls internal
 	respond /metrics 404
-	@other not path / /health /v1/subnet/miner /v1/subnet/epochs/latest /internal/*
+	@other not path / /leaderboard /health /v1/subnet/miner /v1/subnet/epochs/latest /v1/subnet/leaderboard /internal/*
 	respond @other 404
 	reverse_proxy gateway:8090 {
 		flush_interval -1
