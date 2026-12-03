@@ -1,0 +1,18 @@
+[project]
+name = "kitani-validator"
+version = "0.1.0"
+description = "Kitani subnet validator: applies gateway-signed epoch weights on chain, plus the metagraph registry the gateway queries"
+requires-python = ">=3.12"
+dependencies = [
+  "bittensor==10.5.0",
+  "bittensor-wallet==4.1.1",
+  "cryptography==46.0.3",
+  "httpx==0.29.0",
+]
+[project.optional-dependencies]
+test = ["pytest"]
+[project.scripts]
+kitani-validator = "kitani_validator.main:main"
+kitani-registry = "kitani_validator.registry:main"
+[tool.pytest.ini_options]
+testpaths = ["tests"]

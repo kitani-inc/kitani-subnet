@@ -1,0 +1,309 @@
+import { Challenges, verifyHello, type Hello, type Tier } from './identity';
+import type { Attestor, AttestationFrame, Verdict } from './attestation';
+import { minerRequest, positionsFromChunks, probeBody, realisticMaxTokens, scoreFingerprint, type Fingerprint, type Position, type Score } from './verify';
+
+/** Anything that can carry text frames to one miner (a Bun ServerWebSocket in production). */
+export interface Socket { send(data: string): unknown; close(code?: number, reason?: string): unknown }
+
+export type CheckKind = 'liveness' | 'verify' | 'attest' | 'spot' | 'verifier';
+export interface Events {
+  check(hotkey: string, kind: CheckKind, ok: boolean, model?: string, detail?: string): void | Promise<void>;
+}
+export interface HubOptions {
+  attestor: Attestor | null;              // null only when TEE is off (development)
+  fingerprints: Map<string, Fingerprint>;
+  isRegistered: (hotkey: string) => boolean | Promise<boolean>;
+  events: Events;
+  attestationTtlMs: number;
+  /** Accept miners without a TEE ('open' tier). Their traffic is only sent to customers who opt in. */
+  openTier?: boolean;
+  /** Tests only: allow verifiers on the same IP as the miner they check (everything is localhost). */
+  allowSameIpPeers?: boolean;
+  requestTimeoutMs?: number;
+  now?: () => number;
+}
+
+type Frame = Record<string, any>;
+const LIVENESS_PROMPTS = ['What is the capital of Portugal?', 'Write a haiku about rain.', 'Give me three tips for better sleep.',
+  'Explain what an API is in one paragraph.', 'Translate "good morning" into Spanish and French.', 'What is 17 times 23?'];
+export const PRIVATE: ReadonlySet<Tier> = new Set(['private']);
+export const OPEN: ReadonlySet<Tier> = new Set(['open']);
+export const ALL: ReadonlySet<Tier> = new Set(['private', 'open']);
+interface Stream {
+  hotkey: string; chunks: unknown[]; done: boolean; error?: string;
+  wake?: () => void; idle?: ReturnType<typeof setTimeout>;
+  /** Bytes queued and not yet read, bytes and chunks received in total, and the most chunks allowed. */
+  queued: number; bytes: number; count: number; maxChunks: number; sizes: number[];
+}
+
+/** Largest frame a miner may send. A streamed chunk is one or a few tokens; 256 KB is generous. */
+export const MAX_FRAME = 256 * 1024;
+/** Per stream: unread bytes (a slow customer), total bytes, and an absolute deadline. */
+const MAX_QUEUED = 4 * 1024 * 1024, MAX_STREAM_BYTES = 32 * 1024 * 1024, STREAM_DEADLINE_MS = 30 * 60_000;
+interface Session {
+  socket: Socket; nonce: string; state: 'challenged' | 'attesting' | 'verifying' | 'serving' | 'closed';
+  ip: string; tier: Tier;
+  hello?: Hello; attestedAt?: number; verdict?: Verdict;
+  models: Map<string, { max: number; active: number; verified: boolean }>;
+}
+
+/**
+ * Miner sessions. A miner dials in, answers a challenge with an sr25519-signed hello, proves
+ * its TEE, then passes a token-spread test for each model before it gets any customer traffic.
+ */
+export class Hub {
+  private challenges = new Challenges();
+  private sessions = new Map<Socket, Session>();
+  private byHotkey = new Map<string, Session>();
+  private streams = new Map<string, Stream>();
+  private seq = 0;
+  private now: () => number;
+  constructor(private o: HubOptions) { this.now = o.now ?? Date.now; }
+
+  open(socket: Socket, ip = '') {
+    const nonce = this.challenges.issue();
+    this.sessions.set(socket, { socket, nonce, state: 'challenged', ip, tier: 'private', models: new Map() });
+    socket.send(JSON.stringify({ type: 'challenge', nonce, tee: this.o.attestor !== null, open_tier: !!this.o.openTier, protocol: 'kitani-subnet/v1' }));
+  }
+
+  close(socket: Socket) {
+    const s = this.sessions.get(socket);
+    if (!s) return;
+    s.state = 'closed';
+    this.sessions.delete(socket);
+    if (s.hello && this.byHotkey.get(s.hello.hotkey) === s) this.byHotkey.delete(s.hello.hotkey);
+    for (const st of this.streams.values()) if (s.hello && st.hotkey === s.hello.hotkey && !st.done) {
+      st.done = true; st.error = 'miner_disconnected'; st.wake?.();
+    }
+  }
+
+  async message(socket: Socket, raw: string) {
+    const s = this.sessions.get(socket);
+    if (!s || raw.length > MAX_FRAME) return this.deny(socket, 'frame_too_large');
+    let f: Frame;
+    try { f = JSON.parse(raw); } catch { return this.deny(socket, 'bad_frame'); }
+    if (!f || typeof f !== 'object') return this.deny(socket, 'bad_frame');
+    switch (f.type) {
+      case 'hello': return this.hello(s, f as Hello);
+      case 'attestation': return this.attestation(s, f as AttestationFrame);
+      case 'chunk': case 'done': case 'error': return this.streamFrame(s, f, raw.length);
+      case 'pong': return;
+      default: return this.deny(socket, 'unknown_frame');
+    }
+  }
+
+  private deny(socket: Socket, reason: string) {
+    try { socket.send(JSON.stringify({ type: 'deny', reason })); } catch {}
+    try { socket.close(4003, reason); } catch {}
+    this.close(socket);
+  }
+
+  private async hello(s: Session, hello: Hello) {
+    if (s.state !== 'challenged') return this.deny(s.socket, 'unexpected_hello');
+    // Consume first: a nonce never gets a second try, even after a bad signature.
+    if (!this.challenges.consume(s.nonce)) return this.deny(s.socket, 'challenge_expired');
+    if (!(await verifyHello(s.nonce, hello))) return this.deny(s.socket, 'bad_signature');
+    if (!(await this.o.isRegistered(hello.hotkey))) return this.deny(s.socket, 'not_registered');
+    s.tier = hello.tier ?? 'private';
+    if (s.tier === 'open' && !this.o.openTier) return this.deny(s.socket, 'open_tier_disabled');
+    s.hello = hello;
+    for (const m of hello.models) s.models.set(m.id, { max: m.max_concurrency, active: 0, verified: false });
+    const previous = this.byHotkey.get(hello.hotkey);
+    if (previous && previous !== s) this.deny(previous.socket, 'replaced');
+    this.byHotkey.set(hello.hotkey, s);
+    if (this.o.attestor && s.tier === 'private') { s.state = 'attesting'; s.socket.send(JSON.stringify({ type: 'attest', nonce: s.nonce })); }
+    else await this.verifyModels(s);
+  }
+
+  private async attestation(s: Session, frame: AttestationFrame) {
+    if (s.state !== 'attesting' || !s.hello || !this.o.attestor) return this.deny(s.socket, 'unexpected_attestation');
+    const verdict = await this.o.attestor.verify(s.nonce, s.hello.session_key, frame);
+    await this.o.events.check(s.hello.hotkey, 'attest', verdict.ok, undefined, verdict.reason);
+    if (!verdict.ok) return this.deny(s.socket, 'attestation_failed:' + (verdict.reason ?? 'rejected'));
+    s.verdict = verdict; s.attestedAt = this.now();
+    await this.verifyModels(s);
+  }
+
+  /** Token-spread test for every model the miner offers. Models without a fingerprint are refused. */
+  private async verifyModels(s: Session) {
+    s.state = 'verifying';
+    const results: Record<string, Score | { pass: false; reason: string }> = {};
+    for (const [model, slot] of s.models) {
+      const fp = this.o.fingerprints.get(model);
+      if (!fp) { results[model] = { pass: false, reason: 'unknown_model' }; continue; }
+      const score = await this.verify(s, fp);
+      results[model] = score;
+      slot.verified = score.pass;
+      await this.o.events.check(s.hello!.hotkey, 'verify', score.pass, model, score.reason);
+    }
+    if ((s.state as Session['state']) === 'closed') return;  // socket may close during probes
+    const admitted = [...s.models].filter(([, m]) => m.verified).map(([id]) => id);
+    if (!admitted.length) return this.deny(s.socket, 'no_verified_models');
+    s.state = 'serving';
+    s.socket.send(JSON.stringify({ type: 'admit', models: admitted, results }));
+  }
+
+  /** Probe one model. Probes go through the same serve path as customer traffic. */
+  async verify(s: Session, fp: Fingerprint): Promise<Score> {
+    const observed = new Map<string, Position[]>();
+    for (const probe of fp.probes) {
+      const chunks: unknown[] = [];
+      try { for await (const c of this.run(s, probeBody(fp, probe))) { chunks.push(c); if (positionsFromChunks(chunks).length >= fp.max_tokens) break; } }
+      catch (e) { return { top1: 0, overlap: 0, distance: Infinity, compared: 0, pass: false, reason: 'probe_failed:' + (e as Error).message }; }
+      observed.set(probe.id, positionsFromChunks(chunks));
+    }
+    return scoreFingerprint(fp, observed);
+  }
+
+  /** Re-verify a serving miner's models (called periodically). Failing a model removes it. */
+  async reverify(hotkey: string) {
+    const s = this.byHotkey.get(hotkey);
+    if (!s || s.state !== 'serving') return;
+    for (const [model, slot] of s.models) {
+      if (!slot.verified) continue;
+      const fp = this.o.fingerprints.get(model)!;
+      const score = await this.verify(s, fp);
+      await this.o.events.check(hotkey, 'verify', score.pass, model, score.reason);
+      if (!score.pass) slot.verified = false;
+    }
+    if (![...s.models.values()].some(m => m.verified)) this.deny(s.socket, 'verification_failed');
+  }
+
+  /** Liveness: a tiny probe on one verified model. */
+  async liveness(hotkey: string) {
+    const s = this.byHotkey.get(hotkey);
+    if (!s || s.state !== 'serving') return;
+    const model = [...s.models].find(([, m]) => m.verified)?.[0];
+    let ok = false;
+    if (model) try {
+      // Shaped like customer traffic; one chunk is enough.
+      const prompt = LIVENESS_PROMPTS[Math.floor(Math.random() * LIVENESS_PROMPTS.length)];
+      for await (const _ of this.run(s, minerRequest({ model, messages: [{ role: 'user', content: prompt }] }, realisticMaxTokens(1)))) { ok = true; break; }
+    } catch { ok = false; }
+    await this.o.events.check(hotkey, 'liveness', ok, model);
+  }
+
+  /** Attestation expires: the miner must reconnect and re-attest. */
+  expire() {
+    if (!this.o.attestor) return;
+    for (const s of this.sessions.values())
+      if (s.state === 'serving' && s.tier === 'private' && this.now() - (s.attestedAt ?? 0) > this.o.attestationTtlMs) this.deny(s.socket, 'attestation_expired');
+  }
+
+  hotkeys() { return [...this.byHotkey.values()].filter(s => s.state === 'serving').map(s => s.hello!.hotkey); }
+  models(tiers: ReadonlySet<Tier> = ALL) {
+    const out = new Set<string>();
+    for (const s of this.byHotkey.values()) if (s.state === 'serving' && tiers.has(s.tier))
+      for (const [id, m] of s.models) if (m.verified) out.add(id);
+    return [...out].sort();
+  }
+
+  /** Pick the verified miner with the most free capacity, among the tiers the customer allows.
+   *  Ties go to the private tier. */
+  pick(model: string, tiers: ReadonlySet<Tier> = PRIVATE, exclude?: ReadonlySet<string>): string | null {
+    let best: Session | null = null, free = 0;
+    for (const s of this.byHotkey.values()) {
+      const m = s.models.get(model);
+      if (s.state !== 'serving' || !m?.verified || !tiers.has(s.tier) || exclude?.has(s.hello!.hotkey)) continue;
+      const f = m.max - m.active;
+      if (f > free || (f === free && f > 0 && best?.tier === 'open' && s.tier === 'private')) { free = f; best = s; }
+    }
+    return best?.hello!.hotkey ?? null;
+  }
+
+  stats() {
+    const out = { private: 0, open: 0, streams: this.streams.size, pending: 0 };
+    for (const s of this.byHotkey.values()) { if (s.state === 'serving') out[s.tier]++; else out.pending++; }
+    return out;
+  }
+
+  /** Shutdown: tell every miner to reconnect (to another gateway instance) and close. */
+  drain() { for (const s of [...this.sessions.values()]) this.deny(s.socket, 'gateway_restarting'); }
+
+  /** Stop sending a miner traffic for a model it cheated on; with nothing left it is disconnected and
+   *  must pass the token-spread test again to come back (the failed check already zeroes this epoch). */
+  penalize(hotkey: string, model: string, reason: string) {
+    const s = this.byHotkey.get(hotkey), slot = s?.models.get(model);
+    if (!s || !slot) return;
+    slot.verified = false;
+    if (![...s.models.values()].some(m => m.verified)) this.deny(s.socket, reason);
+  }
+
+  tierOf(hotkey: string): Tier | undefined { return this.byHotkey.get(hotkey)?.tier; }
+
+  /** Other serving miners that could re-run a request for `model`: never the miner itself or anyone
+   *  on the same IP. A private-tier request is only ever re-run inside another TEE. */
+  peers(model: string, exclude: string, requestTier: Tier): string[] {
+    const self = this.byHotkey.get(exclude);
+    return [...this.byHotkey.values()].filter(s => s.state === 'serving' && s.hello!.hotkey !== exclude
+      && s.models.get(model)?.verified && (this.o.allowSameIpPeers || !self?.ip || s.ip !== self.ip)
+      && (requestTier === 'open' || s.tier === 'private')).map(s => s.hello!.hotkey);
+  }
+
+  /** Run a request on a specific miner and collect its chunks (probes, spot checks), stopping (and
+   *  cancelling the rest) once `positions` logprob positions have arrived. */
+  async collect(hotkey: string, body: Frame, positions = Infinity): Promise<unknown[]> {
+    const s = this.byHotkey.get(hotkey);
+    if (!s || s.state !== 'serving') throw new Error('miner_unavailable');
+    const chunks: unknown[] = [];
+    let seen = 0;
+    for await (const c of this.run(s, body)) { chunks.push(c); seen += positionsFromChunks([c]).length; if (seen >= positions) break; }
+    return chunks;
+  }
+
+  /** Customer traffic: stream chunks from a specific miner. Throws if it fails before the first chunk. */
+  serve(hotkey: string, body: Frame, signal?: AbortSignal) {
+    const s = this.byHotkey.get(hotkey);
+    if (!s || s.state !== 'serving' || !s.models.get(body.model)?.verified) throw new Error('miner_unavailable');
+    return this.run(s, body, signal);
+  }
+
+  private async *run(s: Session, body: Frame, signal?: AbortSignal): AsyncGenerator<unknown> {
+    const slot = s.models.get(body.model);
+    if (!slot) throw new Error('model_not_offered');
+    if (slot.active >= slot.max) throw new Error('miner_busy');
+    const id = `srv_${++this.seq}_${Math.random().toString(36).slice(2, 10)}`;
+    // A chunk carries at least one token; allow some extra (role, finish, empty keep-alive chunks).
+    const maxChunks = Number(body.max_tokens ?? 4096) * 2 + 64;
+    const st: Stream = { hotkey: s.hello!.hotkey, chunks: [], done: false, queued: 0, bytes: 0, count: 0, maxChunks, sizes: [] };
+    const deadline = setTimeout(() => { if (!st.done) { st.done = true; st.error = 'stream_deadline'; cancel(); st.wake?.(); } }, STREAM_DEADLINE_MS);
+    this.streams.set(id, st); slot.active++;
+    const cancel = () => { try { s.socket.send(JSON.stringify({ type: 'cancel', id })); } catch {} };
+    signal?.addEventListener('abort', () => { cancel(); st.done = true; st.error ??= 'cancelled'; st.wake?.(); }, { once: true });
+    const timeout = this.o.requestTimeoutMs ?? 120_000;
+    try {
+      s.socket.send(JSON.stringify({ type: 'serve', id, body }));
+      while (true) {
+        if (st.chunks.length) { st.queued -= st.sizes.shift() ?? 0; yield st.chunks.shift(); continue; }
+        if (st.done) { if (st.error) throw new Error(st.error); return; }
+        await new Promise<void>(resolve => {
+          st.wake = resolve;
+          st.idle = setTimeout(() => { st.done = true; st.error = 'miner_timeout'; cancel(); resolve(); }, timeout);
+        });
+        clearTimeout(st.idle); st.wake = undefined;
+      }
+    } finally {
+      clearTimeout(st.idle); clearTimeout(deadline);
+      if (!st.done) cancel();  // consumer stopped early
+      this.streams.delete(id); slot.active--;
+    }
+  }
+
+  private streamFrame(s: Session, f: Frame, size: number) {
+    const st = typeof f.id === 'string' ? this.streams.get(f.id) : undefined;
+    // Frames for streams this miner does not own are ignored, never crossed over.
+    if (!st || !s.hello || st.hotkey !== s.hello.hotkey || st.done) return;
+    if (f.type === 'chunk') {
+      st.bytes += size; st.count++;
+      if (f.data === null || typeof f.data !== 'object') { st.done = true; st.error = 'bad_chunk'; }
+      else if (st.count > st.maxChunks || st.bytes > MAX_STREAM_BYTES || st.queued + size > MAX_QUEUED) {
+        // A miner flooding a stream: end it (the customer gets what was delivered) and drop the queue.
+        st.done = true; st.error = 'stream_limit'; st.chunks.length = 0; st.sizes.length = 0; st.queued = 0;
+        try { s.socket.send(JSON.stringify({ type: 'cancel', id: f.id })); } catch {}
+      }
+      else { st.chunks.push(f.data); st.sizes.push(size); st.queued += size; }
+    } else if (f.type === 'done') st.done = true;
+    else { st.done = true; st.error = 'miner_error:' + String(f.message ?? '').slice(0, 200); }
+    st.wake?.();
+  }
+}

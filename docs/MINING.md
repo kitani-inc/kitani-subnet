@@ -1,0 +1,95 @@
+# Mining on the Kitani subnet
+
+You run a model with vLLM and connect it to the Kitani gateway. The gateway sends you paid customer
+requests; you earn emissions in proportion to the paid traffic you serve, your uptime, and any
+verification work you do. You never need an open port.
+
+## 1. Choose a tier
+
+| | Private tier | Open tier |
+|---|---|---|
+| Hardware | Intel TDX host (4th/5th gen Xeon) + H100/H200/B200 in confidential-computing mode | Any GPU that runs the model |
+| You run | The released Kitani miner image as a confidential VM | `kitani-miner` + your own vLLM |
+| Traffic | All customers | Only customers who opt in to non-TEE serving |
+| Can you see prompts? | No | Yes; customers are told |
+
+Check a machine with `kitani-miner-check`. Every line must say PASS for the private tier.
+
+## 2. Register
+
+```bash
+btcli wallet new_coldkey --wallet.name miner
+btcli wallet new_hotkey --wallet.name miner --wallet.hotkey default
+btcli subnet register --netuid <NETUID> --wallet.name miner --wallet.hotkey default
+```
+
+## 3. Serve a model
+
+Launch models. Use exactly these weights, revisions and vLLM version; anything else fails the
+token-spread test and spot checks.
+
+| Model id (`--served-model-name`) | Hugging Face repo @ revision | Notes |
+|---|---|---|
+| `z-ai/glm-5.3-flash-uncensored` | `dealignai/GLM-5.3-Flash-UNCENSORED-NVFP4` @ `745aac2ff0f10acf961f396df3f9418598aa7327` | NVFP4 (Blackwell). `--reasoning-parser glm45 --tool-call-parser glm47` |
+| `qwen/qwen3.8-27b-uncensored` | `orcarouter/Qwen3.8-27B-Uncensored-NVFP4` @ `8d4383a4105f9a53adae560fd34c3afca9fb84ac` | NVFP4 + FP8. `--reasoning-parser qwen3 --tool-call-parser qwen3_coder` |
+
+```bash
+pip install vllm==0.27.1
+vllm serve <repo> --revision <revision> --served-model-name <model id> \
+  --host 127.0.0.1 --port 8000 --max-logprobs 20 <notes flags>
+```
+
+Use the model's bundled chat template unchanged. `--max-logprobs` must be at least 5: verification
+reads the top-5 log-probabilities.
+
+### Open tier
+
+```bash
+pip install kitani-miner        # or: docker run kitani-subnet-miner
+kitani-miner --tier open --wallet miner --hotkey default \
+  --upstream http://127.0.0.1:8000 --model <model id>=<max concurrent requests>
+```
+
+If your server already serves the model under another name, or over HTTPS with a private CA, add
+`--upstream-model <model id>=<served name>` and `--upstream-ca <ca.pem>` (an upstream API key goes in
+`KITANI_MINER_UPSTREAM_KEY`). One hotkey = one connection: use a separate hotkey per miner process.
+
+### Private tier
+
+Boot the released image (see `miner/tee-image/README.md`) as a TDX guest with the GPU in CC mode,
+attaching a small disk labelled `KITANICFG` with `miner.conf`:
+
+```
+KITANI_GATEWAY=wss://subnet.kitani.ai/v1/subnet/miner
+KITANI_MODEL=<model id>
+KITANI_MODEL_PATH=/models/<dir>
+KITANI_CONCURRENCY=16
+KITANI_HOTKEY_SEED=0x<hotkey seed>
+```
+
+The image accepts only these keys. Use a dedicated hotkey for each machine.
+
+## 4. What gets you scored, and what gets you zeroed
+
+- Score = 30% uptime + 65% share of paid traffic served + 5% verification work, every epoch (~72 min).
+- Zero for the epoch: failing attestation, failing a token-spread probe, a spot check confirmed
+  against the reference or by two independent verifiers, returning wrong results when acting as a
+  verifier, or answering without the logprobs the gateway asked for (vLLM always returns them; do not
+  strip them in a proxy). Any of these also stops traffic for that model until you reconnect and pass
+  the token-spread test again.
+- Usage is counted by the gateway with the model's own tokenizer; what your server reports is ignored.
+- Set `max_concurrency` to what your GPU can sustain. Timeouts and errors move traffic to others.
+- Several gateways for redundancy: pass `--gateway` more than once; concurrency is split between them.
+
+## 5. Troubleshooting
+
+| `deny` reason | Meaning |
+|---|---|
+| `not_registered` | Hotkey not on the subnet (or the registry has not synced yet; retry in a minute) |
+| `bad_signature` | Wrong hotkey or a modified client |
+| `attestation_failed:unknown_image` | Not running a released image |
+| `attestation_failed:tcb_*` | Host firmware/microcode out of date |
+| `attestation_failed:gpu_invalid:*` | GPU not in CC mode, or driver/VBIOS not approved |
+| `no_verified_models` | The model failed the token-spread test or has no fingerprint |
+| `open_tier_disabled` | This gateway does not accept open-tier miners |
+| `attestation_expired` | Normal after 6 h; the miner reconnects automatically |

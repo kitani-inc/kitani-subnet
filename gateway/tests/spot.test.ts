@@ -1,0 +1,134 @@
+import { expect, test } from 'bun:test';
+import { agreement, minerRequest, probeBody, type Position } from '../src/verify';
+import { SpotChecker, type SpotStore } from '../src/spot';
+import { makeFingerprint, toyGenerate } from './fake-miner';
+
+const gen = (seed: string, n = 8, noise = 0) => toyGenerate(seed, 'customer prompt', n, noise);
+
+test('agreement: same weights agree, other weights do not', () => {
+  expect(agreement(gen('real'), gen('real')).pass).toBe(true);
+  expect(agreement(gen('real'), gen('real', 8, 0.2)).pass).toBe(true);
+  expect(agreement(gen('real'), gen('cheap')).pass).toBe(false);
+});
+test('agreement: a sampled (non-greedy) token inside the top-5 is fine and ends comparison', () => {
+  const miner = gen('real');
+  miner[2] = { ...miner[2], token: miner[2].top[3].token };      // customer sampled the 4th candidate
+  const a = agreement(gen('real'), miner);
+  expect(a).toMatchObject({ pass: true, compared: 3, outside: 0 });
+});
+test('agreement: a token outside the trusted top-5 fails', () => {
+  const miner = gen('real'); miner[1] = { ...miner[1], token: 'never-predicted' };
+  expect(agreement(gen('real'), miner)).toMatchObject({ pass: false, reason: 'token_outside_top5' });
+});
+test('agreement: no logprobs fails', () => {
+  expect(agreement([], gen('real')).pass).toBe(false);
+  expect(agreement(gen('real'), []).pass).toBe(false);
+});
+
+// A hub stand-in: each hotkey "runs" a seed; collect returns OpenAI chunks with logprobs.
+function fakeHub(seeds: Record<string, string | null>, peers: string[]) {
+  const calls: string[] = [];
+  return { calls, peers: () => [...peers], collect: async (h: string, body: any, positions: number) => {
+    calls.push(h);
+    const seed = seeds[h];
+    if (seed === null) throw new Error('down');
+    const prompt = body.messages.at(-1).content;
+    return toyGenerate(seed, prompt, Math.min(positions, 64)).map(p => ({ choices: [{ logprobs: { content: [{ token: p.token, top_logprobs: p.top }] } }] }));
+  } } as any;
+}
+function fakeStore(eligible = (_: string) => true) {
+  const records: [string, string, boolean, string?][] = [], credits: string[] = [];
+  const store: SpotStore = { eligible: async h => eligible(h), record: async (h, k, ok, _m, d) => { records.push([h, k, ok, d]); },
+    credit: async h => { credits.push(h); } };
+  return { store, records, credits };
+}
+const req = { messages: [{ role: 'user', content: 'customer prompt' }], temperature: 0.7 };
+const fp = makeFingerprint('m', 'real', 8);
+const asChunks = (ps: Position[]) => ps.map(p => ({ choices: [{ logprobs: { content: [{ token: p.token, top_logprobs: p.top }] } }] }));
+const make = (hub: any, s: SpotStore, reference?: string, knownAnswerRate = 0) =>
+  new SpotChecker({ hub, store: s, fingerprints: new Map([['m', fp]]), rate: 1, knownAnswerRate, random: () => 0.5,
+    reference: reference ? async (b: any) => asChunks(toyGenerate(reference, b.messages.at(-1).content, b.max_tokens)) : undefined });
+
+test('honest miner, honest verifier: agreed, verifier credited', async () => {
+  const hub = fakeHub({ V1: 'real', V2: 'real' }, ['V1', 'V2']), s = fakeStore();
+  expect(await make(hub, s.store).check('m', req, 'M', 'open', gen('real'))).toBe('agreed');
+  expect(s.records).toEqual([['M', 'spot', true, undefined]]); expect(s.credits).toHaveLength(1);
+});
+test('lying verifier is outvoted by the second verifier', async () => {
+  const hub = fakeHub({ V1: 'garbage', V2: 'real' }, ['V1', 'V2']), s = fakeStore();
+  const c = make(hub, s.store); (c as any).random = () => 0.99;   // shuffle keeps order: V1 first
+  expect(await c.check('m', req, 'M', 'open', gen('real'))).toBe('verifier_lied');
+  expect(s.records).toContainEqual(['V1', 'verifier', false, 'disagreed_with_majority']);
+  expect(s.records).toContainEqual(['M', 'spot', true, undefined]);
+  expect(s.credits).toEqual(['V2']);
+});
+test('cheating miner: both verifiers disagree, reference confirms, miner gated', async () => {
+  const hub = fakeHub({ V1: 'real', V2: 'real' }, ['V1', 'V2']), s = fakeStore();
+  expect(await make(hub, s.store, 'real').check('m', req, 'M', 'open', gen('cheap'))).toBe('miner_caught');
+  expect(s.records).toEqual([['M', 'spot', false, 'reference_confirmed_mismatch']]);
+  expect(s.credits.sort()).toEqual(['V1', 'V2']);
+});
+test('two colluding verifiers cannot frame an honest miner when a reference exists', async () => {
+  const hub = fakeHub({ V1: 'evil', V2: 'evil' }, ['V1', 'V2']), s = fakeStore();
+  expect(await make(hub, s.store, 'real').check('m', req, 'M', 'open', gen('real'))).toBe('verifier_lied');
+  expect(s.records.filter(r => r[2] === false).map(r => r[0]).sort()).toEqual(['V1', 'V2']);
+  expect(s.records).toContainEqual(['M', 'spot', true, 'reference_cleared']);
+});
+test('without a reference, two verifiers that agree with each other catch the miner', async () => {
+  const hub = fakeHub({ V1: 'real', V2: 'real' }, ['V1', 'V2']), s = fakeStore();
+  expect(await make(hub, s.store).check('m', req, 'M', 'open', gen('cheap'))).toBe('miner_caught');
+  expect(s.records).toEqual([['M', 'spot', false, 'verifiers_confirmed_mismatch']]);
+});
+test('without a reference, verifiers that also disagree with each other penalise nobody', async () => {
+  const hub = fakeHub({ V1: 'real', V2: 'other' }, ['V1', 'V2']), s = fakeStore();
+  const c = make(hub, s.store); (c as any).random = () => 0.99;
+  expect(await c.check('m', req, 'M', 'open', gen('cheap'))).toBe('unconfirmed');
+  expect(s.records).toEqual([]);
+});
+test('with no verifier available, the reference checks the miner directly', async () => {
+  const s = fakeStore();
+  expect(await make(fakeHub({}, []), s.store, 'real').check('m', req, 'M', 'open', gen('cheap'))).toBe('miner_caught');
+  expect(s.records).toEqual([['M', 'spot', false, 'reference_confirmed_mismatch']]);
+  const t = fakeStore();
+  expect(await make(fakeHub({}, []), t.store, 'real').check('m', req, 'M', 'open', gen('real'))).toBe('reference_agreed');
+});
+test('ineligible (new or flagged) hosts are never verifiers', async () => {
+  const hub = fakeHub({ V1: 'real' }, ['V1']), s = fakeStore(() => false);
+  expect(await make(hub, s.store).check('m', req, 'M', 'open', gen('real'))).toBe('no_verifier');
+  expect(hub.calls).toEqual([]);
+});
+test('known-answer tasks grade verifiers against the fingerprint', async () => {
+  for (const [seed, outcome, ok] of [['real', 'known_answer_passed', true], ['lazy', 'known_answer_failed', false]] as const) {
+    const hub = fakeHub({ V1: seed }, ['V1']), s = fakeStore();
+    expect(await make(hub, s.store, undefined, 1).check('m', req, 'M', 'open', gen('real'))).toBe(outcome);
+    expect(s.records[0].slice(0, 3)).toEqual(['V1', 'verifier', ok]);
+  }
+});
+test('a verifier that is down is skipped, not punished', async () => {
+  const hub = fakeHub({ V1: null, V2: 'real' }, ['V1', 'V2']), s = fakeStore();
+  const c = make(hub, s.store); (c as any).random = () => 0.99;
+  expect(await c.check('m', req, 'M', 'open', gen('real'))).toBe('verifier_lied');
+  expect(s.records.some(r => r[0] === 'V1')).toBe(false);
+});
+test('the verifier gets exactly the request the miner got, and is read only for the compared tokens', async () => {
+  let seen: any, limit = 0;
+  const hub = { peers: () => ['V1'], collect: async (_: string, b: any, n: number) => { seen = b; limit = n; return asChunks(gen('real')); } } as any;
+  const minerGot = minerRequest({ ...req, model: 'm', user: 'cust-123', metadata: { x: 1 } }, 4096);
+  await make(hub, fakeStore().store).check('m', minerGot, 'M', 'open', gen('real'));
+  expect(seen).toEqual(minerGot);
+  expect(seen.user).toBeUndefined(); expect(seen.metadata).toBeUndefined();
+  expect(limit).toBe(8);
+});
+test('probes, verifier re-runs and customer traffic have the same fields', () => {
+  const customer = minerRequest({ model: 'm', messages: [{ role: 'user', content: 'hi' }], temperature: 0 }, 4096);
+  const probe = probeBody(fp, fp.probes[0]);
+  expect(Object.keys(probe)).toEqual(Object.keys(customer));
+  expect(probe.stream_options).toEqual(customer.stream_options);
+  expect(probe.max_tokens).toBeGreaterThanOrEqual(1024);
+});
+test('maybe() respects the sampling rate', async () => {
+  const hub = fakeHub({ V1: 'real' }, ['V1']);
+  const c = new SpotChecker({ hub, store: fakeStore().store, fingerprints: new Map(), rate: 0.03, knownAnswerRate: 0, random: () => 0.5 });
+  c.maybe('m', req, 'M', 'open', gen('real')); await Bun.sleep(5);
+  expect(hub.calls).toEqual([]);
+});

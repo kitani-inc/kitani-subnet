@@ -1,0 +1,26 @@
+{$SUBNET_DOMAIN} {
+	# Metrics are scraped on the private network, never through the public endpoint.
+	respond /metrics 404
+	# Not a customer API: customers use api.kitani.ai, which sends subnet traffic to /internal/* (its IP and key only).
+	@internal_denied {
+		path /internal/*
+		not remote_ip {$API_HOST_IP}
+	}
+	respond @internal_denied 404
+	@other not path / /health /v1/subnet/miner /v1/subnet/epochs/latest /internal/*
+	respond @other `{"error":{"message":"Not found. The Kitani API is at https://api.kitani.ai/v1","type":"not_found"}}` 404
+	# Minimal landing page; everything else is the gateway.
+	handle / {
+		root * /srv/site
+		rewrite * /index.html
+		file_server
+	}
+	reverse_proxy gateway:8090 {
+		# Stream tokens as they arrive; the gateway sends SSE keepalives itself.
+		flush_interval -1
+		transport http {
+			read_timeout 0
+		}
+	}
+	# No response compression: token streams (SSE) must reach the client unbuffered.
+}

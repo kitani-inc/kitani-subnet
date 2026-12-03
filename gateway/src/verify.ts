@@ -1,0 +1,133 @@
+import { readdirSync, readFileSync, existsSync } from 'node:fs';
+import { join } from 'node:path';
+
+/**
+ * Token-spread model verification.
+ *
+ * A fingerprint is a trusted reference run of a model: for each hidden probe prompt, the greedy
+ * tokens and the top-5 log-probabilities at every generated position. A miner is probed with the
+ * same prompts (temperature 0, top_logprobs 5) and compared position by position.
+ *
+ * Greedy decoding on different GPUs can legitimately diverge once two candidates are nearly tied,
+ * and after the first divergence the continuations are unrelated. So positions are compared only
+ * along the shared prefix, and "top1" measures how far that prefix reaches.
+ */
+export interface TopToken { token: string; logprob: number }
+export interface Position { token: string; top: TopToken[] }
+export interface Probe { id: string; messages: { role: string; content: string }[]; positions: Position[] }
+export interface Thresholds { top1: number; overlap: number; distance: number }
+export interface Fingerprint { model: string; max_tokens: number; thresholds: Thresholds; probes: Probe[] }
+export interface Score { top1: number; overlap: number; distance: number; compared: number; pass: boolean; reason?: string }
+
+export const DEFAULT_THRESHOLDS: Thresholds = { top1: 0.9, overlap: 0.7, distance: 0.35 };
+const MIN_COMPARED = 8;
+
+export function loadFingerprints(dir: string): Map<string, Fingerprint> {
+  const out = new Map<string, Fingerprint>();
+  if (!existsSync(dir)) return out;
+  for (const file of readdirSync(dir).filter(f => f.endsWith('.json'))) {
+    const fp = JSON.parse(readFileSync(join(dir, file), 'utf8')) as Fingerprint;
+    fp.thresholds = { ...DEFAULT_THRESHOLDS, ...fp.thresholds };
+    out.set(fp.model, fp);
+  }
+  return out;
+}
+
+/** Extract per-position top tokens from streamed OpenAI chat chunks (choice 0). */
+export function positionsFromChunks(chunks: unknown[]): Position[] {
+  const out: Position[] = [];
+  for (const chunk of chunks as any[]) {
+    const content = chunk?.choices?.[0]?.logprobs?.content;
+    if (!Array.isArray(content)) continue;
+    for (const p of content) {
+      if (typeof p?.token !== 'string') continue;
+      const top = Array.isArray(p.top_logprobs) ? p.top_logprobs
+        .filter((t: any) => typeof t?.token === 'string' && Number.isFinite(t?.logprob))
+        .map((t: any) => ({ token: t.token, logprob: t.logprob })) : [];
+      out.push({ token: p.token, top });
+    }
+  }
+  return out;
+}
+
+export function compareProbe(reference: Position[], observed: Position[]) {
+  let prefix = 0, overlapSum = 0, distSum = 0, distN = 0;
+  const n = Math.min(reference.length, observed.length);
+  for (let i = 0; i < n; i++) {
+    const ref = reference[i], got = observed[i];
+    const refSet = new Map(ref.top.map(t => [t.token, t.logprob]));
+    const gotSet = new Map(got.top.map(t => [t.token, t.logprob]));
+    const union = new Set([...refSet.keys(), ...gotSet.keys()]);
+    let shared = 0;
+    for (const [token, lp] of gotSet) if (refSet.has(token)) { shared++; distSum += Math.abs(lp - refSet.get(token)!); distN++; }
+    overlapSum += union.size ? shared / union.size : 0;
+    prefix++;
+    if (ref.token !== got.token) break;
+  }
+  return { prefix, reachable: reference.length, overlapSum, distSum, distN };
+}
+
+export function scoreFingerprint(fp: Fingerprint, observed: Map<string, Position[]>): Score {
+  let agreed = 0, reachable = 0, compared = 0, overlap = 0, dist = 0, distN = 0;
+  for (const probe of fp.probes) {
+    const got = observed.get(probe.id);
+    if (!got || !got.length) return { top1: 0, overlap: 0, distance: Infinity, compared: 0, pass: false, reason: `no_logprobs:${probe.id}` };
+    const r = compareProbe(probe.positions, got);
+    // The last compared position may be the divergent one: compared, but not agreeing.
+    const diverged = r.prefix > 0 && probe.positions[r.prefix - 1].token !== got[r.prefix - 1].token;
+    agreed += r.prefix - (diverged ? 1 : 0);
+    reachable += r.reachable; compared += r.prefix;
+    overlap += r.overlapSum; dist += r.distSum; distN += r.distN;
+  }
+  const score = {
+    top1: reachable ? agreed / reachable : 0,
+    overlap: compared ? overlap / compared : 0,
+    distance: distN ? dist / distN : Infinity,
+    compared,
+  };
+  const t = fp.thresholds;
+  if (reachable < MIN_COMPARED) return { ...score, pass: false, reason: 'too_few_positions' };
+  const pass = score.top1 >= t.top1 && score.overlap >= t.overlap && score.distance <= t.distance;
+  return { ...score, pass, reason: pass ? undefined : 'spread_mismatch' };
+}
+
+/**
+ * The exact request shape a miner receives for every job: customer traffic, admission and re-verification
+ * probes, verifier re-runs and liveness checks all go through here, so a miner cannot tell them apart
+ * by their fields. The gateway stops reading once it has what it needs (and cancels the rest).
+ */
+export function minerRequest(body: Record<string, unknown>, maxTokens: number, topLogprobs = 5) {
+  // Only what generation needs: nothing that identifies the customer (user, metadata, ...) reaches a miner.
+  const kept = Object.fromEntries(GENERATION_FIELDS.filter(k => body[k] !== undefined).map(k => [k, body[k]]));
+  return { ...kept, stream: true, max_tokens: maxTokens, stream_options: { include_usage: false }, logprobs: true, top_logprobs: topLogprobs };
+}
+const GENERATION_FIELDS = ['model', 'messages', 'tools', 'tool_choice', 'parallel_tool_calls', 'response_format', 'reasoning_effort',
+  'temperature', 'top_p', 'top_k', 'min_p', 'frequency_penalty', 'presence_penalty', 'repetition_penalty', 'seed', 'stop', 'logit_bias'];
+
+/** Output limits seen on real traffic (the gateway default is 4096). Probes pick one, then stop early. */
+const COMMON_MAX_TOKENS = [1024, 2048, 4096, 4096, 4096, 8192];
+export const realisticMaxTokens = (atLeast: number, random = Math.random) =>
+  Math.max(atLeast, COMMON_MAX_TOKENS[Math.floor(random() * COMMON_MAX_TOKENS.length)]);
+
+/** Request body for one probe: greedy, shaped exactly like customer traffic. Read `fp.max_tokens` positions. */
+export const probeBody = (fp: Fingerprint, probe: Probe) =>
+  minerRequest({ model: fp.model, messages: probe.messages, temperature: 0 }, realisticMaxTokens(fp.max_tokens));
+
+export interface Agreement { pass: boolean; compared: number; overlap: number; distance: number; outside: number; reason?: string }
+
+/**
+ * Spot-check comparison of a miner's reply with a trusted re-run (verifier or reference) of the same
+ * prompt. The customer may have sampled (temperature > 0), so the miner's token at a position need not
+ * be the verifier's greedy token. What must hold at every position up to and including the first
+ * divergence: the miner's chosen token is in the verifier's top-5, and the two top-5 distributions
+ * overlap with close log-probabilities. After a divergence the contexts differ, so comparison stops.
+ */
+export function agreement(trusted: Position[], miner: Position[], t: Thresholds = DEFAULT_THRESHOLDS): Agreement {
+  if (!trusted.length || !miner.length) return { pass: false, compared: 0, overlap: 0, distance: Infinity, outside: 0, reason: 'no_logprobs' };
+  const r = compareProbe(trusted, miner);
+  let outside = 0;
+  for (let i = 0; i < r.prefix; i++) if (!trusted[i].top.some(x => x.token === miner[i].token)) outside++;
+  const overlap = r.overlapSum / r.prefix, distance = r.distN ? r.distSum / r.distN : Infinity;
+  const pass = outside === 0 && overlap >= t.overlap && distance <= t.distance;
+  return { pass, compared: r.prefix, overlap, distance, outside, reason: pass ? undefined : outside ? 'token_outside_top5' : 'spread_mismatch' };
+}

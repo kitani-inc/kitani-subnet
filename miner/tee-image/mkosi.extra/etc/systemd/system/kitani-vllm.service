@@ -1,0 +1,10 @@
+[Unit]
+Description=vLLM (loopback only)
+Requires=kitani-gpu-cc.service
+After=kitani-gpu-cc.service network-online.target
+[Service]
+EnvironmentFile=/run/kitani/miner.env
+ExecStart=/opt/kitani/bin/vllm serve ${KITANI_MODEL_PATH} --served-model-name ${KITANI_MODEL} --host 127.0.0.1 --port 8000 --max-logprobs 20
+Restart=always
+[Install]
+WantedBy=multi-user.target

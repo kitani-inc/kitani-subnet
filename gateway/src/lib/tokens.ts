@@ -1,0 +1,38 @@
+import { isObject, type ChatRequest } from './chat';
+
+/** Rough token count: ~4 UTF-8 bytes per token. */
+export const estimateTokens = (s: string) => Math.ceil(Buffer.byteLength(s, 'utf8') / 4);
+
+export function estimatePrompt(body: ChatRequest) {
+  const parts: JsonLike = {};
+  for (const k of ['messages', 'tools', 'tool_choice', 'response_format']) if (body[k] !== undefined) parts[k] = body[k];
+  return estimateTokens(JSON.stringify(parts));
+}
+type JsonLike = Record<string, unknown>;
+
+/** Accumulates the text a model produced (content, reasoning, refusals, tool calls) across chunks. */
+export class OutputCounter {
+  private text = '';
+  /** Tool calls seen (their JSON wrapper is not in the delivered text). */
+  toolCalls = 0;
+  private take(v: unknown) {
+    if (typeof v === 'string') this.text += v;
+    else if (Array.isArray(v)) for (const p of v) if (isObject(p) && typeof p.text === 'string') this.text += p.text;
+  }
+  add(choices: unknown) {
+    if (!Array.isArray(choices)) return;
+    for (const c of choices) {
+      if (!isObject(c)) continue;
+      const e = c.delta ?? c.message;
+      if (!isObject(e)) { this.take(c.text); continue; }
+      for (const f of ['content', 'reasoning_content', 'reasoning', 'refusal']) this.take(e[f]);
+      const calls = [...(Array.isArray(e.tool_calls) ? e.tool_calls : []), ...(isObject(e.function_call) ? [{ function: e.function_call }] : [])];
+      for (const call of calls) if (isObject(call) && isObject(call.function)) {
+        if (typeof call.function.name === 'string' && call.function.name) this.toolCalls++;
+        this.take(call.function.name); this.take(call.function.arguments);
+      }
+    }
+  }
+  delivered() { return this.text; }
+  count() { return estimateTokens(this.text); }
+}

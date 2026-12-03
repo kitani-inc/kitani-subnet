@@ -1,0 +1,8 @@
+#!/bin/bash
+# Runs inside the image build. Versions are pinned so a rebuild reproduces the same root hash.
+set -euo pipefail
+python3 -m venv /opt/kitani
+/opt/kitani/bin/pip install --no-cache-dir "vllm==${VLLM_VERSION:-0.27.1}" "nv-attestation-sdk==2.7.3"
+/opt/kitani/bin/pip install --no-cache-dir "$SRCDIR"   # the kitani-miner package from this repository
+systemctl --root="$BUILDROOT" enable kitani-vllm.service kitani-miner.service kitani-gpu-cc.service
+systemctl --root="$BUILDROOT" mask serial-getty@.service getty@.service ssh.service

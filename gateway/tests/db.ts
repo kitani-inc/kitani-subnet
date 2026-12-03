@@ -1,0 +1,13 @@
+import { join } from 'node:path';
+import { database } from '../src/lib/database';
+
+/** Test database: must be a dedicated kitani_subnet_test database, never a real one. */
+export function testDatabase() {
+  const url = process.env.TEST_DATABASE_URL;
+  if (!url || new URL(url).pathname !== '/kitani_subnet_test') throw new Error('TEST_DATABASE_URL must point at a kitani_subnet_test database');
+  return database(url);
+}
+export async function initializeTestDatabase(sql: ReturnType<typeof database>) {
+  for (const f of ['tests/api-schema.sql', 'schema/100-subnet.sql']) await sql.unsafe(await Bun.file(join(import.meta.dir, '..', f)).text());
+  await sql.unsafe('TRUNCATE models, jobs, subnet_served, subnet_checks, subnet_epochs, subnet_verifications');
+}

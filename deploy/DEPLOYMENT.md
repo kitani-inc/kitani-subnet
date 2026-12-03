@@ -1,0 +1,66 @@
+# Deploying the subnet gateway
+
+The gateway shares kitani-api2's database: same API keys, balances, holds, request log and key limits.
+Run it on the API host (or anywhere that reaches that Postgres) as the API's database role.
+
+## Components
+
+| Service | Image | Listens | Notes |
+|---|---|---|---|
+| `gateway` | `gateway/Dockerfile` | 8090 (internal) | HTTP API + miner websocket. Applies `schema/100-subnet.sql` (additive) at start. |
+| `attest` | `attest/Dockerfile` | 8091 (internal) | TDX (dcap-qvl, Intel PCS) + NVIDIA NRAS. Needs outbound HTTPS. |
+| `registry` | `validator/Dockerfile` | 8092 (internal) | Metagraph view; fails closed if stale > 10 min. |
+| `caddy` | `caddy:2.10.2` | 80/443 | TLS for `SUBNET_DOMAIN`, streaming without buffering, `/metrics` blocked. |
+
+## First deploy
+
+```bash
+cd deploy
+cp .env.example .env                      # NETUID, OWNER_HOTKEY, SUBNET_DOMAIN, ...
+umask 077
+printf '%s' 'postgres://kitani@host.docker.internal:5432/kitani' > secrets/database_url
+openssl rand -hex 32 > secrets/kitani_subnet_epoch_key       # back this up offline
+openssl rand -hex 24 > secrets/kitani_subnet_metrics_token
+: > secrets/kitani_subnet_reference_key                      # or the reference endpoint's key
+mkdir -p fingerprints && cp /secure/fingerprints/*.json fingerprints/
+# Each served model's Hugging Face tokenizer.json, named like its fingerprint (billing counts tokens with it):
+mkdir -p tokenizers && cp /secure/tokenizers/*.json tokenizers/   # e.g. z-ai_glm-5.3-flash-uncensored.json
+cp /secure/allowlist.json allowlist.json                     # released miner image measurements
+docker compose up -d --build
+```
+
+Print the epoch public key that validators must pin:
+
+```bash
+docker compose logs gateway | grep -o 'epoch_pubkey=[0-9a-f]*'
+```
+
+DNS: `SUBNET_DOMAIN` → this host. Caddy obtains the certificate on first start.
+
+## Upgrades
+
+`docker compose up -d --build gateway` sends SIGTERM to the old container. It stops accepting
+requests and miner connections, lets in-flight streams finish (up to 60 s, inside the 90 s grace
+period), then tells miners to reconnect. Miners reconnect with backoff; run two gateway instances
+behind one name and have miners pass `--gateway` twice for zero-downtime upgrades.
+
+## Rotating the epoch key
+
+Validators pin the epoch public key. To rotate: publish the new key, let validators update their
+`--epoch-pubkey`, then swap `secrets/kitani_subnet_epoch_key` and restart. Until they update,
+validators reject the new signatures and keep their previous weights (fail closed).
+
+## Monitoring
+
+Scrape `http://gateway:8090/metrics` from the internal network with
+`Authorization: Bearer <kitani_subnet_metrics_token>`. Key series:
+`kitani_subnet_requests_total{status}`, `kitani_subnet_miners{tier}`, `kitani_subnet_active_streams`,
+`kitani_subnet_ttft_seconds`, `kitani_subnet_miner_failures_total`, `kitani_subnet_spot_checks_total{outcome}`.
+Alert on: no private-tier miners, 5xx rate, `miner_caught` or `known_answer_failed` outcomes,
+and `/v1/subnet/epochs/latest` older than two epochs.
+
+## Local stack
+
+`e2e/compose.sh` builds every image and runs the stack with `compose.dev.yml` (own Postgres, self-signed
+TLS on :8443, no TEE, no chain), then tests a Python miner over `wss://`, completions over `https://`,
+that `/metrics` is not public, and a graceful drain.

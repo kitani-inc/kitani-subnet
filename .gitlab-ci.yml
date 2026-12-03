@@ -1,0 +1,57 @@
+stages: [test, build]
+workflow:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+    - if: '$CI_PIPELINE_SOURCE == "web"'
+default:
+  interruptible: true
+gateway:
+  stage: test
+  image: oven/bun:1.4.2
+  services:
+    - name: postgres:17-bookworm
+      alias: postgres
+  variables:
+    POSTGRES_DB: kitani_subnet_test
+    POSTGRES_USER: postgres
+    POSTGRES_PASSWORD: ci-only
+    TEST_DATABASE_URL: postgres://postgres:ci-only@postgres/kitani_subnet_test
+  script:
+    - cd gateway && bun install --frozen-lockfile
+    - bun ./node_modules/typescript/bin/tsc --noEmit
+    - bun test
+
+attest:
+  stage: test
+  image: python:3.12-bookworm
+  script:
+    - pip install -q uv==0.13.12
+    - cd attest && uv venv && uv pip install -e '.[test]' && .venv/bin/python -m pytest -q
+
+validator:
+  stage: test
+  image: python:3.12-bookworm
+  script:
+    - pip install -q uv==0.13.12
+    - cd validator && uv venv && uv pip install -e '.[test]' -e ../miner && .venv/bin/python -m pytest -q
+    - cd ../miner && ../validator/.venv/bin/python -m pytest -q
+
+images:
+  stage: build
+  image: docker:28-cli
+  services:
+    - name: docker:28-dind
+      alias: docker
+  variables:
+    GIT_SUBMODULE_STRATEGY: recursive
+    GIT_SUBMODULE_FORCE_HTTPS: "true"
+    DOCKER_HOST: tcp://docker:2375
+    DOCKER_TLS_CERTDIR: ""
+  script:
+    - docker build -t kitani-subnet-gateway gateway
+    - docker build -t kitani-subnet-attest attest
+    - docker build -t kitani-subnet-validator validator
+    - docker build -t kitani-subnet-miner miner
+    - docker run --rm kitani-subnet-validator kitani-validator --help
+    - docker run --rm kitani-subnet-miner --help

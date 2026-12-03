@@ -1,0 +1,91 @@
+# Kitani subnet protocol (v1)
+
+One API, one bill: customers only ever use `api.kitani.ai`. For subnet models, api2 sends a configured
+share of requests to the subnet gateway as one more deployment, bills them exactly like its own servers,
+and falls back to its own servers whenever the subnet cannot serve. Miners are paid in emissions for the
+paid traffic they served. The gateway publishes a signed result every epoch; validators check the
+signature and set it on chain.
+
+| Tier | Hardware | Admission | Gets traffic from |
+|---|---|---|---|
+| `private` (default) | Intel TDX guest + NVIDIA H100/H200/B200 in CC mode | TEE attestation + model verification | every customer |
+| `open` | any GPU | model verification only | requests api2 sends when the gateway default is `open` |
+
+Both tiers are spot-checked continuously. On ties, routing prefers the private tier.
+
+## 1. Miner session
+
+One websocket to `wss://<gateway>/v1/subnet/miner`, JSON text frames with a `type`. The miner dials out.
+
+1. Gateway → `{"type":"challenge","nonce":"<64 hex>","tee":true,"open_tier":false,"protocol":"kitani-subnet/v1"}`.
+   Valid once, for 60 s.
+2. Miner → `{"type":"hello","hotkey":"5F…","session_key":"<64 hex>","tier":"private","models":[{"id":"openai/gpt-oss-20b","max_concurrency":8}],"version":"0.1.0","signature":"<128 hex>"}`.
+   `signature` = sr25519 by the hotkey over
+   `kitani-subnet/v1/hello|<nonce>|<hotkey>|<session_key>|<sha256 hex of JSON.stringify(models)>|<tier>`.
+   The nonce is consumed before checking. The hotkey must be registered (metagraph refreshed every 60 s,
+   fails closed when stale). A new session for the same hotkey replaces the old one.
+3. Private tier only: `{"type":"attest","nonce":…}` → `{"type":"attestation","tdx_quote":"<hex>","gpu_evidence":[…]}`.
+   - `report_data` = `sha256("kitani-subnet/v1/attest|<nonce>|<session_key>") || 32 zero bytes`, computed by the gateway.
+   - TDX quote verified with dcap-qvl against Intel PKI/TCB (`UpToDate` or `SWHardeningNeeded`), not debug,
+     MRTD + RTMR0-2 in `allowlist.json`.
+   - GPU evidence verified via NVIDIA NRAS (CC on, approved driver/VBIOS, debug off), nonce = first 32 bytes of `report_data`.
+   - Each nonce accepted once. Attestation lasts 6 h, then reconnect.
+4. Model verification (section 2) for each offered model.
+5. `{"type":"admit","models":[…],"results":{…}}` or `{"type":"deny","reason":…}` and close.
+
+## 2. Model verification (token-spread test)
+
+Before traffic and about every 30 min, hidden probe prompts are sent as ordinary `serve` frames
+(`temperature:0`, `top_logprobs:5`, `max_tokens:16`) and compared with a reference fingerprint along the
+shared prefix: top-1 match ≥ 0.90, top-5 Jaccard overlap ≥ 0.70, mean |Δlogprob| ≤ 0.35, ≥ 8 positions
+(per-model thresholds from `gateway/src/calibrate.ts`). No fingerprint → model refused.
+
+## 3. Serving
+
+- Gateway → `{"type":"serve","id":…,"body":{…OpenAI chat body…}}` (always `stream:true`, `logprobs:true`, `top_logprobs ≥ 5`;
+  logprobs the customer did not ask for are stripped).
+- Miner → `{"type":"chunk","id":…,"data":{…}}`…, then `{"type":"done","id":…}` or `{"type":"error","id":…,"message":…}`.
+- Gateway → `{"type":"cancel","id":…}` on customer disconnect. 120 s without a chunk ends the stream.
+
+api2 → gateway: `POST /internal/v1/chat/completions` with the shared internal key and `x-kitani-job-id`
+(api2's job id), reachable only from the API host's IP. The gateway picks a miner and returns an OpenAI
+response whose usage it counted itself (miner-reported usage is ignored); api2 bills from it. Anything the
+subnet cannot take before the first token (no miner, all miners failed, does not fit) is `429`, and api2
+serves the request on its own servers. Zero-data-retention requests and requests pinning a provider never
+go to the subnet. `subnet.kitani.ai` serves no customer API. Billing is kitani-api2's Ledger
+(same keys, balances, holds, limits). Usage is counted by the gateway, never the miner. Up to 3 miners
+are tried before the first token; if none answers the hold is released and nothing is charged.
+
+## 4. Spot checks
+
+A share of real requests (default 3%) is re-run greedily by a **verifier** miner and compared with
+`agreement()` (`gateway/src/verify.ts`): the miner's token must be in the verifier's top-5 at each
+compared position, up to the first divergence.
+
+- Verifiers: ≥ 7 days of history, no failed non-liveness check in 30 days, never the same miner or IP;
+  private requests only go to private-tier verifiers. The verifier does not learn whose output it checks.
+- Disagreement escalates: second verifier, then the Kitani reference endpoint. Only a reference-confirmed
+  mismatch penalises the miner; verifiers contradicted are marked dishonest. No reference → nobody penalised.
+- Verifiers are graded with known-answer tasks sent exactly like spot checks.
+
+## 5. Scoring and epochs
+
+Epoch = `360 × 12 s` wall clock. **gate = 0** if, in the epoch, the hotkey failed attestation, model
+verification, a confirmed spot check, a known-answer task, or never passed liveness.
+
+`score = gate × (0.30 × uptime_share + 0.65 × served_usd_share + 0.05 × verification_share)`, normalised.
+No qualifying miner → all weight to the owner hotkey.
+
+`GET /v1/subnet/epochs/latest` →
+`{"epoch":N,"payload":"<JSON string>","signature":"<ed25519 hex over payload bytes>","public_key":"…"}`,
+payload `{"protocol":"kitani-subnet/v1/epoch","netuid":…,"epoch":N,"weights":[{"hotkey":…,"weight":…}],"stats":{…}}`.
+Computed and signed once, never changed.
+
+## 6. Validators
+
+1. Verify the signature with the **pinned** key (the response's `public_key` is ignored).
+2. Reject wrong protocol/netuid, `epoch ≤ last applied` (persisted), future or > 3 epochs old, bad weights.
+3. Map hotkeys to UIDs; deregistered hotkeys' share goes to the owner UID.
+4. `set_weights`. Any failure: set nothing, keep previous weights, retry next round.
+
+See also [MINING.md](MINING.md), [VALIDATING.md](VALIDATING.md), [LAUNCH.md](LAUNCH.md).

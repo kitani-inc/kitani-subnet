@@ -1,0 +1,5 @@
+secrets/*
+!secrets/.gitkeep
+fingerprints/
+allowlist.json
+.env

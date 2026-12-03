@@ -1,0 +1,34 @@
+#!/opt/kitani/bin/python
+"""The only unmeasured input to the image: a small config disk labelled KITANICFG with miner.conf.
+Parsed strictly as KEY=value for a fixed set of keys; anything else is rejected. This is what keeps an
+operator from running their own code inside the attested VM. The hotkey seed is written to a tmpfs."""
+import json, os, re, subprocess, sys
+ALLOWED = {"KITANI_GATEWAY": r"wss://[A-Za-z0-9.\-:/]+", "KITANI_MODEL": r"[A-Za-z0-9._\-/]+",
+           "KITANI_MODEL_PATH": r"[A-Za-z0-9._\-/]+", "KITANI_CONCURRENCY": r"[0-9]{1,3}",
+           "KITANI_HOTKEY_SEED": r"0x[0-9a-f]{64}"}
+dev = "/dev/disk/by-label/KITANICFG"
+os.makedirs("/run/kitani", mode=0o700, exist_ok=True)
+subprocess.run(["mount", "-o", "ro,nosuid,nodev,noexec", dev, "/mnt"], check=True)
+cfg = {}
+for line in open("/mnt/miner.conf"):
+    line = line.strip()
+    if not line or line.startswith("#"):
+        continue
+    k, _, v = line.partition("=")
+    if k not in ALLOWED or not re.fullmatch(ALLOWED[k], v):
+        sys.exit(f"rejected config line for {k!r}")
+    cfg[k] = v
+subprocess.run(["umount", "/mnt"], check=True)
+missing = set(ALLOWED) - set(cfg)
+if missing:
+    sys.exit(f"missing config: {sorted(missing)}")
+seed = cfg.pop("KITANI_HOTKEY_SEED")
+os.makedirs("/run/kitani/wallets/kitani/hotkeys", mode=0o700, exist_ok=True)
+from bittensor_wallet import Keypair
+kp = Keypair.create_from_seed(seed)
+json.dump({"secretPhrase": None, "secretSeed": seed, "publicKey": "0x" + kp.public_key.hex(), "ss58Address": kp.ss58_address},
+          open("/run/kitani/wallets/kitani/hotkeys/miner", "w"))
+with open("/run/kitani/miner.env", "w") as f:
+    for k, v in cfg.items():
+        f.write(f"{k}={v}\n")
+    f.write("HOME=/run/kitani\nBT_WALLET_PATH=/run/kitani/wallets\n")

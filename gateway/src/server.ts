@@ -1,0 +1,94 @@
+import { join } from 'node:path';
+import { database } from './lib/database';
+import { loadConfig } from './config';
+import { ContextLimits } from './context';
+import { Attestor } from './attestation';
+import { Hub } from './hub';
+import { Epochs } from './scoring';
+import { loadFingerprints } from './verify';
+import { loadTokenizers } from './tokenizer';
+import { serve } from './app';
+import { SpotChecker } from './spot';
+import { RateLimiter } from './limits';
+import { Metrics } from './metrics';
+import { sseEvents } from './lib/sse';
+
+const config = loadConfig();
+// TLS to Postgres: verify against the pinned CA, never skip verification.
+const dbUrl = new URL(config.databaseUrl);
+const verifyFull = dbUrl.searchParams.get('sslmode') === 'verify-full';
+if (verifyFull && !config.databaseCa) throw new Error('sslmode=verify-full needs the postgres_ca secret');
+dbUrl.searchParams.delete('sslmode'); dbUrl.searchParams.delete('connect_timeout');
+const sql = database(dbUrl.toString(), {
+  ...(config.databaseCa ? { tls: { ca: config.databaseCa, rejectUnauthorized: true as const } } : {}) });
+// Production logins may not create tables: then the owner applies schema/100-subnet.sql once and
+// the gateway only checks the tables are there.
+try { await sql.unsafe(await Bun.file(join(import.meta.dir, '../schema/100-subnet.sql')).text()); }
+catch (e: any) {
+  if (e?.errno !== '42501') throw e;
+  try { await sql`SELECT 1 FROM subnet_served, subnet_checks, subnet_epochs, subnet_verifications LIMIT 0`; }
+  catch { throw new Error('subnet tables missing and this database login cannot create them: apply gateway/schema/100-subnet.sql as the owner'); }
+}
+
+const epochs = new Epochs(sql, config.epochSigningKey, config.netuid, config.epochBlocks, config.ownerHotkey);
+const registry = process.env.KITANI_SUBNET_REGISTRY === 'off' && !config.production
+  ? async () => true
+  // kitani-registry (validator package) keeps a synced metagraph; a miner must hold a UID on our netuid.
+  : async (hotkey: string) => {
+      try { const r = await fetch(`${process.env.KITANI_SUBNET_REGISTRY_URL ?? "http://127.0.0.1:8092"}/v1/registered/${hotkey}`, { signal: AbortSignal.timeout(5000) });
+        return r.ok && (await r.json() as any).registered === true; } catch { return false; }
+    };
+const fingerprints = loadFingerprints(process.env.KITANI_SUBNET_FINGERPRINTS ?? join(import.meta.dir, '../fingerprints'));
+// Billing counts tokens with each model's own tokenizer; in production every served model needs one.
+const tokenizers = loadTokenizers(process.env.KITANI_SUBNET_TOKENIZERS ?? join(import.meta.dir, '../tokenizers'), fingerprints.keys());
+const missingTokenizers = [...fingerprints.keys()].filter(m => !tokenizers.has(m));
+if (missingTokenizers.length && config.production) throw new Error(`no tokenizer for ${missingTokenizers.join(', ')}: add <model>.json to the tokenizers directory`);
+const hub = new Hub({
+  attestor: config.tee ? new Attestor(config.attestUrl) : null,
+  fingerprints,
+  isRegistered: registry,
+  events: { check: (h, k, ok, m, d) => epochs.recordCheck(h, k, ok, m, d) },
+  attestationTtlMs: config.attestationTtlSeconds * 1000,
+  openTier: config.openTier,
+});
+const context = new ContextLimits(sql);
+const reference = config.referenceUrl ? async (body: Record<string, unknown>) => {
+  const r = await fetch(config.referenceUrl!.replace(/\/$/, '') + '/v1/chat/completions', { method: 'POST',
+    headers: { 'content-type': 'application/json', ...(config.referenceKey ? { authorization: `Bearer ${config.referenceKey}` } : {}) },
+    body: JSON.stringify(body), signal: AbortSignal.timeout(120_000) });
+  if (!r.ok || !r.body) throw new Error(`reference ${r.status}`);
+  const out: unknown[] = [];
+  for await (const d of sseEvents(r.body)) if (d !== '[DONE]') out.push(JSON.parse(d));
+  return out;
+} : undefined;
+const metrics = new Metrics();
+metrics.describe('kitani_subnet_requests_total', 'Chat completion responses by HTTP status');
+metrics.describe('kitani_subnet_spot_checks_total', 'Spot-check outcomes');
+for (const tier of ['private', 'open'] as const) metrics.gauge('kitani_subnet_miners', () => hub.stats()[tier], { tier });
+metrics.gauge('kitani_subnet_miners_pending', () => hub.stats().pending);
+metrics.gauge('kitani_subnet_active_streams', () => hub.stats().streams);
+const spot = new SpotChecker({ hub, store: epochs, fingerprints, rate: config.spotRate, knownAnswerRate: config.knownAnswerRate,
+  reference, log: e => console.log(JSON.stringify(e)), onCaught: (miner, model) => hub.penalize(miner, model, 'spot_check_failed'),
+  onOutcome: (outcome, model, tier) => metrics.inc('kitani_subnet_spot_checks_total', { outcome, model, tier }) });
+const deps = { context, hub, epochs, spot, tokenizers, metrics, metricsToken: config.metricsToken, draining: false, trustProxy: config.trustProxy, defaultTier: config.defaultTier,
+  limits: { handshakes: new RateLimiter(30, 30) }, internalKey: config.internalKey };
+const server = serve(deps, config.port);
+
+// Graceful shutdown: stop new work, let in-flight streams finish (up to 60s), then move miners off.
+let stopping = false;
+for (const signal of ['SIGTERM', 'SIGINT'] as const) process.on(signal, async () => {
+  if (stopping) return; stopping = true; deps.draining = true;
+  console.log(`${signal}: draining`);
+  const deadline = Date.now() + 60_000;
+  while (hub.stats().streams > 0 && Date.now() < deadline) await Bun.sleep(250);
+  hub.drain(); server.stop(true); await sql.close(); process.exit(0);
+});
+
+// Jitter so probes do not line up into a recognisable pattern.
+const every = (seconds: number, fn: (hotkey: string) => Promise<void>) => setInterval(() => {
+  for (const h of hub.hotkeys()) setTimeout(() => fn(h).catch(console.error), Math.random() * seconds * 500);
+}, seconds * 1000);
+every(config.livenessSeconds, h => hub.liveness(h));
+every(config.verifySeconds, h => hub.reverify(h));
+setInterval(() => hub.expire(), 60_000);
+console.log(`kitani-subnet gateway on :${server.port} netuid=${config.netuid} tee=${config.tee} epoch_pubkey=${epochs.publicKey}`);

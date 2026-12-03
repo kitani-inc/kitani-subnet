@@ -1,0 +1,9 @@
+[Unit]
+Description=Read the operator's miner config (data only, never code)
+Before=kitani-vllm.service kitani-miner.service
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/kitani-config
+RemainAfterExit=yes
+[Install]
+WantedBy=multi-user.target

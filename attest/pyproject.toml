@@ -1,0 +1,18 @@
+[project]
+name = "kitani-attest"
+version = "0.1.0"
+description = "Kitani subnet attestation verifier: Intel TDX quotes (dcap-qvl) and NVIDIA GPU evidence"
+requires-python = ">=3.12"
+dependencies = [
+  "dcap-qvl==0.7.1",
+  "nv-attestation-sdk==2.7.3",
+  "fastapi==0.165.0",
+  "uvicorn==0.55.0",
+]
+[project.scripts]
+kitani-attest-measure = "kitani_attest.measure:main"
+
+[project.optional-dependencies]
+test = ["pytest", "httpx==0.29.0"]
+[tool.pytest.ini_options]
+testpaths = ["tests"]

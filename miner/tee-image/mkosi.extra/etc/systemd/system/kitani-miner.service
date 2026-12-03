@@ -1,0 +1,11 @@
+[Unit]
+Description=Kitani subnet miner (private tier)
+Requires=kitani-vllm.service kitani-config.service
+After=kitani-vllm.service kitani-config.service
+[Service]
+EnvironmentFile=/run/kitani/miner.env
+ExecStart=/opt/kitani/bin/kitani-miner --tier private --wallet kitani --hotkey miner --gateway ${KITANI_GATEWAY} --model ${KITANI_MODEL}=${KITANI_CONCURRENCY}
+Restart=always
+RestartSec=5
+[Install]
+WantedBy=multi-user.target

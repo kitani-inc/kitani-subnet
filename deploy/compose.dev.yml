@@ -1,0 +1,29 @@
+# Local/dev overlay: own Postgres with a stand-in for the API tables, self-signed TLS on localhost,
+# no TEE and no chain. Never use in production (the gateway refuses TEE=off when PRODUCTION=1).
+services:
+  postgres:
+    image: postgres:17-bookworm
+    environment: { POSTGRES_DB: kitani_subnet_test, POSTGRES_USER: kitani, POSTGRES_PASSWORD: dev-only }
+    healthcheck: { test: ["CMD-SHELL", "pg_isready -U kitani"], interval: 2s, retries: 30 }
+    networks: [internal]
+  seed:
+    image: kitani-subnet-gateway:${TAG:-latest}
+    command: ["bun", "/seed/dev-seed.ts"]
+    environment: { DATABASE_URL: "postgres://kitani:dev-only@postgres:5432/kitani_subnet_test" }
+    volumes: [./dev-seed.ts:/seed/dev-seed.ts:ro, ../gateway/tests/api-schema.sql:/seed/api-schema.sql:ro]
+    depends_on: { postgres: { condition: service_healthy } }
+    networks: [internal]
+  gateway:
+    environment:
+      KITANI_SUBNET_PRODUCTION: "0"
+      KITANI_SUBNET_TEE: "off"
+      KITANI_SUBNET_REGISTRY: "off"
+      KITANI_SUBNET_OPEN_TIER: "1"
+      DATABASE_URL: "postgres://kitani:dev-only@postgres:5432/kitani_subnet_test"
+    depends_on: !override { seed: { condition: service_completed_successfully } }
+  attest: { profiles: ["chain"] }
+  registry: { profiles: ["chain"] }
+  caddy:
+    ports: !override ["8443:443"]
+    environment: { SUBNET_DOMAIN: "localhost" }
+    volumes: !override [./Caddyfile.dev:/etc/caddy/Caddyfile:ro, caddy_data:/data]

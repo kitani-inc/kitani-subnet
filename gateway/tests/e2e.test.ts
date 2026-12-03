@@ -1,0 +1,368 @@
+import { afterAll, beforeAll, beforeEach, expect, test } from 'bun:test';
+import { createPublicKey, verify } from 'node:crypto';
+import { join } from 'node:path';
+import { testDatabase, initializeTestDatabase } from './db';
+import { ContextLimits } from '../src/context';
+import { Attestor } from '../src/attestation';
+import { Hub } from '../src/hub';
+import { Epochs } from '../src/scoring';
+import { serve, type AppDeps } from '../src/app';
+import { SpotChecker } from '../src/spot';
+import { toyGenerate } from './fake-miner';
+import { RateLimiter } from '../src/limits';
+import { Metrics } from '../src/metrics';
+import { connectMiner, makeFingerprint } from './fake-miner';
+
+const MODEL = 'openai/gpt-oss-20b', INTERNAL = 'internal-test-key';
+const sql = testDatabase();
+let clock = Date.UTC(2026, 11, 2);
+const epochs = new Epochs(sql, '22'.repeat(32), 129, 360, 'OWNER', () => clock);
+// Stand-in for the Python attestation service: accepts only a quote whose report_data matches.
+const attestor = new Attestor('http://attest', (async (_: string, init: any) => {
+  const b = JSON.parse(init.body);
+  const ok = b.tdx_quote.includes(b.expected_report_data);
+  return Response.json(ok ? { ok: true, gpus: 1 } : { ok: false, reason: 'report_data_mismatch' });
+}) as any);
+const registered = new Set<string>();
+const hub = new Hub({ attestor, fingerprints: new Map([[MODEL, makeFingerprint(MODEL, 'qwen-real', 8)]]),
+  isRegistered: h => registered.size === 0 || registered.has(h),
+  events: { check: (h, k, ok, m, d) => epochs.recordCheck(h, k, ok, m, d) }, attestationTtlMs: 3_600_000, requestTimeoutMs: 1500, openTier: true });
+const context = new ContextLimits(sql);
+const deps: AppDeps = { context, hub, epochs, internalKey: INTERNAL };
+let server: ReturnType<typeof serve>, base = '', wsUrl = '';
+const miners: { close(): void }[] = [];
+const honest = { seed: 'qwen-real', attestation: (n: string, k: string) => ({ tdx_quote: 'aa' + require('../src/identity').reportData(n, k) }) };
+
+beforeAll(async () => {
+  server = serve(deps, 0);
+  base = `http://127.0.0.1:${server.port}`; wsUrl = `ws://127.0.0.1:${server.port}/v1/subnet/miner`;
+});
+afterAll(async () => { server.stop(true); await sql.close(); });
+beforeEach(async () => {
+  for (const m of miners.splice(0)) m.close();
+  await Bun.sleep(50);
+  registered.clear();
+  await initializeTestDatabase(sql);
+  await sql`INSERT INTO models(id,context_length) VALUES(${MODEL},32768)`;
+  deps.internalKey = INTERNAL; deps.defaultTier = undefined; context['context' as never] && (context as any).context.clear();
+  deps.spot = undefined; deps.limits = undefined; deps.metrics = undefined; deps.metricsToken = undefined; deps.draining = false;
+  (hub as any).o.allowSameIpPeers = false;
+});
+const join_ = async (b: any, models = [MODEL]) => { const m = await connectMiner(wsUrl, models, b); miners.push(m); return { m, verdict: await m.admitted }; };
+// api2 calling the gateway: internal key, its job id, the customer's request.
+let jobSeq = 0;
+const chat = (body: object, key = INTERNAL, tier?: string, job = 'job_' + ++jobSeq) => fetch(base + '/internal/v1/chat/completions', { method: 'POST',
+  headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json', 'x-kitani-job-id': job, ...(tier ? { 'x-kitani-tier': tier } : {}) }, body: JSON.stringify(body) });
+/** api2 settling a job at its own price: what the miner is credited with at epoch close. */
+const settle = (job: string, usd: number) => sql`INSERT INTO jobs(id,status,charged_cost_usd) VALUES(${job},'completed',${usd})`;
+const msg = { model: MODEL, messages: [{ role: 'user', content: 'hello there' }], max_tokens: 6 };
+
+test('honest attested miner is admitted after the token-spread test', async () => {
+  const { verdict } = await join_(honest);
+  expect(verdict).toMatchObject({ type: 'admit', models: [MODEL] });
+  expect(verdict.results[MODEL].pass).toBe(true);
+  expect((await (await fetch(base + '/internal/v1/models', { headers: { authorization: `Bearer ${INTERNAL}` } })).json()).data.map((m: any) => m.id)).toEqual([MODEL]);
+});
+test('miner running different weights is refused', async () => {
+  const { verdict } = await join_({ ...honest, seed: 'qwen-cheap' });
+  expect(verdict).toMatchObject({ type: 'deny', reason: 'no_verified_models' });
+  const [c] = await sql`SELECT ok,detail FROM subnet_checks WHERE kind='verify'`;
+  expect(c).toMatchObject({ ok: false, detail: 'spread_mismatch' });
+});
+test('bad or replayed attestation is refused', async () => {
+  expect((await join_({ ...honest, attestation: () => ({ tdx_quote: 'ab'.repeat(40) }) })).verdict.reason).toStartWith('attestation_failed');
+  let stolen = '';
+  const first = await join_({ ...honest, attestation: (n: string, k: string) => { stolen = honest.attestation(n, k).tdx_quote; return { tdx_quote: stolen }; } });
+  expect(first.verdict.type).toBe('admit');
+  expect((await join_({ ...honest, attestation: () => ({ tdx_quote: stolen }) })).verdict.reason).toStartWith('attestation_failed');
+});
+test('unregistered hotkey is refused; unknown model is refused', async () => {
+  registered.add('someone-else');
+  expect((await join_(honest)).verdict.reason).toBe('not_registered');
+  registered.clear();
+  expect((await join_(honest, ['made/up-model'])).verdict.reason).toBe('no_verified_models');
+});
+test('streaming: usage is counted by the gateway, not the miner, and always sent for api2 to bill', async () => {
+  await join_(honest);
+  const r = await chat({ ...msg, stream: true }, INTERNAL, undefined, 'job_stream');
+  expect(r.status).toBe(200); expect(r.headers.get('x-kitani-job')).toBe('job_stream');
+  const text = await r.text();
+  expect(text.trim().endsWith('data: [DONE]')).toBe(true);
+  const last = JSON.parse(text.split('\n\n').filter(Boolean).at(-2)!.slice(6));
+  expect(last.id).toBe('job_stream');
+  expect(last.usage.completion_tokens).toBeGreaterThan(0);
+  expect(last.usage.completion_tokens).toBeLessThanOrEqual(6);   // miner claimed 1,000,000
+  expect(last.usage.total_tokens).toBe(last.usage.prompt_tokens + last.usage.completion_tokens);
+  const [served] = await sql`SELECT job_id,hotkey FROM subnet_served`;
+  expect(served.job_id).toBe('job_stream');
+  expect(await sql`SELECT * FROM jobs`).toHaveLength(0);          // the gateway never bills
+});
+test('non-streaming request returns an assembled completion with usage', async () => {
+  await join_(honest);
+  const body = await (await chat(msg)).json();
+  expect(body.object).toBe('chat.completion');
+  expect(body.choices[0].message.content.length).toBeGreaterThan(0);
+  expect(body.usage.completion_tokens).toBeGreaterThan(0);
+});
+test('only api2 can call it; anything the subnet cannot take is 429 so api2 serves it elsewhere', async () => {
+  expect((await chat(msg, 'wrong-key')).status).toBe(401);
+  deps.internalKey = undefined;
+  expect((await chat(msg, INTERNAL)).status).toBe(401);           // not configured: nothing accepted
+  deps.internalKey = INTERNAL;
+  expect((await chat(msg, INTERNAL, undefined, 'bad id!')).status).toBe(422);
+  expect((await chat({ model: MODEL })).status).toBe(422);
+  const none = await chat(msg);                                    // no miner serves it yet
+  expect(none.status).toBe(429); expect((await none.json()).error.type).toBe('provider_capacity_full');
+});
+test('miner that dies before answering: 429 for api2 to fall back', async () => {
+  const b: any = { ...honest };
+  await join_(b); b.dieAfter = 0;
+  expect((await chat(msg)).status).toBe(429);
+  expect(hub.models()).toEqual([]);
+  expect(await sql`SELECT * FROM subnet_served`).toHaveLength(0);
+});
+test('stalled miner: 429 after the timeout, nothing credited', async () => {
+  // Admission probes also stall, so pass verification first, then flip to stalling.
+  const b: any = { ...honest };
+  await join_(b); b.stall = true;
+  expect((await chat(msg)).status).toBe(429);
+  expect(await sql`SELECT * FROM subnet_served`).toHaveLength(0);
+});
+test('a miner cannot inject frames into streams it does not own', async () => {
+  await join_(honest);
+  const b: any = { ...honest, forgeOtherStream: true };
+  const r2 = await join_(b);
+  expect(r2.verdict.type).toBe('admit');
+  const body = await (await chat(msg)).json();
+  expect(body.choices[0].message.content.length).toBeGreaterThan(0);
+});
+test('epoch closes once, is signed, and pays miners what api2 charged for their jobs', async () => {
+  const { m } = await join_(honest);
+  const { m: idle } = await join_(honest);
+  await hub.liveness(m.hotkey); await hub.liveness(idle.hotkey);
+  (hub as any).o.allowSameIpPeers = false;
+  for (let i = 0; i < 4; i++) await (await chat(msg, INTERNAL, undefined, 'paid_' + i)).json();
+  const served = await sql`SELECT job_id,hotkey FROM subnet_served ORDER BY job_id`;
+  for (const s of served) await settle(s.job_id, 0.01);
+  await sql`UPDATE jobs SET status='failed' WHERE id='paid_3'`;     // api2 failed it: no credit
+  clock += 360 * 12 * 1000 + 11 * 60_000;
+  const latest = await epochs.latest();
+  const pub = createPublicKey({ key: Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), Buffer.from(latest.public_key, 'hex')]), format: 'der', type: 'spki' });
+  expect(verify(null, Buffer.from(latest.payload), pub, Buffer.from(latest.signature, 'hex'))).toBe(true);
+  const result = JSON.parse(latest.payload);
+  const usd = (h: string) => result.stats[h]?.usd ?? 0;
+  expect(usd(m.hotkey) + usd(idle.hotkey)).toBeCloseTo(0.03);
+  expect(result.weights.reduce((a: number, w: any) => a + w.weight, 0)).toBeCloseTo(1);
+  expect((await epochs.latest()).signature).toBe(latest.signature);   // stable
+  const via = await (await fetch(base + '/v1/subnet/epochs/latest')).json();
+  expect(via.signature).toBe(latest.signature);
+});
+test('an epoch is not closed until api2 has had time to settle its last jobs', async () => {
+  const { m } = await join_(honest); await hub.liveness(m.hotkey);
+  const ending = epochs.current();
+  clock = (ending + 1) * 360 * 12 * 1000 + 60_000;                 // 1 minute after it ended
+  const early = await fetch(base + '/v1/subnet/epochs/latest');
+  if (early.status === 200) expect((await early.json()).epoch).toBeLessThan(ending);
+  clock += 10 * 60_000;
+  expect((await (await fetch(base + '/v1/subnet/epochs/latest')).json()).epoch).toBe(ending);
+});
+test('reverification removes a miner that swaps weights after admission', async () => {
+  const b: any = { ...honest };
+  const { m } = await join_(b);
+  b.seed = 'qwen-cheap';
+  await hub.reverify(m.hotkey);
+  expect(hub.models()).toEqual([]);
+  await Bun.sleep(50);
+  expect(m.events.some((e: any) => e.type === 'deny' && e.reason === 'verification_failed')).toBe(true);
+});
+
+const open = { seed: 'qwen-real', tier: 'open' as const };
+test('open-tier miner joins without a TEE; it serves when the gateway default or api2 allows open', async () => {
+  const { m, verdict } = await join_(open);
+  expect(verdict.type).toBe('admit');
+  expect(m.events.some((e: any) => e.type === 'attest')).toBe(false);
+  expect((await chat(msg)).status).toBe(429);                      // default private: not for this miner
+  const ok = await chat(msg, INTERNAL, 'open');
+  expect(ok.status).toBe(200); expect(ok.headers.get('x-kitani-tier')).toBe('open');
+  expect((await chat(msg, INTERNAL, 'gold')).status).toBe(422);
+  const models = (await (await fetch(base + '/internal/v1/models', { headers: { authorization: `Bearer ${INTERNAL}` } })).json()).data;
+  expect(models).toEqual([{ id: MODEL, object: 'model', owned_by: 'kitani-subnet', tiers: ['open'] }]);
+  expect((await fetch(base + '/internal/v1/models')).status).toBe(401);
+});
+test('open-tier-only launch: open miners serve by default; private still insists on TEE', async () => {
+  await join_(open);
+  deps.defaultTier = 'open';
+  const ok = await chat(msg);
+  expect(ok.status).toBe(200); expect(ok.headers.get('x-kitani-tier')).toBe('open');
+  expect((await chat(msg, INTERNAL, 'private')).status).toBe(429);
+});
+test('private traffic never goes to an open miner, even when it has more capacity', async () => {
+  await join_(open); await join_(honest);
+  for (let i = 0; i < 3; i++) expect((await chat(msg)).headers.get('x-kitani-tier')).toBe('private');
+});
+test('a miner cannot claim a tier it did not sign', async () => {
+  expect((await join_({ ...open, signedTier: 'private' })).verdict.reason).toBe('bad_signature');
+});
+test('logprobs are stripped unless the customer asked, and trimmed to what they asked for', async () => {
+  await join_(honest);
+  const plain = await (await chat({ ...msg, stream: true })).text();
+  expect(plain).not.toContain('logprobs');
+  const asked = await (await chat({ ...msg, stream: true, logprobs: true, top_logprobs: 2 })).text();
+  const lp = JSON.parse(asked.split('\n\n')[0].slice(6)).choices[0].logprobs.content[0];
+  expect(lp.top_logprobs).toHaveLength(2);
+});
+test('spot checks catch a miner that runs the real model only for known probes', async () => {
+  // The cheater passes admission (fingerprint prompts get the real model) but serves a cheap model to customers.
+  const { m: cheater } = await join_({ ...open, cheatOnTraffic: 'qwen-cheap' });
+  expect(cheater.events.at(-1).type).toBe('admit');
+  await join_(open); await join_(open);   // two honest open miners: verifier candidates
+  const asChunks = (b: any) => toyGenerate('qwen-real', b.messages.at(-1).content, b.max_tokens)
+    .map(p => ({ choices: [{ logprobs: { content: [{ token: p.token, top_logprobs: p.top }] } }] }));
+  expect(hub.peers(MODEL, cheater.hotkey, 'open')).toEqual([]);          // same IP: never a verifier
+  (hub as any).o.allowSameIpPeers = true;
+  expect(hub.peers(MODEL, cheater.hotkey, 'open')).toHaveLength(2);
+  expect(hub.peers(MODEL, cheater.hotkey, 'private')).toEqual([]);      // private requests: TEE verifiers only
+  deps.spot = new SpotChecker({ hub, fingerprints: (hub as any).o.fingerprints, rate: 1, knownAnswerRate: 0,
+    store: { eligible: async () => true, record: (h, k, ok, mo, d) => epochs.record(h, k, ok, mo, d), credit: (h, mo) => epochs.credit(h, mo) },
+    reference: async b => asChunks(b) });
+  // Send customer traffic until some of it lands on the cheater.
+  for (let i = 0; i < 6; i++) await (await chat({ ...msg, messages: [{ role: 'user', content: 'customer ' + i }] }, INTERNAL, 'open')).text();
+  await Bun.sleep(300);
+  const checks = await sql`SELECT hotkey,ok,detail FROM subnet_checks WHERE kind='spot'`;
+  expect(checks.find((c: any) => c.hotkey === cheater.hotkey && c.ok === false)?.detail).toBe('reference_confirmed_mismatch');
+  expect(checks.filter((c: any) => c.hotkey !== cheater.hotkey).every((c: any) => c.ok)).toBe(true);
+  expect(Number((await sql`SELECT COUNT(*)::int AS n FROM subnet_verifications`)[0].n)).toBeGreaterThan(0);
+  clock += 360 * 12 * 1000 + 11 * 60_000;
+  const weights = JSON.parse((await epochs.latest()).payload).weights.map((w: any) => w.hotkey);
+  expect(weights).not.toContain(cheater.hotkey);
+});
+test('a miner that leaves out logprobs on customer traffic is gated and loses the model', async () => {
+  const { m: dodger } = await join_({ ...open, omitLogprobsOnTraffic: true });
+  expect(dodger.events.at(-1).type).toBe('admit');                       // probes get logprobs
+  const r = await chat({ ...msg, max_tokens: 16 }, INTERNAL, 'open');
+  expect(r.status).toBe(200); await r.json();                            // the customer is still served
+  await Bun.sleep(100);
+  const [c] = await sql`SELECT ok,detail FROM subnet_checks WHERE hotkey=${dodger.hotkey} AND kind='spot'`;
+  expect(c).toMatchObject({ ok: false, detail: 'missing_logprobs' });
+  expect(dodger.events.at(-1)).toMatchObject({ type: 'deny', reason: 'missing_logprobs' });
+  expect((await chat(msg, INTERNAL, 'open')).status).toBe(429);          // no traffic for it any more
+});
+test('padded logprobs do not inflate the bill', async () => {
+  await join_(honest);
+  const honestUsage = (await (await chat({ ...msg, max_tokens: 16 })).json()).usage.completion_tokens;
+  for (const m of miners.splice(0)) m.close(); await Bun.sleep(50);
+  await join_({ ...honest, padLogprobs: 10 });
+  const padded = (await (await chat({ ...msg, max_tokens: 16 })).json()).usage.completion_tokens;
+  expect(padded).toBeLessThanOrEqual(Math.ceil(honestUsage * 1.5) + 16 + 1);
+  expect(padded).toBeLessThan(honestUsage * 10);
+});
+test('a miner flooding a stream is cut off at the stream limit', async () => {
+  await join_({ ...honest, flood: 500 });
+  const r = await chat({ ...msg, max_tokens: 6, stream: true });          // at most 6*2+64 chunks allowed
+  const text = await r.text();
+  expect((text.match(/"content":"x"/g) ?? []).length).toBeLessThanOrEqual(76);
+  expect(text).toContain('data: [DONE]');
+});
+test('verifier eligibility: 7 days of history and no failures in 30 days', async () => {
+  const at = (days: number) => new Date(clock - days * 86_400_000);
+  await sql`INSERT INTO subnet_checks(hotkey,epoch,kind,ok,created_at) VALUES
+    ('OLD',1,'liveness',true,${at(10)}), ('NEW',1,'liveness',true,${at(2)}),
+    ('FLAGGED',1,'liveness',true,${at(40)}), ('FLAGGED',1,'spot',false,${at(5)}),
+    ('REFORMED',1,'liveness',true,${at(60)}), ('REFORMED',1,'verifier',false,${at(45)}),
+    ('FLAKY',1,'liveness',true,${at(20)}), ('FLAKY',1,'liveness',false,${at(1)})`;
+  const got = Object.fromEntries(await Promise.all(['OLD', 'NEW', 'FLAGGED', 'REFORMED', 'FLAKY', 'NEVER'].map(async h => [h, await epochs.eligible(h)])));
+  expect(got).toEqual({ OLD: true, NEW: false, FLAGGED: false, REFORMED: true, FLAKY: true, NEVER: false });
+});
+
+test('context window: a request that cannot fit goes elsewhere (429); the default output is clamped', async () => {
+  await join_(honest);
+  await sql`UPDATE models SET context_length=100 WHERE id=${MODEL}`; (context as any).context.clear();
+  expect((await chat({ ...msg, max_tokens: 500 })).status).toBe(429);
+  const { max_tokens, ...noMax } = msg;
+  const body = await (await chat(noMax)).json();
+  expect(body.usage.prompt_tokens + body.usage.completion_tokens).toBeLessThanOrEqual(100);
+  await sql`UPDATE models SET context_length=32768 WHERE id=${MODEL}`; (context as any).context.clear();
+});
+test('metrics require the bearer token', async () => {
+  await join_(honest);
+  deps.metrics = new Metrics(); deps.metricsToken = 'mt';
+  deps.metrics.gauge('kitani_subnet_miners', () => hub.stats().private, { tier: 'private' });
+  await (await chat(msg)).json();
+  expect((await fetch(base + '/metrics')).status).toBe(404);
+  const text = await (await fetch(base + '/metrics', { headers: { authorization: 'Bearer mt' } })).text();
+  expect(text).toContain('kitani_subnet_requests_total{status="200"} 1');
+  expect(text).not.toContain(INTERNAL);
+  expect(text).toContain('kitani_subnet_miners{tier="private"} 1');
+  expect(text).toContain('kitani_subnet_ttft_seconds_count{tier="private"} 1');
+});
+test('draining refuses new requests and new miners', async () => {
+  await join_(honest);
+  deps.draining = true;
+  expect((await chat(msg)).status).toBe(429);
+  expect((await fetch(base + '/health')).status).toBe(503);
+  expect((await fetch(base + '/v1/subnet/miner')).status).toBe(503);
+});
+test('miner handshake flood from one IP is limited', async () => {
+  deps.limits = { handshakes: new RateLimiter(60, 3) };
+  const codes = [];
+  for (let i = 0; i < 5; i++) codes.push((await fetch(base + '/v1/subnet/miner')).status);
+  expect(codes).toEqual([426, 426, 426, 429, 429]);
+});
+
+test('if the picked miner fails before its first token, another miner serves', async () => {
+  const dying: any = { ...honest }; await join_(dying); await join_(honest);
+  dying.dieAfter = 0;
+  const statuses = [];
+  for (let i = 0; i < 4; i++) statuses.push((await chat(msg)).status);
+  expect(statuses).toEqual([200, 200, 200, 200]);
+  expect(await sql`SELECT * FROM subnet_served`).toHaveLength(4);
+});
+
+const tools = [{ type: 'function', function: { name: 'get_weather', parameters: { type: 'object', properties: { city: { type: 'string' } } } } }];
+test('tool calls stream through and are assembled for non-streaming clients', async () => {
+  await join_(honest);
+  const body = await (await chat({ ...msg, tools })).json();
+  expect(body.choices[0].finish_reason).toBe('tool_calls');
+  expect(body.choices[0].message.tool_calls).toEqual([{ id: 'call_1', type: 'function', function: { name: 'get_weather', arguments: '{"city":"Paris","unit":"c"}' } }]);
+  expect(body.usage.completion_tokens).toBeGreaterThan(0);              // tool-call arguments count as output
+  const streamed = await (await chat({ ...msg, tools, stream: true })).text();
+  expect(streamed).toContain('"tool_calls"'); expect(streamed).toContain('data: [DONE]');
+  const followUp = { ...msg, tools, messages: [...msg.messages, body.choices[0].message,
+    { role: 'tool', tool_call_id: 'call_1', content: '18C' }] };
+  expect((await chat(followUp)).status).toBe(200);
+  expect((await chat({ ...msg, tools: [{ type: 'nope' }] })).status).toBe(422);
+});
+test('no customer API here: public chat, responses and models are not served', async () => {
+  for (const [path, method] of [['/v1/chat/completions', 'POST'], ['/v1/responses', 'POST'], ['/v1/models', 'GET'], ['/v1/embeddings', 'POST']])
+    expect((await fetch(base + path, { method, headers: { authorization: 'Bearer sk-test' }, body: method === 'POST' ? '{}' : undefined })).status).toBe(404);
+  expect((await chat({ ...msg, model: 'z-ai/glm-5.3' })).status).toBe(429);
+});
+
+test('reasoning in vLLM 0.27\'s `reasoning` field is delivered and billed; usage is the exact token count', async () => {
+  const { TokenCounter } = await import('../src/app');
+  const t = new TokenCounter();
+  t.add({ choices: [{ delta: { reasoning: 'The user' }, logprobs: { content: [{ token: 'The' }, { token: ' user' }] } }] });
+  t.add({ choices: [{ delta: { content: 'Hi' }, logprobs: { content: [{ token: 'Hi' }] } }] });
+  expect(t.count()).toBe(3); expect(t.source()).toBe('logprobs');
+  const noLp = new TokenCounter();
+  noLp.add({ choices: [{ delta: { reasoning: 'a long chain of thought here' } }] });
+  expect(noLp.count()).toBeGreaterThan(0); expect(noLp.source()).toBe('text');
+  const liar = new TokenCounter();                                   // 1000 fake positions for one word
+  liar.add({ choices: [{ delta: { content: 'x' }, logprobs: { content: Array.from({ length: 1000 }, () => ({ token: 'x' })) } }] });
+  expect(liar.count()).toBeLessThan(30); expect(liar.source()).toBe('capped');
+});
+test('with the model tokenizer, billing allows only a few tokens of parser markup over the delivered text', async () => {
+  const { TokenCounter } = await import('../src/app');
+  const words = { count: (s: string) => s.split(/\s+/).filter(Boolean).length };   // stand-in tokenizer: one token per word
+  const text = Array.from({ length: 200 }, (_, i) => 'w' + i).join(' ');
+  const honest = new TokenCounter(words);
+  honest.add({ choices: [{ delta: { content: text }, logprobs: { content: Array.from({ length: 203 }, () => ({ token: 'w' })) } }] });
+  expect(honest.count()).toBe(203);                                    // 200 words + 3 markup tokens: billed exactly
+  const padded = new TokenCounter(words);                              // split every token in three
+  padded.add({ choices: [{ delta: { content: text }, logprobs: { content: Array.from({ length: 600 }, () => ({ token: 'w' })) } }] });
+  expect(padded.count()).toBe(Math.ceil(200 * 1.02) + 8);              // capped at the tokenizer count + allowance
+  const dodger = new TokenCounter(words);
+  dodger.add({ choices: [{ delta: { content: text } }] });
+  expect(dodger.missingLogprobs()).toBe(true); expect(dodger.count()).toBe(200);
+  expect(honest.missingLogprobs()).toBe(false);
+});

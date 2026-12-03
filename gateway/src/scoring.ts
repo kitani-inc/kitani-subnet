@@ -1,0 +1,118 @@
+import { ApiError } from './lib/errors';
+import type { SQL } from 'bun';
+import { createPrivateKey, createPublicKey, sign } from 'node:crypto';
+
+/** Wall-clock epochs approximating `epochBlocks` 12-second blocks. */
+export const epochOf = (ms: number, epochBlocks: number) => Math.floor(ms / 1000 / (epochBlocks * 12));
+
+const PKCS8_ED25519 = Buffer.from('302e020100300506032b657004220420', 'hex');
+export function signingKey(seedHex: string) {
+  const key = createPrivateKey({ key: Buffer.concat([PKCS8_ED25519, Buffer.from(seedHex, 'hex')]), format: 'der', type: 'pkcs8' });
+  const publicHex = (createPublicKey(key).export({ format: 'der', type: 'spki' }) as Buffer).subarray(-32).toString('hex');
+  return { key, publicHex };
+}
+
+export interface EpochResult {
+  protocol: 'kitani-subnet/v1/epoch'; netuid: number; epoch: number;
+  weights: { hotkey: string; weight: number }[];   // sums to 1 (or burns to owner)
+  stats: Record<string, { uptime: number; usd: number; gated: boolean }>;
+}
+
+/**
+ * score = gate * (0.30 * uptime_share + 0.65 * served_share + 0.05 * verification_share)
+ * gate is 0 if, in the epoch, the miner failed attestation, model verification, a confirmed spot check,
+ * or was caught lying as a verifier; or never passed liveness.
+ * Only settled, paid USD counts toward served. No qualifying miner: all weight to the owner hotkey.
+ */
+export function computeWeights(
+  checks: { hotkey: string; kind: string; ok: boolean }[],
+  served: { hotkey: string; usd: number }[],
+  ownerHotkey: string,
+  verifications: { hotkey: string; n: number }[] = [],
+) {
+  const stats: EpochResult['stats'] = {};
+  const live = new Map<string, [number, number]>();
+  for (const c of checks) {
+    stats[c.hotkey] ??= { uptime: 0, usd: 0, gated: false };
+    if (c.kind !== 'liveness' && !c.ok) stats[c.hotkey].gated = true;
+    if (c.kind === 'liveness') { const v = live.get(c.hotkey) ?? [0, 0]; v[1]++; if (c.ok) v[0]++; live.set(c.hotkey, v); }
+  }
+  for (const s of served) { stats[s.hotkey] ??= { uptime: 0, usd: 0, gated: false }; stats[s.hotkey].usd += s.usd; }
+  const work = new Map(verifications.map(v => [v.hotkey, v.n]));
+  for (const [h, [ok, n]] of live) stats[h].uptime = n ? ok / n : 0;
+  for (const s of Object.values(stats)) if (s.uptime === 0) s.gated = true;
+  const eligible = Object.entries(stats).filter(([, s]) => !s.gated);
+  const upTotal = eligible.reduce((a, [, s]) => a + s.uptime, 0), usdTotal = eligible.reduce((a, [, s]) => a + s.usd, 0);
+  const workTotal = eligible.reduce((a, [h]) => a + (work.get(h) ?? 0), 0);
+  const raw = eligible.map(([hotkey, s]) => ({ hotkey,
+    weight: 0.3 * (upTotal ? s.uptime / upTotal : 0) + 0.65 * (usdTotal ? s.usd / usdTotal : 0)
+      + 0.05 * (workTotal ? (work.get(hotkey) ?? 0) / workTotal : 0) }));
+  const total = raw.reduce((a, r) => a + r.weight, 0);
+  const weights = total > 0
+    ? raw.filter(r => r.weight > 0).map(r => ({ hotkey: r.hotkey, weight: r.weight / total })).sort((a, b) => a.hotkey.localeCompare(b.hotkey))
+    : (ownerHotkey ? [{ hotkey: ownerHotkey, weight: 1 }] : []);
+  return { weights, stats };
+}
+
+export class Epochs {
+  private signer;
+  constructor(private sql: SQL, seedHex: string, private netuid: number, private epochBlocks: number, private ownerHotkey: string,
+    private now = () => Date.now()) { this.signer = signingKey(seedHex); }
+
+  get publicKey() { return this.signer.publicHex; }
+  current() { return epochOf(this.now(), this.epochBlocks); }
+
+  async recordCheck(hotkey: string, kind: string, ok: boolean, model?: string, detail?: string) {
+    await this.sql`INSERT INTO subnet_checks(hotkey,epoch,kind,model,ok,detail)
+      VALUES(${hotkey},${this.current()},${kind},${model ?? null},${ok},${detail?.slice(0, 500) ?? null})`;
+  }
+  /** A job a miner served for api2. Its USD is what api2 finally charged (jobs.charged_cost_usd), read at epoch close. */
+  async recordServed(jobId: string, hotkey: string, model: string) {
+    await this.sql`INSERT INTO subnet_served(job_id,hotkey,model,epoch,usd)
+      VALUES(${jobId},${hotkey},${model},${this.current()},0) ON CONFLICT(job_id) DO NOTHING`;
+  }
+
+  // SpotStore: spot-check verifiers must be long-running with a clean record.
+  async eligible(hotkey: string, minAgeMs = 7 * 86_400_000, lookbackMs = 30 * 86_400_000) {
+    const [row] = await this.sql`SELECT MIN(created_at) AS first_seen,
+        COUNT(*) FILTER (WHERE NOT ok AND kind <> 'liveness' AND created_at > ${new Date(this.now() - lookbackMs)})::int AS failures
+      FROM subnet_checks WHERE hotkey=${hotkey}`;
+    return !!row?.first_seen && new Date(row.first_seen).getTime() <= this.now() - minAgeMs && Number(row.failures) === 0;
+  }
+  async record(hotkey: string, kind: 'spot' | 'verifier', ok: boolean, model: string, detail?: string) {
+    await this.recordCheck(hotkey, kind, ok, model, detail);
+  }
+  async credit(hotkey: string, model: string) {
+    await this.sql`INSERT INTO subnet_verifications(hotkey,epoch,model) VALUES(${hotkey},${this.current()},${model})`;
+  }
+
+  /** Close an epoch once: compute, sign and store. Re-closing returns the stored result unchanged. */
+  async close(epoch: number) {
+    if (epoch >= this.current()) throw new Error('epoch_not_finished');
+    const [existing] = await this.sql`SELECT payload,signature FROM subnet_epochs WHERE epoch=${epoch}`;
+    if (existing) return { payload: existing.payload as string, signature: existing.signature as string };
+    const checks = await this.sql`SELECT hotkey,kind,ok FROM subnet_checks WHERE epoch=${epoch}`;
+    // Paid USD per miner = api2's final charge for each job it served; unsettled or failed jobs count 0.
+    const served = (await this.sql`SELECT s.hotkey,COALESCE(SUM(j.charged_cost_usd),0)::float8 AS usd FROM subnet_served s
+      LEFT JOIN jobs j ON j.id=s.job_id AND j.status='completed' WHERE s.epoch=${epoch} GROUP BY s.hotkey`)
+      .map((r: any) => ({ hotkey: r.hotkey, usd: Number(r.usd) }));
+    const work = (await this.sql`SELECT hotkey,COUNT(*)::int AS n FROM subnet_verifications WHERE epoch=${epoch} GROUP BY hotkey`)
+      .map((r: any) => ({ hotkey: r.hotkey, n: Number(r.n) }));
+    const { weights, stats } = computeWeights(checks as any, served, this.ownerHotkey, work);
+    const result: EpochResult = { protocol: 'kitani-subnet/v1/epoch', netuid: this.netuid, epoch, weights, stats };
+    const payload = JSON.stringify(result);
+    const signature = sign(null, Buffer.from(payload), this.signer.key).toString('hex');
+    await this.sql`INSERT INTO subnet_epochs(epoch,payload,signature) VALUES(${epoch},${payload},${signature}) ON CONFLICT(epoch) DO NOTHING`;
+    const [row] = await this.sql`SELECT payload,signature FROM subnet_epochs WHERE epoch=${epoch}`;
+    return { payload: row.payload as string, signature: row.signature as string };
+  }
+
+  /** Jobs finishing just after an epoch ends settle in api2 a little later: wait before closing it. */
+  async latest(graceMs = 10 * 60_000) {
+    const closable = epochOf(this.now() - graceMs, this.epochBlocks) - 1;
+    if (closable >= 0) await this.close(closable);
+    const [row] = await this.sql`SELECT epoch,payload,signature FROM subnet_epochs ORDER BY epoch DESC LIMIT 1`;
+    if (!row) throw new ApiError(503, 'No epoch has closed yet.', 'service_unavailable');
+    return { epoch: Number(row.epoch), payload: row.payload as string, signature: row.signature as string, public_key: this.publicKey };
+  }
+}

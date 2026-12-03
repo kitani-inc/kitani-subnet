@@ -1,0 +1,58 @@
+# Kitani subnet gateway stack. See deploy/DEPLOYMENT.md.
+name: kitani-subnet
+services:
+  gateway:
+    build: { context: ../gateway }
+    image: kitani-subnet-gateway:${TAG:-latest}
+    restart: unless-stopped
+    environment:
+      KITANI_SUBNET_PRODUCTION: "1"
+      KITANI_SUBNET_NETUID: ${NETUID:?set NETUID}
+      KITANI_SUBNET_OWNER_HOTKEY: ${OWNER_HOTKEY:?set OWNER_HOTKEY}
+      KITANI_SUBNET_ATTEST_URL: http://attest:8091
+      KITANI_SUBNET_REGISTRY_URL: http://registry:8092
+      KITANI_SUBNET_TRUST_PROXY: "1"
+      KITANI_SUBNET_OPEN_TIER: ${OPEN_TIER:-0}
+      KITANI_SUBNET_DEFAULT_TIER: ${DEFAULT_TIER:-private}
+      KITANI_SUBNET_SPOT_RATE: ${SPOT_RATE:-0.03}
+      KITANI_SUBNET_REFERENCE_URL: ${REFERENCE_URL:-}
+    secrets: [database_url, postgres_ca, kitani_subnet_internal_key, kitani_subnet_epoch_key, kitani_subnet_metrics_token, kitani_subnet_reference_key]
+    volumes: [./fingerprints:/app/fingerprints:ro, ./tokenizers:/app/tokenizers:ro]
+    extra_hosts: ["host.docker.internal:host-gateway", "kitani-postgres:host-gateway"]   # Postgres via the kitani-db-tunnel service on docker0
+    stop_grace_period: 90s                               # SIGTERM drains in-flight streams (60s) first
+    depends_on: [attest, registry]
+    networks: [internal]
+  attest:
+    build: { context: ../attest }
+    image: kitani-subnet-attest:${TAG:-latest}
+    restart: unless-stopped
+    environment:
+      KITANI_ATTEST_REQUIRE_GPU: "1"
+      KITANI_ATTEST_PCCS_URL: ${PCCS_URL:-}
+    volumes: [./allowlist.json:/etc/kitani/allowlist.json:ro]
+    networks: [internal]
+  registry:
+    build: { context: ../validator }
+    image: kitani-subnet-validator:${TAG:-latest}
+    restart: unless-stopped
+    command: ["kitani-registry", "--network", "${SUBTENSOR_NETWORK:-finney}", "--netuid", "${NETUID}", "--host", "0.0.0.0"]
+    networks: [internal]
+  caddy:
+    image: caddy:2.10.2
+    restart: unless-stopped
+    ports: ["80:80", "443:443"]
+    environment: { SUBNET_DOMAIN: "${SUBNET_DOMAIN:-subnet.kitani.ai}", API_HOST_IP: "${API_HOST_IP:?set API_HOST_IP}" }
+    volumes: [./Caddyfile:/etc/caddy/Caddyfile:ro, ./site:/srv/site:ro, caddy_data:/data]
+    depends_on: [gateway]
+    networks: [internal]
+networks:
+  internal: {}
+volumes:
+  caddy_data: {}
+secrets:
+  database_url: { file: ./secrets/database_url }
+  postgres_ca: { file: ./secrets/postgres_ca }
+  kitani_subnet_internal_key: { file: ./secrets/kitani_subnet_internal_key }
+  kitani_subnet_epoch_key: { file: ./secrets/kitani_subnet_epoch_key }
+  kitani_subnet_metrics_token: { file: ./secrets/kitani_subnet_metrics_token }
+  kitani_subnet_reference_key: { file: ./secrets/kitani_subnet_reference_key }

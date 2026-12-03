@@ -1,0 +1,18 @@
+[project]
+name = "kitani-miner"
+version = "0.1.0"
+description = "Kitani subnet miner: dials the gateway, proves its TEE, serves a local vLLM"
+requires-python = ">=3.12"
+dependencies = [
+  "bittensor-wallet==4.1.1",
+  "httpx==0.29.0",
+  "websockets==17.4",
+]
+[project.optional-dependencies]
+gpu = ["nv-attestation-sdk==2.7.3"]
+test = ["pytest"]
+[project.scripts]
+kitani-miner = "kitani_miner.main:main"
+kitani-miner-check = "kitani_miner.check:main"
+[tool.pytest.ini_options]
+testpaths = ["tests"]

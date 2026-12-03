@@ -1,0 +1,9 @@
+[Unit]
+Description=Refuse to start mining unless the GPU is in confidential-computing mode
+Before=kitani-vllm.service
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'nvidia-smi conf-compute -f | grep -q "CC status: ON" && nvidia-smi conf-compute -srs 1'
+RemainAfterExit=yes
+[Install]
+WantedBy=multi-user.target
