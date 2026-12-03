@@ -67,7 +67,7 @@ export const gpuType = (hardware: string) => {
 };
 /** References per GPU type: one machine's driver/CUDA build can differ enough from another's that a
  *  second honest reference of the same type is needed. */
-export const MAX_SEEDED_PER_GPU = 2;
+export const MAX_SEEDED_PER_GPU = 3;
 export const referenceCount = (fp: Fingerprint, hardware: string) =>
   [fp.hardware, ...(fp.variants ?? []).map(v => v.hardware)].filter(h => h !== undefined && gpuType(h) === gpuType(hardware)).length;
 export const hasReference = (fp: Fingerprint, hardware: string) => referenceCount(fp, hardware) > 0;
