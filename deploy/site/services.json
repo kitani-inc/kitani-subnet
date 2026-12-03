@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "name": "Kitani",
+  "description": "OpenAI-compatible API for uncensored open models, served by verified miners on Bittensor subnet 132 and Kitani managed GPUs. Every miner is checked to run the exact model it claims.",
+  "publishers": [{ "netuid": 132, "hotkey": "5CSEvx7KDfj47iSkwQoNVaT1WWkfw3uDmJgmNZZsAMQaJpgs" }],
+  "services": [
+    {
+      "type": "openapi",
+      "kind": "model",
+      "job": "other",
+      "endpoint": "https://api.kitani.ai/v1",
+      "spec": "https://kitani.ai/openapi.json",
+      "models": ["z-ai/glm-5.3-flash-uncensored", "qwen/qwen3.8-27b-uncensored"],
+      "key": { "scheme": "bearer", "get": "https://kitani.ai/dashboard/api-keys" }
+    }
+  ],
+  "pricing": "https://kitani.ai/models",
+  "docs": "https://kitani.ai/docs",
+  "icon": "https://kitani.ai/kitani-mark-2026.png"
+}
