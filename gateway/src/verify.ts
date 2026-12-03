@@ -60,9 +60,17 @@ export function nearPrimary(fp: Fingerprint, observed: Map<string, Position[]>):
   return r.pass && fp.probes.every(p => (observed.get(p.id)?.length ?? 0) >= Math.min(p.positions.length, fp.max_tokens) / 2);
 }
 /** One GPU type per chip: the RTX PRO 6000 editions (Server, Workstation, Max-Q) share one reference. */
-export const gpuType = (hardware: string) => hardware.startsWith('rtxpro6000') ? 'rtxpro6000' : hardware;
-export const hasReference = (fp: Fingerprint, hardware: string) =>
-  [fp.hardware, ...(fp.variants ?? []).map(v => v.hardware)].some(h => h !== undefined && gpuType(h) === gpuType(hardware));
+/** A second reference of a type is stored as e.g. `rtx5090ref2`. */
+export const gpuType = (hardware: string) => {
+  const h = hardware.replace(/ref\d+$/, '');
+  return h.startsWith('rtxpro6000') ? 'rtxpro6000' : h;
+};
+/** References per GPU type: one machine's driver/CUDA build can differ enough from another's that a
+ *  second honest reference of the same type is needed. */
+export const MAX_SEEDED_PER_GPU = 2;
+export const referenceCount = (fp: Fingerprint, hardware: string) =>
+  [fp.hardware, ...(fp.variants ?? []).map(v => v.hardware)].filter(h => h !== undefined && gpuType(h) === gpuType(hardware)).length;
+export const hasReference = (fp: Fingerprint, hardware: string) => referenceCount(fp, hardware) > 0;
 
 /** Score against every reference for the model; the first that passes wins, else the closest failure. */
 export function scoreAny(fp: Fingerprint, observed: Map<string, Position[]>, only?: string[]): Score {

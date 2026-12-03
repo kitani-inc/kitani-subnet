@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test';
 import { createPublicKey, verify } from 'node:crypto';
 import { sr25519PairFromSeed, sr25519Sign, encodeAddress, cryptoWaitReady } from '@polkadot/util-crypto';
 import { u8aToHex } from '@polkadot/util';
-import { gpuType, seededThresholds, hasReference, scoreFingerprint, scoreAny, loadFingerprints, positionsFromChunks, type Position } from '../src/verify';
+import { gpuType, seededThresholds, hasReference, referenceCount, scoreFingerprint, scoreAny, loadFingerprints, positionsFromChunks, type Position } from '../src/verify';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -139,6 +139,13 @@ test('RTX PRO 6000 editions are one GPU type', () => {
   expect(hasReference({ ...fp, variants: [{ ...fp, hardware: 'rtxpro6000blackwellserveredition' }] }, 'rtxpro6000blackwellworkstationedition')).toBe(true);
 });
 
+test('a second reference of a GPU type counts toward that type', () => {
+  expect(gpuType('rtx5090ref2')).toBe('rtx5090');
+  expect(gpuType('rtxpro6000blackwellserveredref2')).toBe('rtxpro6000');
+  const fp: any = { model: 'm', max_tokens: 1, thresholds: {}, probes: [], variants: [{ hardware: 'rtx5090' }, { hardware: 'rtx5090ref2' }, { hardware: 'b200' }] };
+  expect(referenceCount(fp, 'rtx5090')).toBe(2);
+  expect(referenceCount(fp, 'h100')).toBe(0);
+});
 test('seeded references relax only top1', () => {
   expect(seededThresholds({ top1: 0.85, overlap: 0.85, distance: 0.25 })).toEqual({ top1: 0.75, overlap: 0.85, distance: 0.35 });
 });

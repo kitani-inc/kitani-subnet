@@ -1,6 +1,6 @@
 import { Challenges, verifyHello, type Hello, type Tier } from './identity';
 import type { Attestor, AttestationFrame, Verdict } from './attestation';
-import { minerRequest, positionsFromChunks, probeBody, realisticMaxTokens, scoreAny, nearPrimary, hasReference, gpuType, seededThresholds, MAX_SEEDED_PER_MODEL, type Fingerprint, type Position, type Score } from './verify';
+import { minerRequest, positionsFromChunks, probeBody, realisticMaxTokens, scoreAny, nearPrimary, referenceCount, MAX_SEEDED_PER_GPU, gpuType, seededThresholds, MAX_SEEDED_PER_MODEL, type Fingerprint, type Position, type Score } from './verify';
 
 /** One log line per model test, so a failed admission can be diagnosed from the gateway side. */
 function logScore(when: string, hotkey: string, model: string, r: Score | { pass: false; reason: string }) {
@@ -163,17 +163,19 @@ export class Hub {
     s.socket.send(JSON.stringify({ type: 'admit', models: admitted, results }));
   }
 
-  /** The first miner of a GPU class with no reference yet, whose answers are close to the primary
-   *  reference, becomes that class's reference. */
+  /** A miner whose answers are close to the primary reference but match no reference becomes a
+   *  reference for its GPU type, up to MAX_SEEDED_PER_GPU per type (different driver/CUDA builds). */
   private async seed(s: Session, model: string, fp: Fingerprint, score: Score & { observed?: Map<string, Position[]> }) {
     const gpu = s.hello?.gpu_class ? gpuType(s.hello.gpu_class) : undefined, observed = score.observed!;
-    if (!gpu || !this.o.seedReference || hasReference(fp, gpu) || (fp.variants?.length ?? 0) >= MAX_SEEDED_PER_MODEL
+    const have = gpu ? referenceCount(fp, gpu) : 0;
+    if (!gpu || !this.o.seedReference || have >= MAX_SEEDED_PER_GPU || (fp.variants?.length ?? 0) >= MAX_SEEDED_PER_MODEL
       || !nearPrimary(fp, observed)) return score;
-    const ref: Fingerprint = { model, max_tokens: fp.max_tokens, thresholds: seededThresholds(fp.thresholds), hardware: gpu,
+    const name = have ? `${gpu.slice(0, 35)}ref${have + 1}` : gpu;
+    const ref: Fingerprint = { model, max_tokens: fp.max_tokens, thresholds: seededThresholds(fp.thresholds), hardware: name,
       probes: fp.probes.map(p => ({ id: p.id, messages: p.messages, positions: observed.get(p.id)! })) };
-    if (!(await this.o.seedReference(model, gpu, s.hello!.hotkey, ref))) return score;
+    if (!(await this.o.seedReference(model, name, s.hello!.hotkey, ref))) return score;
     (fp.variants ??= []).push(ref);
-    console.log(`reference seeded model=${model} hardware=${gpu} hotkey=${s.hello!.hotkey}`);
+    console.log(`reference seeded model=${model} hardware=${name} hotkey=${s.hello!.hotkey}`);
     return { ...scoreAny(fp, observed), observed };
   }
 
