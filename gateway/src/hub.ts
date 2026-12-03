@@ -1,6 +1,13 @@
 import { Challenges, verifyHello, type Hello, type Tier } from './identity';
 import type { Attestor, AttestationFrame, Verdict } from './attestation';
-import { minerRequest, positionsFromChunks, probeBody, realisticMaxTokens, scoreFingerprint, type Fingerprint, type Position, type Score } from './verify';
+import { minerRequest, positionsFromChunks, probeBody, realisticMaxTokens, scoreAny, type Fingerprint, type Position, type Score } from './verify';
+
+/** One log line per model test, so a failed admission can be diagnosed from the gateway side. */
+function logScore(when: string, hotkey: string, model: string, r: Score | { pass: false; reason: string }) {
+  const n = (x: number | undefined) => x === undefined ? '-' : Number.isFinite(x) ? x.toFixed(3) : String(x);
+  const sc = r as Partial<Score>;
+  console.log(`miner verify ${when} hotkey=${hotkey} model=${model} pass=${r.pass} top1=${n(sc.top1)} overlap=${n(sc.overlap)} distance=${n(sc.distance)} compared=${sc.compared ?? '-'} reference=${sc.reference ?? '-'}${r.reason ? ' reason=' + r.reason : ''}`);
+}
 
 /** Anything that can carry text frames to one miner (a Bun ServerWebSocket in production). */
 export interface Socket { send(data: string): unknown; close(code?: number, reason?: string): unknown }
@@ -93,6 +100,9 @@ export class Hub {
   }
 
   private deny(socket: Socket, reason: string) {
+    const s = this.sessions.get(socket);
+    if (reason !== 'gateway_restarting')
+      console.log(`miner deny hotkey=${s?.hello?.hotkey ?? '-'} tier=${s?.tier ?? '-'} state=${s?.state ?? '-'} reason=${reason}`);
     try { socket.send(JSON.stringify({ type: 'deny', reason })); } catch {}
     try { socket.close(4003, reason); } catch {}
     this.close(socket);
@@ -130,11 +140,12 @@ export class Hub {
     const results: Record<string, Score | { pass: false; reason: string }> = {};
     for (const [model, slot] of s.models) {
       const fp = this.o.fingerprints.get(model);
-      if (!fp) { results[model] = { pass: false, reason: 'unknown_model' }; continue; }
+      if (!fp) { results[model] = { pass: false, reason: 'unknown_model' }; logScore('admission', s.hello!.hotkey, model, results[model]); continue; }
       const score = await this.verify(s, fp);
       results[model] = score;
       slot.verified = score.pass;
       await this.o.events.check(s.hello!.hotkey, 'verify', score.pass, model, score.reason);
+      logScore('admission', s.hello!.hotkey, model, score);
     }
     if ((s.state as Session['state']) === 'closed') return;  // socket may close during probes
     const admitted = [...s.models].filter(([, m]) => m.verified).map(([id]) => id);
@@ -152,7 +163,7 @@ export class Hub {
       catch (e) { return { top1: 0, overlap: 0, distance: Infinity, compared: 0, pass: false, reason: 'probe_failed:' + (e as Error).message }; }
       observed.set(probe.id, positionsFromChunks(chunks));
     }
-    return scoreFingerprint(fp, observed);
+    return scoreAny(fp, observed);
   }
 
   /** Re-verify a serving miner's models (called periodically). Failing a model removes it. */
@@ -164,7 +175,7 @@ export class Hub {
       const fp = this.o.fingerprints.get(model)!;
       const score = await this.verify(s, fp);
       await this.o.events.check(hotkey, 'verify', score.pass, model, score.reason);
-      if (!score.pass) slot.verified = false;
+      if (!score.pass) { slot.verified = false; logScore('recheck', hotkey, model, score); }
     }
     if (![...s.models.values()].some(m => m.verified)) this.deny(s.socket, 'verification_failed');
   }

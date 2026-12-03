@@ -16,8 +16,11 @@ export interface TopToken { token: string; logprob: number }
 export interface Position { token: string; top: TopToken[] }
 export interface Probe { id: string; messages: { role: string; content: string }[]; positions: Position[] }
 export interface Thresholds { top1: number; overlap: number; distance: number }
-export interface Fingerprint { model: string; max_tokens: number; thresholds: Thresholds; probes: Probe[] }
-export interface Score { top1: number; overlap: number; distance: number; compared: number; pass: boolean; reason?: string }
+/** `hardware` names the GPU class the reference was captured on. A model may have several references
+ *  (one per GPU class whose kernels give slightly different numbers): the first is primary and the
+ *  rest are in `variants`. All of them use the same probe prompts, so one probe run is scored against each. */
+export interface Fingerprint { model: string; max_tokens: number; thresholds: Thresholds; probes: Probe[]; hardware?: string; variants?: Fingerprint[] }
+export interface Score { top1: number; overlap: number; distance: number; compared: number; pass: boolean; reason?: string; reference?: string }
 
 export const DEFAULT_THRESHOLDS: Thresholds = { top1: 0.9, overlap: 0.7, distance: 0.35 };
 const MIN_COMPARED = 8;
@@ -25,12 +28,33 @@ const MIN_COMPARED = 8;
 export function loadFingerprints(dir: string): Map<string, Fingerprint> {
   const out = new Map<string, Fingerprint>();
   if (!existsSync(dir)) return out;
-  for (const file of readdirSync(dir).filter(f => f.endsWith('.json'))) {
+  // Sorted so `model.json` (the primary) comes before `model@gpu.json` variants.
+  for (const file of readdirSync(dir).filter(f => f.endsWith('.json')).sort()) {
     const fp = JSON.parse(readFileSync(join(dir, file), 'utf8')) as Fingerprint;
     fp.thresholds = { ...DEFAULT_THRESHOLDS, ...fp.thresholds };
-    out.set(fp.model, fp);
+    fp.hardware ??= file.includes('@') ? file.slice(file.indexOf('@') + 1, -5) : undefined;
+    const primary = out.get(fp.model);
+    if (!primary) { out.set(fp.model, fp); continue; }
+    if (!sameProbes(primary, fp)) throw new Error(`fingerprint ${file}: probes differ from the primary reference for ${fp.model}`);
+    (primary.variants ??= []).push(fp);
   }
   return out;
+}
+
+function sameProbes(a: Fingerprint, b: Fingerprint) {
+  return a.max_tokens === b.max_tokens && a.probes.length === b.probes.length &&
+    a.probes.every((p, i) => p.id === b.probes[i].id && JSON.stringify(p.messages) === JSON.stringify(b.probes[i].messages));
+}
+
+/** Score against every reference for the model; the first that passes wins, else the closest failure. */
+export function scoreAny(fp: Fingerprint, observed: Map<string, Position[]>, only?: string[]): Score {
+  let best: Score | null = null;
+  for (const ref of [fp, ...(fp.variants ?? [])]) {
+    const r = { ...scoreFingerprint(only ? { ...ref, probes: ref.probes.filter(p => only.includes(p.id)) } : ref, observed), reference: ref.hardware ?? 'primary' };
+    if (r.pass) return r;
+    if (!best || r.top1 + r.overlap > best.top1 + best.overlap) best = r;
+  }
+  return best!;
 }
 
 /** Extract per-position top tokens from streamed OpenAI chat chunks (choice 0). */

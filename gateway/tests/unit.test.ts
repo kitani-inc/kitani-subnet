@@ -2,7 +2,10 @@ import { expect, test } from 'bun:test';
 import { createPublicKey, verify } from 'node:crypto';
 import { sr25519PairFromSeed, sr25519Sign, encodeAddress, cryptoWaitReady } from '@polkadot/util-crypto';
 import { u8aToHex } from '@polkadot/util';
-import { scoreFingerprint, positionsFromChunks, type Position } from '../src/verify';
+import { scoreFingerprint, scoreAny, loadFingerprints, positionsFromChunks, type Position } from '../src/verify';
+import { mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { Challenges, helloMessage, verifyHello, reportData } from '../src/identity';
 import { computeWeights, signingKey } from '../src/scoring';
 import { makeFingerprint, toyGenerate, PROMPTS } from './fake-miner';
@@ -26,6 +29,21 @@ test('same greedy tokens but flattened distribution (quantised / tampered) fails
   for (const ps of observed.values()) for (const p of ps) p.top = p.top.map(t => ({ ...t, logprob: t.logprob * 0.3 }));
   const s = scoreFingerprint(fp, observed);
   expect(s.top1).toBe(1); expect(s.pass).toBe(false);
+});
+test('a GPU-class reference lets that hardware pass without loosening the primary', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'fp-'));
+  const gpu = makeFingerprint('m', 'other-gpu-kernels', 8);
+  writeFileSync(join(dir, 'm.json'), JSON.stringify(fp));
+  writeFileSync(join(dir, 'm@rtx5090.json'), JSON.stringify(gpu));
+  const loaded = loadFingerprints(dir).get('m')!;
+  expect(loaded.variants?.map(v => v.hardware)).toEqual(['rtx5090']);
+  const onGpu = new Map(fp.probes.map((p, i) => [p.id, toyGenerate('other-gpu-kernels', PROMPTS[i], 8)]));
+  expect(scoreFingerprint(fp, onGpu).pass).toBe(false);
+  expect(scoreAny(loaded, onGpu)).toMatchObject({ pass: true, reference: 'rtx5090' });
+  expect(scoreAny(loaded, run('real-weights'))).toMatchObject({ pass: true, reference: 'primary' });
+  expect(scoreAny(loaded, run('cheap-substitute')).pass).toBe(false);
+  writeFileSync(join(dir, 'm@bad.json'), JSON.stringify({ ...gpu, probes: gpu.probes.slice(1) }));
+  expect(() => loadFingerprints(dir)).toThrow(/probes differ/);
 });
 test('missing logprobs fail', () => {
   const observed = run('real-weights'); observed.set('p1', []);

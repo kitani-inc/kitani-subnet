@@ -1,6 +1,6 @@
 import type { Hub } from './hub';
 import type { Tier } from './identity';
-import { agreement, minerRequest, positionsFromChunks, probeBody, scoreFingerprint, type Fingerprint, type Position } from './verify';
+import { agreement, minerRequest, positionsFromChunks, probeBody, scoreAny, type Fingerprint, type Position } from './verify';
 
 /**
  * Spot checks: a random share of real requests is re-run by another miner (a "verifier") and the
@@ -82,7 +82,7 @@ export class SpotChecker {
     if (verifiers.length && fp && this.random() < this.o.knownAnswerRate) {
       const v = verifiers[0], probe = fp.probes[Math.floor(this.random() * fp.probes.length)];
       const got = await this.run(v, probeBody(fp, probe), fp.max_tokens);
-      const ok = !!got && scoreFingerprint({ ...fp, probes: [probe] }, new Map([[probe.id, got]])).pass;
+      const ok = !!got && scoreAny(fp, new Map([[probe.id, got]]), [probe.id]).pass;
       await this.o.store.record(v, 'verifier', ok, model, ok ? 'known_answer' : 'known_answer_failed');
       if (ok) await this.o.store.credit(v, model);
       return ok ? 'known_answer_passed' : 'known_answer_failed';
