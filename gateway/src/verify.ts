@@ -51,10 +51,10 @@ export function sameProbes(a: Fingerprint, b: Fingerprint) {
 export const SEED_BOUNDS: Thresholds = { top1: 0.5, overlap: 0.8, distance: 0.6 };
 export const MAX_SEEDED_PER_MODEL = 8;
 /** Thresholds for a GPU-type reference seeded by a miner: two machines with the same card still drift
- *  apart a little, so top1 is lower and distance looser (honest same-card miners measure 0.20-0.31);
- *  overlap stays as strict as the primary's. */
-export const seededThresholds = (primary: Thresholds): Thresholds => ({ ...primary, top1: Math.min(primary.top1, 0.75),
-  distance: Math.max(primary.distance, 0.35) });
+ *  apart (driver/CUDA build and run-to-run noise), so the limits are looser: honest RTX 5090s measure
+ *  distance 0.13-0.45 and overlap 0.85-0.93, while a different model scores top1 ~0 and overlap < 0.1. */
+export const seededThresholds = (primary: Thresholds): Thresholds => ({ top1: Math.min(primary.top1, 0.75),
+  overlap: Math.min(primary.overlap, 0.82), distance: Math.max(primary.distance, 0.5) });
 export function nearPrimary(fp: Fingerprint, observed: Map<string, Position[]>): boolean {
   const r = scoreFingerprint({ ...fp, thresholds: SEED_BOUNDS }, observed);
   return r.pass && fp.probes.every(p => (observed.get(p.id)?.length ?? 0) >= Math.min(p.positions.length, fp.max_tokens) / 2);

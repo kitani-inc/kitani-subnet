@@ -146,6 +146,6 @@ test('a second reference of a GPU type counts toward that type', () => {
   expect(referenceCount(fp, 'rtx5090')).toBe(2);
   expect(referenceCount(fp, 'h100')).toBe(0);
 });
-test('seeded references relax only top1', () => {
-  expect(seededThresholds({ top1: 0.85, overlap: 0.85, distance: 0.25 })).toEqual({ top1: 0.75, overlap: 0.85, distance: 0.35 });
+test('seeded references have looser limits', () => {
+  expect(seededThresholds({ top1: 0.85, overlap: 0.85, distance: 0.25 })).toEqual({ top1: 0.75, overlap: 0.82, distance: 0.5 });
 });
