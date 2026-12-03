@@ -15,7 +15,7 @@ class Registry:
         self.synced_at = 0.0
 
     def sync(self):
-        self.hotkeys = frozenset(self.subtensor.metagraph(self.netuid).hotkeys)
+        self.hotkeys = frozenset(self.subtensor.subnets.metagraph(self.netuid).hotkeys)
         self.synced_at = time.time()
 
     def registered(self, hotkey: str) -> bool:
@@ -49,7 +49,7 @@ def main():
     a.add_argument("--port", type=int, default=8092)
     a.add_argument("--host", default="127.0.0.1", help="0.0.0.0 only inside a private container network")
     args = a.parse_args()
-    reg = Registry(bt.Subtensor(network=args.network), args.netuid)
+    reg = Registry(bt.Subtensor(args.network), args.netuid)
     reg.sync()
 
     def loop():

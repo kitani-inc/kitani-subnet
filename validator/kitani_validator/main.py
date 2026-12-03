@@ -42,8 +42,12 @@ class Validator:
         except httpx.HTTPError as e:
             log.warning("gateway unreachable: %s", e)
             return "gateway_unreachable"
-        result = self.subtensor.set_weights(wallet=self.wallet, netuid=self.netuid, uids=uids, weights=weights,
-                                            wait_for_inclusion=True, wait_for_finalization=False)
+        try:
+            result = self.subtensor.set_weights(wallet=self.wallet, netuid=self.netuid, uids=uids, weights=weights,
+                                                wait_for_inclusion=True, wait_for_finalization=False)
+        except Exception as e:  # the SDK raises for chain errors (no permit, no delegate, no fee balance)
+            log.warning("set_weights failed for epoch %s: %s", ep.epoch, e)
+            return "set_weights_failed"
         if not getattr(result, "success", bool(result)):
             log.warning("set_weights failed for epoch %s: %s", ep.epoch, getattr(result, "message", None) or getattr(result, "error", None) or repr(result))
             return "set_weights_failed"
@@ -52,9 +56,24 @@ class Validator:
         return f"applied:{ep.epoch}"
 
 
+class Chain:
+    """Bittensor SDK 11 behind the two calls the validator needs. With ``for_hotkey`` the weights are
+    submitted for that validator hotkey (it must have authorised our hotkey as its weight delegate)."""
+
+    def __init__(self, network: str, for_hotkey: str | None = None):
+        import bittensor as bt
+        self.bt, self.sub, self.for_hotkey = bt, bt.Subtensor(network), for_hotkey
+
+    def metagraph(self, netuid: int):
+        return self.sub.subnets.metagraph(netuid)
+
+    def set_weights(self, wallet, netuid: int, uids: list[int], weights: list[float], **_):
+        return self.sub.execute(self.bt.SetWeights(netuid=netuid, uids=uids, weights=weights,
+                                                   for_hotkey=self.for_hotkey), wallet)
+
+
 def main():
     import bittensor as bt
-    from bittensor_wallet import Wallet
     a = argparse.ArgumentParser()
     a.add_argument("--network", default="finney")
     a.add_argument("--netuid", type=int, default=132)
@@ -63,15 +82,16 @@ def main():
     a.add_argument("--gateway", default="https://subnet.kitani.ai")
     a.add_argument("--epoch-pubkey", required=True, help="pinned ed25519 public key (hex) of the gateway")
     a.add_argument("--owner-hotkey", required=True)
+    a.add_argument("--for-hotkey", help="submit weights for this validator hotkey, which has made --hotkey its weight delegate")
     a.add_argument("--state", default="~/.kitani-validator/state.json")
     a.add_argument("--interval", type=int, default=300)
     args = a.parse_args()
-    # bittensor takes over the root logger (its own queue and filters), so give ours a handler of its own.
+    # Our own handler, so SDK or library logging setup can't hide these lines.
     handler = logging.StreamHandler(sys.stderr)
     handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
     log.handlers[:] = [handler]; log.setLevel(logging.INFO); log.propagate = False
     import os
-    v = Validator(bt.Subtensor(network=args.network), Wallet(name=args.wallet, hotkey=args.hotkey), args.netuid,
+    v = Validator(Chain(args.network, args.for_hotkey), bt.Wallet(name=args.wallet, hotkey=args.hotkey), args.netuid,
                   args.gateway, args.epoch_pubkey, args.owner_hotkey, State(os.path.expanduser(args.state)))
     while True:
         try:

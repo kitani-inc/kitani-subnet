@@ -107,3 +107,12 @@ def test_failed_set_weights_is_retried(tmp_path):
     assert v.step() == "set_weights_failed" and state.last_applied() == -1
     chain.ok = True
     assert v.step() == "applied:10"
+
+
+def test_chain_error_is_reported_not_crashed(tmp_path):
+    class Raising(FakeChain):
+        def set_weights(self, **kw):
+            raise RuntimeError("no weight delegate")
+    state = State(str(tmp_path / "s"))
+    v = Validator(Raising(), "w", 129, "http://gw", PUB, "OWNER", state, http=FakeHttp(doc()), clock_epoch=lambda: 10)
+    assert v.step() == "set_weights_failed" and state.last_applied() == -1
