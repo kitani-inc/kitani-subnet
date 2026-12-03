@@ -218,7 +218,7 @@ kitani-miner --tier open --wallet miner --hotkey default \
   };
   const store = { get(k) { try { return JSON.parse(sessionStorage.getItem(k)); } catch { return null; } },
                   set(k, v) { try { sessionStorage.setItem(k, JSON.stringify(v)); } catch {} } };
-  let config = { agreement_version: 'v1' };
+  let config = { agreement_version: 'v2' };
   api('/api/config').then(c => config = c).catch(() => {});
 
   // Views

@@ -24,7 +24,7 @@ beforeAll(async () => {
   await sql.unsafe(readFileSync(join(root, '../gateway/schema/101-subnet-zdr.sql'), 'utf8'));
   await sql.unsafe(readFileSync(join(root, 'schema/103-provider.sql'), 'utf8'));
   const key = randomBytes(32);
-  app = createApp({ sql, agreement: readFileSync(join(root, 'agreement/v1.md'), 'utf8'), challenges: new Challenges(key), vault: new Vault(randomBytes(32)),
+  app = createApp({ sql, agreement: readFileSync(join(root, 'agreement/v2.md'), 'utf8'), challenges: new Challenges(key), vault: new Vault(randomBytes(32)),
     sessions: new Sessions(key), links: new LoginLinks(), mail: async (to, subject, text) => { sent.push({ to, subject, text }); },
     baseUrl: 'https://provider.test', adminEmails: [ADMIN],
     gateway: async () => leaderboard, registered: async () => true, publicDir: join(root, 'public') });
@@ -45,7 +45,7 @@ const JPEG = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, ...randomBytes(200)]);
 async function signedApplication(over: Record<string, unknown> = {}) {
   const { message } = await (await call('/api/challenge?hotkey=' + hotkey)).json();
   const signature = u8aToHex(sr25519Sign(new TextEncoder().encode(message), pair));
-  return post('/api/applications', { hotkey, message, signature, ...DETAILS, accept: true, agreement_version: 'v1', ...over });
+  return post('/api/applications', { hotkey, message, signature, ...DETAILS, accept: true, agreement_version: 'v2', ...over });
 }
 async function uploadId(id: string, token: string, files: Record<string, Uint8Array> = { id_front: JPEG, selfie: JPEG }) {
   const f = new FormData(); f.set('token', token); f.set('document_type', 'passport');
@@ -61,7 +61,7 @@ async function adminCookie() {
 }
 
 test('the agreement is filled in with the operator details and cannot be injected into', () => {
-  const text = renderAgreement(readFileSync(join(root, 'agreement/v1.md'), 'utf8'), { ...DETAILS, legal_name: '**Evil** ## Corp', hotkey }, new Date('2026-12-03T10:00:00Z'));
+  const text = renderAgreement(readFileSync(join(root, 'agreement/v2.md'), 'utf8'), { ...DETAILS, legal_name: '**Evil** ## Corp', hotkey }, new Date('2026-12-03T10:00:00Z'));
   expect(text).toContain('as of December 3, 2026');
   expect(text).toContain('Evil  Corp');
   expect(text).not.toContain('{{');
@@ -93,10 +93,10 @@ test('a signature by another key or over another message is refused', async () =
   const other = sr25519PairFromSeed(randomBytes(32));
   const { message } = await (await call('/api/challenge?hotkey=' + hotkey)).json();
   const bad = u8aToHex(sr25519Sign(new TextEncoder().encode(message), other));
-  expect((await post('/api/applications', { hotkey, message, signature: bad, ...DETAILS, accept: true, agreement_version: 'v1' })).status).toBe(400);
+  expect((await post('/api/applications', { hotkey, message, signature: bad, ...DETAILS, accept: true, agreement_version: 'v2' })).status).toBe(400);
   const forged = message.replace(/\|[0-9]+\|/, '|99999999999999|');
   const sig = u8aToHex(sr25519Sign(new TextEncoder().encode(forged), pair));
-  expect((await post('/api/applications', { hotkey, message: forged, signature: sig, ...DETAILS, accept: true, agreement_version: 'v1' })).status).toBe(400);
+  expect((await post('/api/applications', { hotkey, message: forged, signature: sig, ...DETAILS, accept: true, agreement_version: 'v2' })).status).toBe(400);
   expect((await signedApplication({ accept: false })).status).toBe(400);
 });
 

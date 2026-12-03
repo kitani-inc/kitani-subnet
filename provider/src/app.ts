@@ -3,7 +3,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import type { Mailer } from './crypto';
 import { Challenges, LoginLinks, Sessions, Vault, safeEqual, sha256hex, validHotkey, verifyHotkeySignature } from './crypto';
 
-export const AGREEMENT_VERSION = 'v1';
+export const AGREEMENT_VERSION = 'v2';
 const MAX_DOC_BYTES = 10 * 1024 * 1024;
 export const DOC_RETENTION_DAYS = 30;
 

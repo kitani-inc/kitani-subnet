@@ -30,7 +30,7 @@ const resendKey = secret('KITANI_PROVIDER_RESEND_KEY');
 if (!resendKey) console.warn('no Resend key: admin sign-in and applicant emails are off');
 const app = createApp({
   sql,
-  agreement: readFileSync(join(import.meta.dir, '../agreement/v1.md'), 'utf8'),
+  agreement: readFileSync(join(import.meta.dir, '../agreement/v2.md'), 'utf8'),
   challenges: new Challenges(key('KITANI_PROVIDER_SESSION_KEY')),
   vault: new Vault(key('KITANI_PROVIDER_DOCUMENT_KEY')),
   sessions: new Sessions(key('KITANI_PROVIDER_SESSION_KEY')),
