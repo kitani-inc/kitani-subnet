@@ -199,6 +199,14 @@ test('reverification removes a miner that swaps weights after admission', async 
   expect(m.events.some((e: any) => e.type === 'deny' && e.reason === 'verification_failed')).toBe(true);
 });
 
+test('a re-check interrupted by the miner disconnecting records no failed verification', async () => {
+  const { m } = await join_({ ...honest });
+  const run = hub.reverify(m.hotkey);
+  m.close();
+  await run;
+  expect(await sql`SELECT * FROM subnet_checks WHERE kind='verify' AND NOT ok`).toHaveLength(0);
+});
+
 test('a re-check that fails under load is retried idle and keeps an honest miner', async () => {
   const b: any = { ...honest };
   const { m } = await join_(b);

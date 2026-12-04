@@ -241,6 +241,8 @@ export class Hub {
           score = await this.verify(s, fp);
         } finally { slot.holding = false; }
       }
+      // The session closed or was replaced during the probe: its failure is not a verdict on the miner.
+      if (this.byHotkey.get(hotkey) !== s || (s.state as Session['state']) !== 'serving') return;
       await this.o.events.check(hotkey, 'verify', score.pass, model, score.reason);
       if (!score.pass) { slot.verified = false; logScore('recheck', hotkey, model, score); }
     }
