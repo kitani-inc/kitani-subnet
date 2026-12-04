@@ -19,7 +19,7 @@ function PortalSelect({ field }: { field: HTMLSelectElement }) {
       field.dispatchEvent(new Event('change', {bubbles:true}));
     }}>
     <Select.Trigger className="portal-select" id={field.id + '-trigger'} aria-label={field.getAttribute('aria-label') || field.labels?.[0]?.textContent || field.dataset.label}>
-      <Select.Value/><Select.Icon className="chevron" aria-hidden="true">⌄</Select.Icon>
+      <Select.Value/><Select.Icon className="chevron" aria-hidden="true"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="m4 6 4 4 4-4" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"/></svg></Select.Icon>
     </Select.Trigger>
     <Select.Portal><Select.Content className="portal-menu" position="popper" sideOffset={6} collisionPadding={12}>
       <Select.Viewport>{options.map(opt => <Select.Item className="portal-option" key={opt.value} value={'option:' + opt.value} disabled={opt.disabled}>
