@@ -113,6 +113,13 @@ test('streaming: usage is counted by the gateway, not the miner, and always sent
   expect(served.job_id).toBe('job_stream');
   expect(await sql`SELECT * FROM jobs`).toHaveLength(0);          // the gateway never bills
 });
+test('miner prefix-cache hits are passed on, capped at the prompt size', async () => {
+  await join_({ ...honest, cached: 3 });
+  const body = await (await chat(msg)).json();
+  expect(body.usage.prompt_tokens_details.cached_tokens).toBe(3);
+  await join_({ ...honest, cached: 10_000_000 });
+  for (let i = 0; i < 20; i++) { const u = (await (await chat(msg)).json()).usage; expect(u.prompt_tokens_details.cached_tokens).toBeLessThanOrEqual(u.prompt_tokens); }
+});
 test('non-streaming request returns an assembled completion with usage', async () => {
   await join_(honest);
   const body = await (await chat(msg)).json();

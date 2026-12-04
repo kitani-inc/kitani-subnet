@@ -160,7 +160,7 @@ export function scoreFingerprint(fp: Fingerprint, observed: Map<string, Position
 export function minerRequest(body: Record<string, unknown>, maxTokens: number, topLogprobs = 5) {
   // Only what generation needs: nothing that identifies the customer (user, metadata, ...) reaches a miner.
   const kept = Object.fromEntries(GENERATION_FIELDS.filter(k => body[k] !== undefined).map(k => [k, body[k]]));
-  return { ...kept, stream: true, max_tokens: maxTokens, stream_options: { include_usage: false }, logprobs: true, top_logprobs: topLogprobs };
+  return { ...kept, stream: true, max_tokens: maxTokens, stream_options: { include_usage: true }, logprobs: true, top_logprobs: topLogprobs };
 }
 const GENERATION_FIELDS = ['model', 'messages', 'tools', 'tool_choice', 'parallel_tool_calls', 'response_format', 'reasoning_effort',
   'temperature', 'top_p', 'top_k', 'min_p', 'frequency_penalty', 'presence_penalty', 'repetition_penalty', 'seed', 'stop', 'logit_bias'];

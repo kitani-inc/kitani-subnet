@@ -36,11 +36,12 @@ token-spread test and spot checks.
 ```bash
 pip install vllm==0.27.1
 vllm serve <repo> --revision <revision> --served-model-name <model id> \
-  --host 127.0.0.1 --port 8000 --max-logprobs 20 <notes flags>
+  --host 127.0.0.1 --port 8000 --max-logprobs 20 --enable-prompt-tokens-details <notes flags>
 ```
 
 Use the model's bundled chat template unchanged. `--max-logprobs` must be at least 5: verification
-reads the top-5 log-probabilities.
+reads the top-5 log-probabilities. `--enable-prompt-tokens-details` reports prefix-cache hits, so repeat
+prompts are billed at the cheaper cached rate; leave prefix caching on (vLLM's default).
 
 ### Open tier
 

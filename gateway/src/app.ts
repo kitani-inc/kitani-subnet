@@ -185,7 +185,11 @@ export async function chat(deps: AppDeps, request: Request, zdr=false): Promise<
   const minerHotkey = hotkey;
   deps.metrics?.observe('kitani_subnet_ttft_seconds', (performance.now() - started) / 1000, { tier });
 
-  let settling: Promise<{ prompt_tokens: number; completion_tokens: number; total_tokens: number }> | undefined;
+  // The miner's prefix-cache hits: trusted only downward, since reporting more lowers the miner's own paid credit.
+  // Never for ZDR, so cache timing cannot reveal whether another customer sent the same prefix.
+  let minerCached = 0;
+  const cachedFrom = (raw: any) => { const c = raw?.usage?.prompt_tokens_details?.cached_tokens; if (Number.isSafeInteger(c) && c > 0) minerCached = c; };
+  let settling: Promise<{ prompt_tokens: number; completion_tokens: number; total_tokens: number; prompt_tokens_details: { cached_tokens: number } }> | undefined;
   const finish = () => settling ??= (async () => {
     deps.metrics?.observe('kitani_subnet_request_seconds', (performance.now() - started) / 1000, { tier });
     const completion = Math.min(counter.count(), maxOutput);
@@ -200,7 +204,9 @@ export async function chat(deps: AppDeps, request: Request, zdr=false): Promise<
     } else if(!zdr) deps.spot?.maybe(body.model, upstream, minerHotkey, tier, positions);
     // ZDR conversations are never retained for or replayed to spot verifiers/reference workers.
     deps.metrics?.inc('kitani_subnet_completion_tokens_total', { tier }, completion);
-    return { prompt_tokens: inputTokens, completion_tokens: completion, total_tokens: inputTokens + completion };
+    const cached = zdr ? 0 : Math.min(minerCached, inputTokens);
+    deps.metrics?.inc('kitani_subnet_cached_tokens_total', { tier }, cached);
+    return { prompt_tokens: inputTokens, completion_tokens: completion, total_tokens: inputTokens + completion, prompt_tokens_details: { cached_tokens: cached } };
   })();
   const chunks = async function* () {
     if (!first.done) yield first.value;
@@ -214,7 +220,7 @@ export async function chat(deps: AppDeps, request: Request, zdr=false): Promise<
         let finishReason: string | null = null;
         try {
           for await (const raw of chunks()) {
-            observe(raw); counter.add(raw); const c = clean(raw, jobId, body.model, wantLogprobs);
+            observe(raw); cachedFrom(raw); counter.add(raw); const c = clean(raw, jobId, body.model, wantLogprobs);
             for (const ch of c.choices) if (ch?.finish_reason) finishReason = ch.finish_reason;
             if (c.choices.length) controller.enqueue(encodeEvent(c));
           }
@@ -237,7 +243,7 @@ export async function chat(deps: AppDeps, request: Request, zdr=false): Promise<
   const toolCalls: any[] = [];
   try {
     for await (const raw of chunks()) {
-      observe(raw); counter.add(raw); const c = clean(raw, jobId, body.model, wantLogprobs);
+      observe(raw); cachedFrom(raw); counter.add(raw); const c = clean(raw, jobId, body.model, wantLogprobs);
       const choice = c.choices[0], delta = choice?.delta ?? {};
       if (typeof delta.content === 'string') content += delta.content;
       // vLLM 0.27 streams thinking as `reasoning`, older servers as `reasoning_content`: keep whichever arrived.
