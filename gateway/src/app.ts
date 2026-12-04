@@ -10,7 +10,7 @@ import type { Epochs } from './scoring';
 import type { SpotChecker } from './spot';
 import { minerRequest, positionsFromChunks, type Position } from './verify';
 import type { RateLimiter } from './limits';
-import { timingSafeEqual } from 'node:crypto';
+import { createHash, timingSafeEqual } from 'node:crypto';
 import type { Metrics } from './metrics';
 
 const MAX_OUTPUT = 32_768;
@@ -114,6 +114,15 @@ function tiersFor(request: Request, fallback: 'private' | 'open' = 'private') {
   throw new ApiError(422, 'X-Kitani-Tier must be private or open.');
 }
 
+/** Identifies a conversation by its stable start (system prompt + first user message), which every later turn
+ *  repeats, so its requests go to the miner whose prefix cache already holds it. Kept in memory only, hashed. */
+function affinityKey(body: any): string | undefined {
+  const msgs = Array.isArray(body?.messages) ? body.messages : [];
+  const end = msgs.findIndex((m: any) => m?.role === 'user');
+  if (end < 0) return undefined;
+  return createHash('sha256').update(JSON.stringify([body.model, body.tools ?? null, msgs.slice(0, end + 1)])).digest('base64url');
+}
+
 const JOB_ID = /^[A-Za-z0-9_.:-]{1,128}$/;
 /** Anything the subnet cannot take before the first token: 429, so api2 moves the request to managed capacity. */
 const unavailable = (message: string) => new ApiError(429, message, 'provider_capacity_full');
@@ -147,7 +156,7 @@ export async function chat(deps: AppDeps, request: Request, zdr=false): Promise<
       catch {throw unavailable('ZDR approvals are unavailable.');}
       for(const hotkey of deps.hub.hotkeys())if(deps.hub.teeVerified(hotkey))allowed.add(hotkey);
     }
-    return deps.hub.pick(body.model,tiers,exclude,allowed);
+    return deps.hub.pick(body.model,tiers,exclude,allowed,affinityKey(body));
   };
   if (!deps.hub.models(tiers).includes(body.model)) throw unavailable(`No subnet miner serves ${body.model}.`);
   if (Number(body.n ?? 1) !== 1) throw new ApiError(422, 'n must be 1.');

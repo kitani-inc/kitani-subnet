@@ -14,6 +14,8 @@ export interface Socket { send(data: string): unknown; close(code?: number, reas
 
 /** Share of a model's traffic each available miner gets at minimum, whatever its declared capacity. */
 export const MIN_SHARE = 0.03;
+/** Prefix-cache affinity: how long a conversation sticks to its miner, and how many conversations are tracked. */
+export const AFFINITY_TTL_MS = 15 * 60_000, AFFINITY_MAX = 100_000;
 export type CheckKind = 'liveness' | 'admission' | 'verify' | 'attest' | 'spot' | 'verifier';
 export interface Events {
   check(hotkey: string, kind: CheckKind, ok: boolean, model?: string, detail?: string): void | Promise<void>;
@@ -282,17 +284,32 @@ export class Hub {
    *  capacity, so every admitted miner gets traffic and a bigger one gets more. Every miner with a free
    *  slot is guaranteed MIN_SHARE of the model's picks, so one large declared capacity cannot starve
    *  single-GPU miners; the rest is split by free capacity. */
-  pick(model: string, tiers: ReadonlySet<Tier> = PRIVATE, exclude?: ReadonlySet<string>, allowed?: ReadonlySet<string>): string | null {
+  /** Conversation key -> the miner that served it last, so follow-ups hit that miner's prefix cache. */
+  private affinity = new Map<string, { hotkey: string; at: number }>();
+
+  pick(model: string, tiers: ReadonlySet<Tier> = PRIVATE, exclude?: ReadonlySet<string>, allowed?: ReadonlySet<string>, key?: string): string | null {
     const free: [string, number][] = [];
     for (const s of this.byHotkey.values()) {
       const m = s.models.get(model);
       if (s.state !== 'serving' || !m?.verified || m.holding || !tiers.has(s.tier) || exclude?.has(s.hello!.hotkey) || (allowed && !allowed.has(s.hello!.hotkey))) continue;
       if (m.max > m.active) free.push([s.hello!.hotkey, m.max - m.active]);
     }
+    if (key) {
+      // Same conversation, same miner, while it is eligible and has a free slot; otherwise re-pick below.
+      const hit = this.affinity.get(key);
+      if (hit && this.now() - hit.at < AFFINITY_TTL_MS && free.some(([h]) => h === hit.hotkey)) return this.remember(key, hit.hotkey);
+    }
     const total = free.reduce((a, [, f]) => a + f, 0), floor = Math.min(MIN_SHARE, 1 / free.length);
     let r = (this.o.random ?? Math.random)();
-    for (const [hotkey, f] of free) if ((r -= floor + (1 - floor * free.length) * f / total) < 0) return hotkey;
-    return free.at(-1)?.[0] ?? null;
+    let chosen: string | null = free.at(-1)?.[0] ?? null;
+    for (const [hotkey, f] of free) if ((r -= floor + (1 - floor * free.length) * f / total) < 0) { chosen = hotkey; break; }
+    return key && chosen ? this.remember(key, chosen) : chosen;
+  }
+
+  private remember(key: string, hotkey: string) {
+    this.affinity.delete(key); this.affinity.set(key, { hotkey, at: this.now() });   // re-insert: Map order is LRU
+    if (this.affinity.size > AFFINITY_MAX) this.affinity.delete(this.affinity.keys().next().value!);
+    return hotkey;
   }
 
   stats() {

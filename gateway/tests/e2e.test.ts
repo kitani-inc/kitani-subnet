@@ -487,6 +487,18 @@ test('every miner gets at least the minimum share, even next to a much larger on
   expect(counts.get(big.m.hotkey) ?? 0).toBeGreaterThan(900);
 });
 
+test('a conversation sticks to one miner while it has room, so its prefix cache is reused', async () => {
+  const a = await join_({ seed: 'qwen-real', tier: 'open' }), b = await join_({ seed: 'qwen-real', tier: 'open' });
+  const first = hub.pick(MODEL, OPEN, undefined, undefined, 'conv-1')!;
+  for (let i = 0; i < 50; i++) expect(hub.pick(MODEL, OPEN, undefined, undefined, 'conv-1')).toBe(first);
+  const other = first === a.m.hotkey ? b.m.hotkey : a.m.hotkey;
+  expect(hub.pick(MODEL, OPEN, new Set([first]), undefined, 'conv-1')).toBe(other);   // unavailable: moves...
+  expect(hub.pick(MODEL, OPEN, undefined, undefined, 'conv-1')).toBe(other);          // ...and sticks to the new one
+  const seen = new Set<string>();
+  for (let i = 0; i < 200; i++) seen.add(hub.pick(MODEL, OPEN, undefined, undefined, 'c' + i)!);
+  expect(seen.size).toBe(2);                                                           // new conversations still spread
+});
+
 test('requests are spread over miners in proportion to free capacity', async () => {
   const a = await join_({ seed: 'qwen-real', tier: 'open' }), b = await join_({ seed: 'qwen-real', tier: 'open' });
   const counts = new Map<string, number>();
