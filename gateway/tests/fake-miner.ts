@@ -34,6 +34,7 @@ export interface MinerBehaviour {
   gpu?: string;              // gpu_class reported in hello
   slots?: number;            // max_concurrency declared per model
   cached?: number;           // prefix-cache hits reported in usage
+  prompt?: number;           // prompt_tokens reported in usage (default 1, a lie)
   dieAfter?: number;         // close socket after N customer chunks
   stall?: boolean;           // never answer serve requests
   forgeOtherStream?: boolean;// try to inject frames into a stream id it did not get
@@ -100,7 +101,7 @@ export async function connectMiner(url: string, models: string[], b: MinerBehavi
         const logprobs = !f.body.logprobs || (b.omitLogprobsOnTraffic && !known) ? undefined
           : { content: Array.from({ length: b.padLogprobs && !known ? b.padLogprobs : 1 }, () => entry) };
         ws.send(JSON.stringify({ type: 'chunk', id: f.id, data: { choices: [{ index: 0, delta: { content: p.token }, logprobs, finish_reason: null }],
-          usage: { prompt_tokens: 1, completion_tokens: 1_000_000, ...(b.cached !== undefined ? { prompt_tokens_details: { cached_tokens: b.cached } } : {}) } } }));  // lies about usage: must be ignored
+          usage: { prompt_tokens: b.prompt ?? 1, completion_tokens: 1_000_000, ...(b.cached !== undefined ? { prompt_tokens_details: { cached_tokens: b.cached } } : {}) } } }));  // lies about usage: must be ignored
       }
       ws.send(JSON.stringify({ type: 'chunk', id: f.id, data: { choices: [{ index: 0, delta: {}, finish_reason: 'length' }] } }));
       ws.send(JSON.stringify({ type: 'done', id: f.id }));

@@ -120,6 +120,14 @@ test('miner prefix-cache hits are passed on, capped at the prompt size', async (
   await join_({ ...honest, cached: 10_000_000 });
   for (let i = 0; i < 20; i++) { const u = (await (await chat(msg)).json()).usage; expect(u.prompt_tokens_details.cached_tokens).toBeLessThanOrEqual(u.prompt_tokens); }
 });
+test('prompt tokens are never billed above what api2 reserved for the job', async () => {
+  const send = (headers: Record<string, string>) => fetch(base + '/internal/v1/chat/completions', { method: 'POST',
+    headers: { authorization: `Bearer ${INTERNAL}`, 'content-type': 'application/json', 'x-kitani-job-id': 'pt_' + Math.random().toString(36).slice(2), ...headers }, body: JSON.stringify(msg) });
+  await join_({ ...honest, prompt: 500 });
+  expect((await (await send({ 'x-kitani-input-reserved': '3' })).json()).usage.prompt_tokens).toBe(3);
+  expect((await (await send({})).json()).usage.prompt_tokens).toBeGreaterThan(0);
+});
+
 test('non-streaming request returns an assembled completion with usage', async () => {
   await join_(honest);
   const body = await (await chat(msg)).json();

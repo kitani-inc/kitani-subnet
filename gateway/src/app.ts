@@ -1,7 +1,7 @@
 import type {ZdrPolicy} from './zdr';
 import type { Server, ServerWebSocket } from 'bun';
 import { validateChat, type ChatRequest } from './lib/chat';
-import { estimatePrompt, estimateTokens, OutputCounter } from './lib/tokens';
+import { estimatePrompt, estimateTokens, OutputCounter, promptBand } from './lib/tokens';
 import { encodeEvent, DONE } from './lib/sse';
 import { ApiError, publicError } from './lib/errors';
 import type { ContextLimits } from './context';
@@ -164,7 +164,13 @@ export async function chat(deps: AppDeps, request: Request, zdr=false): Promise<
   if (Number(body.n ?? 1) !== 1) throw new ApiError(422, 'n must be 1.');
   const explicit = body.max_tokens !== undefined || body.max_completion_tokens !== undefined;
   let maxOutput = Math.min(Number(body.max_tokens ?? body.max_completion_tokens ?? DEFAULT_OUTPUT), MAX_OUTPUT);
-  const inputTokens = estimatePrompt(body);
+  // Prompt tokens: the model's tokenizer when the gateway has it (byte estimates are far off for digits,
+  // code and CJK), refined at the end by the miner's exact count within this band.
+  const tk = deps.tokenizers?.get(body.model);
+  const band = tk ? promptBand(body, tk) : undefined;
+  const inputTokens = band ? Math.ceil((band.floor + band.ceiling) / 2) : estimatePrompt(body);
+  const reservedHeader = Number(request.headers.get('x-kitani-input-reserved'));
+  const reservedInput = Number.isSafeInteger(reservedHeader) && reservedHeader > 0 ? reservedHeader : estimatePrompt(body);
   try { maxOutput = await deps.context.checkContext(body.model, inputTokens, maxOutput, explicit); }
   catch { throw unavailable('Request does not fit the subnet context window.'); }
   const picked = await pick();
@@ -201,8 +207,11 @@ export async function chat(deps: AppDeps, request: Request, zdr=false): Promise<
 
   // The miner's prefix-cache hits: trusted only downward, since reporting more lowers the miner's own paid credit.
   // Never for ZDR, so cache timing cannot reveal whether another customer sent the same prefix.
-  let minerCached = 0;
-  const cachedFrom = (raw: any) => { const c = raw?.usage?.prompt_tokens_details?.cached_tokens; if (Number.isSafeInteger(c) && c > 0) minerCached = c; };
+  let minerCached = 0, minerPrompt: number | undefined;
+  const cachedFrom = (raw: any) => {
+    const c = raw?.usage?.prompt_tokens_details?.cached_tokens; if (Number.isSafeInteger(c) && c > 0) minerCached = c;
+    const p = raw?.usage?.prompt_tokens; if (Number.isSafeInteger(p) && p > 0) minerPrompt = p;
+  };
   let settling: Promise<{ prompt_tokens: number; completion_tokens: number; total_tokens: number; prompt_tokens_details: { cached_tokens: number } }> | undefined;
   const finish = () => settling ??= (async () => {
     deps.metrics?.observe('kitani_subnet_request_seconds', (performance.now() - started) / 1000, { tier });
@@ -218,10 +227,14 @@ export async function chat(deps: AppDeps, request: Request, zdr=false): Promise<
     } else if(!zdr) deps.spot?.maybe(body.model, upstream, minerHotkey, tier, positions);
     // ZDR conversations are never retained for or replayed to spot verifiers/reference workers.
     deps.metrics?.inc('kitani_subnet_completion_tokens_total', { tier }, completion);
-    const cached = zdr ? 0 : Math.min(minerCached, inputTokens);
+    // Never bill above the input api2 reserved for this job (its settlement refuses more); api2 sends that
+    // number, and older api2 builds reserved the byte estimate.
+    const exact = band ? Math.min(Math.max(minerPrompt ?? inputTokens, band.floor), band.ceiling) : inputTokens;
+    const prompt = Math.max(1, Math.min(exact, reservedInput));
+    const cached = zdr ? 0 : Math.min(minerCached, prompt);
     deps.metrics?.inc('kitani_subnet_cached_tokens_total', { tier, model: body.model }, cached);
-    deps.metrics?.inc('kitani_subnet_prompt_tokens_total', { tier, model: body.model }, inputTokens);
-    return { prompt_tokens: inputTokens, completion_tokens: completion, total_tokens: inputTokens + completion, prompt_tokens_details: { cached_tokens: cached } };
+    deps.metrics?.inc('kitani_subnet_prompt_tokens_total', { tier, model: body.model }, prompt);
+    return { prompt_tokens: prompt, completion_tokens: completion, total_tokens: prompt + completion, prompt_tokens_details: { cached_tokens: cached } };
   })();
   const chunks = async function* () {
     if (!first.done) yield first.value;

@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Challenges, helloMessage, verifyHello, reportData } from '../src/identity';
 import { computeWeights, signingKey } from '../src/scoring';
+import { promptBand } from '../src/lib/tokens';
 import { makeFingerprint, toyGenerate, PROMPTS } from './fake-miner';
 
 const fp = makeFingerprint('m', 'real-weights', 8);
@@ -173,4 +174,14 @@ test('a tool call whose argument tokens arrive without logprobs (vLLM < 0.31) is
   const cheat = new TokenCounter();
   cheat.add({ choices: [{ delta: { content: 'word '.repeat(100) } }] });
   expect(cheat.missingLogprobs()).toBe(true);
+});
+
+test('prompt band: digits count per character, the band brackets an exact count and caps inflation', () => {
+  const tk = { count: (t: string) => [...t].length };                // digit-level tokenizer, like Qwen
+  const band = promptBand({ model: 'm', messages: [{ role: 'user', content: '7'.repeat(480) }] } as any, tk);
+  expect(band.floor).toBe(480);
+  expect(band.ceiling).toBeGreaterThanOrEqual(524);                  // vLLM's real count for this prompt fits
+  expect(band.ceiling).toBeLessThan(800);
+  const tools = promptBand({ model: 'm', messages: [{ role: 'user', content: 'hi' }], tools: [{ type: 'function', function: { name: 'f', parameters: {} } }] } as any, tk);
+  expect(tools.ceiling - tools.floor).toBeGreaterThan(1024);         // room for a template's tool instructions
 });
