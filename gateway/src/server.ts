@@ -39,11 +39,13 @@ catch(e:any){
 }
 
 const epochs = new Epochs(sql, config.epochSigningKey, config.netuid, config.epochBlocks, config.ownerHotkey);
-const registry = process.env.KITANI_SUBNET_REGISTRY === 'off' && !config.production
+const registryUrl = process.env.KITANI_SUBNET_REGISTRY_URL ?? 'http://127.0.0.1:8092';
+const registryDisabled = process.env.KITANI_SUBNET_REGISTRY === 'off' && !config.production;
+const registry = registryDisabled
   ? async () => true
   // kitani-registry (validator package) keeps a synced metagraph; a miner must hold a UID on our netuid.
   : async (hotkey: string) => {
-      try { const r = await fetch(`${process.env.KITANI_SUBNET_REGISTRY_URL ?? "http://127.0.0.1:8092"}/v1/registered/${hotkey}`, { signal: AbortSignal.timeout(5000) });
+      try { const r = await fetch(`${registryUrl}/v1/registered/${hotkey}`, { signal: AbortSignal.timeout(5000) });
         return r.ok && (await r.json() as any).registered === true; } catch { return false; }
     };
 const fingerprints = loadFingerprints(process.env.KITANI_SUBNET_FINGERPRINTS ?? join(import.meta.dir, '../fingerprints'));
@@ -84,7 +86,12 @@ metrics.gauge('kitani_subnet_active_streams', () => hub.stats().streams);
 const spot = new SpotChecker({ hub, store: epochs, fingerprints, rate: config.spotRate, knownAnswerRate: config.knownAnswerRate,
   reference, log: e => console.log(JSON.stringify(e)), onCaught: (miner, model) => hub.penalize(miner, model, 'spot_check_failed'),
   onOutcome: (outcome, model, tier) => metrics.inc('kitani_subnet_spot_checks_total', { outcome, model, tier }) });
-const deps = { zdrPolicy: new DatabaseZdrPolicy(sql), context, hub, epochs, spot, tokenizers, metrics, metricsToken: config.metricsToken, draining: false, trustProxy: config.trustProxy, defaultTier: config.defaultTier,
+const minerUids = registryDisabled ? undefined : async () => {
+  const response = await fetch(`${registryUrl}/v1/uids`, { signal: AbortSignal.timeout(2000) });
+  if (!response.ok) throw new Error(`Registry UID lookup returned ${response.status}`);
+  return await response.json() as Record<string, number>;
+};
+const deps = { minerUids, zdrPolicy: new DatabaseZdrPolicy(sql), context, hub, epochs, spot, tokenizers, metrics, metricsToken: config.metricsToken, draining: false, trustProxy: config.trustProxy, defaultTier: config.defaultTier,
   limits: { handshakes: new RateLimiter(30, 30) }, internalKey: config.internalKey };
 const server = serve(deps, config.port);
 

@@ -11,16 +11,20 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 class Registry:
     def __init__(self, subtensor, netuid: int):
         self.subtensor, self.netuid = subtensor, netuid
-        self.hotkeys: frozenset[str] = frozenset()
+        self.uids: dict[str, int] = {}
         self.synced_at = 0.0
 
     def sync(self):
-        self.hotkeys = frozenset(self.subtensor.subnets.metagraph(self.netuid).hotkeys)
+        meta = self.subtensor.subnets.metagraph(self.netuid)
+        self.uids = {hotkey: int(uid) for hotkey, uid in zip(meta.hotkeys, meta.uids, strict=True)}
         self.synced_at = time.time()
+
+    def current_uids(self) -> dict[str, int]:
+        return self.uids if time.time() - self.synced_at < 600 else {}
 
     def registered(self, hotkey: str) -> bool:
         # Fail closed if the view is more than 10 minutes old.
-        return time.time() - self.synced_at < 600 and hotkey in self.hotkeys
+        return hotkey in self.current_uids()
 
 
 def handler(registry: Registry):
@@ -28,8 +32,10 @@ def handler(registry: Registry):
         def do_GET(self):
             if self.path.startswith("/v1/registered/"):
                 body = {"registered": registry.registered(self.path.rsplit("/", 1)[1])}
+            elif self.path == "/v1/uids":
+                body = registry.current_uids()
             elif self.path == "/health":
-                body = {"ok": True, "hotkeys": len(registry.hotkeys), "synced_at": registry.synced_at}
+                body = {"ok": True, "hotkeys": len(registry.uids), "synced_at": registry.synced_at}
             else:
                 self.send_response(404); self.end_headers(); return
             data = json.dumps(body).encode()

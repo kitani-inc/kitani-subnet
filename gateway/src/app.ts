@@ -18,6 +18,7 @@ const DEFAULT_OUTPUT = 4_096;
 
 export interface AppDeps {
   zdrPolicy?: ZdrPolicy;
+  minerUids?: () => Promise<Record<string, number>>;
   context: ContextLimits; hub: Hub; epochs: Epochs; spot?: SpotChecker;
   limits?: { handshakes: RateLimiter };
   /** Shared secret api2 presents on /internal/*; unset = no traffic is accepted. */
@@ -303,7 +304,10 @@ export function leaderboard(deps: AppDeps) {
   const cached = boards.get(deps);
   if (cached && Date.now() - cached.at < 30_000) return cached.value;
   const value = (async () => {
-    const [live, last] = await Promise.all([deps.epochs.currentServed(), deps.epochs.latest().catch(() => null)]);
+    const [live, last, uids] = await Promise.all([
+      deps.epochs.currentServed(), deps.epochs.latest().catch(() => null),
+      deps.minerUids?.().catch(() => undefined),
+    ]);
     const closed = last ? JSON.parse(last.payload) as { epoch: number; weights: { hotkey: string; weight: number }[];
       stats: Record<string, { uptime: number; usd: number; gated: boolean }> } : null;
     const online = new Map(deps.hub.miners().map(m => [m.hotkey, m]));
@@ -312,7 +316,7 @@ export function leaderboard(deps: AppDeps) {
     const hotkeys = new Set([...online.keys(), ...served.keys(), ...Object.keys(closed?.stats ?? {})]);
     const miners = [...hotkeys].map(hotkey => {
       const o = online.get(hotkey), s = served.get(hotkey), st = closed?.stats[hotkey];
-      return { hotkey, online: !!o, tier: o?.tier ?? null, models: o?.models ?? [], online_since: o?.since ?? null,
+      return { hotkey, uid: uids?.[hotkey] ?? null, online: !!o, tier: o?.tier ?? null, models: o?.models ?? [], online_since: o?.since ?? null,
         epoch_requests: s?.requests ?? 0, gpu: o?.gpu ?? null, slots: o?.slots ?? {},
         last_weight: weight.get(hotkey) ?? 0, last_uptime: st?.uptime ?? null, last_gated: st?.gated ?? null };
     }).sort((a, b) => b.last_weight - a.last_weight || b.epoch_requests - a.epoch_requests || a.hotkey.localeCompare(b.hotkey));

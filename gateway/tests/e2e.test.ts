@@ -48,6 +48,7 @@ beforeEach(async () => {
   for (const m of miners.splice(0)) m.close();
   await Bun.sleep(50);
   registered.clear();
+  deps.minerUids = undefined;
   await initializeTestDatabase(sql);
   await sql`INSERT INTO models(id,context_length) VALUES(${MODEL},32768)`;
   deps.internalKey = INTERNAL; deps.defaultTier = undefined; context['context' as never] && (context as any).context.clear();
@@ -96,6 +97,7 @@ test('unregistered hotkey is refused; unknown model is refused', async () => {
   registered.add('someone-else');
   expect((await join_(honest)).verdict.reason).toBe('not_registered');
   registered.clear();
+  deps.minerUids = undefined;
   expect((await join_(honest, ['made/up-model'])).verdict.reason).toBe('no_verified_models');
 });
 test('streaming: usage is counted by the gateway, not the miner, and always sent for api2 to bill', async () => {
@@ -421,13 +423,14 @@ test('with the model tokenizer, billing allows only a few tokens of parser marku
 });
 test('leaderboard: online miners, this epoch\'s traffic and the last epoch, nothing private', async () => {
   const { m } = await join_(honest);
+  deps.minerUids = async () => ({ [m.hotkey]: 0 });
   await (await chat(msg)).json();
   await Bun.sleep(100);
   const r = await fetch(base + '/v1/subnet/leaderboard');
   expect(r.status).toBe(200);
   const b = await r.json();
   const me = b.miners.find((x: any) => x.hotkey === m.hotkey);
-  expect(me).toMatchObject({ online: true, models: [MODEL], epoch_requests: 1 });
+  expect(me).toMatchObject({ uid: 0, online: true, models: [MODEL], epoch_requests: 1 });
   expect(b.epoch.ends).toBeGreaterThan(b.epoch.started);
   expect(JSON.stringify(b)).not.toContain('127.0.0.1');            // no IPs
   expect(JSON.stringify(b)).not.toContain('usd');                  // no revenue
