@@ -16,6 +16,9 @@ export interface Socket { send(data: string): unknown; close(code?: number, reas
 export const MIN_SHARE = 0.03;
 /** Prefix-cache affinity: how long a conversation sticks to its miner, and how many conversations are tracked. */
 export const AFFINITY_TTL_MS = 15 * 60_000, AFFINITY_MAX = 100_000;
+/** TTFT routing: smoothing weight of each new sample, how long a measurement counts, and the share of
+ *  ttft-mode requests that use the normal pick so every miner keeps being measured. */
+export const TTFT_ALPHA = 0.2, TTFT_TTL_MS = 30 * 60_000, TTFT_EXPLORE = 0.1;
 export type CheckKind = 'liveness' | 'admission' | 'verify' | 'attest' | 'spot' | 'verifier';
 export interface Events {
   check(hotkey: string, kind: CheckKind, ok: boolean, model?: string, detail?: string): void | Promise<void>;
@@ -287,7 +290,24 @@ export class Hub {
   /** Conversation key -> the miner that served it last, so follow-ups hit that miner's prefix cache. */
   private affinity = new Map<string, { hotkey: string; at: number }>();
 
-  pick(model: string, tiers: ReadonlySet<Tier> = PRIVATE, exclude?: ReadonlySet<string>, allowed?: ReadonlySet<string>, key?: string): string | null {
+  /** hotkey|model -> smoothed time to first token, scaled to a 1,000-token prompt so miners given long and
+   *  short prompts compare fairly. Learned from live traffic; in memory only. */
+  private ttft = new Map<string, { ms: number; at: number }>();
+
+  recordTtft(hotkey: string, model: string, ms: number, promptTokens: number) {
+    if (!(ms >= 0)) return;
+    const scaled = ms / (1 + Math.max(0, promptTokens - 1000) / 4000), k = hotkey + '|' + model, prev = this.ttft.get(k);
+    const fresh = prev && this.now() - prev.at < TTFT_TTL_MS;
+    this.ttft.set(k, { ms: fresh ? prev.ms + TTFT_ALPHA * (scaled - prev.ms) : scaled, at: this.now() });
+  }
+
+  /** Smoothed TTFT (ms, scaled to a 1,000-token prompt) while recent, else undefined. */
+  ttftOf(hotkey: string, model: string) {
+    const v = this.ttft.get(hotkey + '|' + model);
+    return v && this.now() - v.at < TTFT_TTL_MS ? v.ms : undefined;
+  }
+
+  pick(model: string, tiers: ReadonlySet<Tier> = PRIVATE, exclude?: ReadonlySet<string>, allowed?: ReadonlySet<string>, key?: string, fastest = false): string | null {
     const free: [string, number][] = [];
     for (const s of this.byHotkey.values()) {
       const m = s.models.get(model);
@@ -299,8 +319,16 @@ export class Hub {
       const hit = this.affinity.get(key);
       if (hit && this.now() - hit.at < AFFINITY_TTL_MS && free.some(([h]) => h === hit.hotkey)) return this.remember(key, hit.hotkey);
     }
-    const total = free.reduce((a, [, f]) => a + f, 0), floor = Math.min(MIN_SHARE, 1 / free.length);
     let r = (this.o.random ?? Math.random)();
+    if (fastest && r >= TTFT_EXPLORE) {
+      // Lowest measured TTFT among free miners. A small share still goes to the normal pick below, so
+      // miners without a measurement (or that got faster) are measured.
+      let best: string | null = null, bestMs = Infinity;
+      for (const [hotkey] of free) { const ms = this.ttftOf(hotkey, model); if (ms !== undefined && ms < bestMs) { best = hotkey; bestMs = ms; } }
+      if (best) return key ? this.remember(key, best) : best;
+    }
+    r = fastest ? (this.o.random ?? Math.random)() : r;
+    const total = free.reduce((a, [, f]) => a + f, 0), floor = Math.min(MIN_SHARE, 1 / free.length);
     let chosen: string | null = free.at(-1)?.[0] ?? null;
     for (const [hotkey, f] of free) if ((r -= floor + (1 - floor * free.length) * f / total) < 0) { chosen = hotkey; break; }
     return key && chosen ? this.remember(key, chosen) : chosen;

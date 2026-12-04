@@ -499,6 +499,19 @@ test('a conversation sticks to one miner while it has room, so its prefix cache 
   expect(seen.size).toBe(2);                                                           // new conversations still spread
 });
 
+test('ttft routing prefers the miner with the lowest measured time to first token, still measuring the rest', async () => {
+  const a = await join_({ seed: 'qwen-real', tier: 'open' }), b = await join_({ seed: 'qwen-real', tier: 'open' });
+  hub.recordTtft(a.m.hotkey, MODEL, 900, 500); hub.recordTtft(b.m.hotkey, MODEL, 200, 500);
+  const counts = new Map<string, number>();
+  for (let i = 0; i < 400; i++) { const h = hub.pick(MODEL, OPEN, undefined, undefined, undefined, true)!; counts.set(h, (counts.get(h) ?? 0) + 1); }
+  expect(counts.get(b.m.hotkey)!).toBeGreaterThan(340);
+  expect(counts.get(a.m.hotkey) ?? 0).toBeGreaterThan(0);                                // exploration keeps measuring
+  hub.recordTtft(a.m.hotkey, MODEL, 2000, 13000);                                          // long prompt: scaled down to compare fairly
+  expect(hub.ttftOf(a.m.hotkey, MODEL)!).toBeLessThan(900);
+  const r = await fetch(base + '/internal/v1/chat/completions', { method: 'POST', headers: { authorization: `Bearer ${INTERNAL}`, 'content-type': 'application/json', 'x-kitani-job-id': 'ttft_job', 'x-kitani-tier': 'open', 'x-kitani-routing': 'ttft' }, body: JSON.stringify(msg) });
+  expect(r.status).toBe(200);
+});
+
 test('requests are spread over miners in proportion to free capacity', async () => {
   const a = await join_({ seed: 'qwen-real', tier: 'open' }), b = await join_({ seed: 'qwen-real', tier: 'open' });
   const counts = new Map<string, number>();

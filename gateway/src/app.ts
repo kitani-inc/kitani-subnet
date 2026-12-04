@@ -147,6 +147,8 @@ export async function chat(deps: AppDeps, request: Request, zdr=false): Promise<
   let body: ChatRequest;
   try { body = validateChat(await request.json()); } catch (e) { if (e instanceof ApiError) throw e; throw new ApiError(422, 'Invalid JSON body.'); }
   const tiers = tiersFor(request, zdr?'open':deps.defaultTier);
+  // `X-Kitani-Routing: ttft` (api2's ttft-first mode): prefer the miner with the lowest measured time to first token.
+  const fastest = request.headers.get('x-kitani-routing')?.trim().toLowerCase() === 'ttft';
   const pick = async (exclude?: ReadonlySet<string>) => {
     let allowed: Set<string>|undefined;
     if(zdr){
@@ -156,7 +158,7 @@ export async function chat(deps: AppDeps, request: Request, zdr=false): Promise<
       catch {throw unavailable('ZDR approvals are unavailable.');}
       for(const hotkey of deps.hub.hotkeys())if(deps.hub.teeVerified(hotkey))allowed.add(hotkey);
     }
-    return deps.hub.pick(body.model,tiers,exclude,allowed,affinityKey(body));
+    return deps.hub.pick(body.model,tiers,exclude,allowed,affinityKey(body),fastest);
   };
   if (!deps.hub.models(tiers).includes(body.model)) throw unavailable(`No subnet miner serves ${body.model}.`);
   if (Number(body.n ?? 1) !== 1) throw new ApiError(422, 'n must be 1.');
@@ -183,8 +185,11 @@ export async function chat(deps: AppDeps, request: Request, zdr=false): Promise<
   for (let attempt = 0; attempt < 3 && hotkey && !abort.signal.aborted; attempt++) {
     tried.add(hotkey); tier = deps.hub.tierOf(hotkey) ?? tier;
     try {
+      const sent = performance.now();
       iterator = deps.hub.serve(hotkey, upstream, abort.signal)[Symbol.asyncIterator]();
-      first = await iterator.next(); served = true; break;
+      first = await iterator.next(); served = true;
+      deps.hub.recordTtft(hotkey, body.model, performance.now() - sent, inputTokens);
+      break;
     } catch {
       deps.metrics?.inc('kitani_subnet_miner_failures_total', { tier: deps.hub.tierOf(hotkey) ?? 'gone' });
       hotkey = await pick(tried);
