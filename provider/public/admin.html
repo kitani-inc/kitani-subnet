@@ -6,8 +6,6 @@
 <meta name="robots" content="noindex, nofollow">
 <title>Provider Review</title>
 <style>
-  :root { --bg:#fafaf9; --fg:#18181b; --muted:#71717a; --line:#e4e4e7; --card:#fff; --code:#f4f4f5; --ok:#16a34a; --bad:#dc2626; --warn:#b45309; --accent:#18181b; --accent-fg:#fafafa; }
-  @media (prefers-color-scheme: dark) { :root { --bg:#0a0a0a; --fg:#fafafa; --muted:#a1a1aa; --line:#27272a; --card:#111113; --code:#18181b; --ok:#22c55e; --bad:#f87171; --warn:#fbbf24; --accent:#fafafa; --accent-fg:#0a0a0a; } }
   * { box-sizing:border-box; }
   body { margin:0; background:var(--bg); color:var(--fg); font:15px/1.55 ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif; }
   header { border-bottom:1px solid var(--line); } .bar { max-width:1100px; margin:0 auto; padding:12px 16px; display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap; }
@@ -32,12 +30,13 @@
   .row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; } .hidden { display:none !important; }
   .err { color:var(--bad); min-height:20px; }
 </style>
+<link rel="stylesheet" href="/portal.css">
 </head>
 <body>
-<header><div class="bar"><b>Kitani provider review</b><div class="row small"><span id="who" class="muted"></span><button id="logout" class="ghost hidden">Sign out</button></div></div></header>
+<header><div class="bar"><div class="identity"><a class="brand" href="https://kitani.ai" aria-label="Kitani home"><span class="brand-mark" aria-hidden="true"></span>kitani</a><span>Provider review</span></div><div class="row small"><span id="who" class="muted"></span><button id="logout" class="ghost hidden">Sign out</button></div></div></header>
 <main>
   <div id="login" class="card hidden"><h1>Sign in</h1><p class="muted">Only Kitani's reviewer account can open this page. We'll email you a one-time sign-in link.</p>
-    <form id="login-form" class="row"><input id="login-email" type="email" autocomplete="email" placeholder="you@example.com" style="flex:1;min-width:240px;font:inherit;color:var(--fg);background:var(--card);border:1px solid var(--line);border-radius:8px;padding:8px 10px"><button>Email me a link</button></form>
+    <form id="login-form" class="row"><input id="login-email" type="email" autocomplete="email" placeholder="you@example.com" aria-label="Reviewer email"><button>Email me a link</button></form>
     <p id="login-msg" class="small muted"></p><p id="login-err" class="err"></p></div>
   <div id="app" class="hidden">
     <div class="row" style="justify-content:space-between"><h1>Applications</h1>

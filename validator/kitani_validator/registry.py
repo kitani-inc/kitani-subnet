@@ -12,10 +12,17 @@ class Registry:
     def __init__(self, subtensor, netuid: int):
         self.subtensor, self.netuid = subtensor, netuid
         self.uids: dict[str, int] = {}
+        self.wallet_miners: dict[str, list[dict]] = {}
         self.synced_at = 0.0
 
     def sync(self):
         meta = self.subtensor.subnets.metagraph(self.netuid)
+        wallets: dict[str, dict[str, int]] = {}
+        for hot, cold, uid in zip(meta.hotkeys, meta.coldkeys, meta.uids, strict=True):
+            for address in (hot, cold):
+                wallets.setdefault(address, {})[hot] = int(uid)
+        self.wallet_miners = {address: [{"hotkey": h, "uid": u} for h, u in miners.items()]
+                              for address, miners in wallets.items()}
         self.uids = {hotkey: int(uid) for hotkey, uid in zip(meta.hotkeys, meta.uids, strict=True)}
         self.synced_at = time.time()
 
@@ -32,6 +39,10 @@ def handler(registry: Registry):
         def do_GET(self):
             if self.path.startswith("/v1/registered/"):
                 body = {"registered": registry.registered(self.path.rsplit("/", 1)[1])}
+            elif self.path.startswith("/v1/wallet/"):
+                if time.time() - registry.synced_at >= 600:
+                    self.send_error(503); return
+                body = {"miners": registry.wallet_miners.get(self.path.rsplit("/", 1)[1], [])}
             elif self.path == "/v1/uids":
                 body = registry.current_uids()
             elif self.path == "/health":

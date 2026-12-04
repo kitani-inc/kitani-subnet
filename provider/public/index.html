@@ -6,8 +6,6 @@
 <title>Kitani Providers</title>
 <meta name="description" content="Run a GPU for the Kitani API on Bittensor subnet 132: setup guide, your miner's status, and ZDR provider approval.">
 <style>
-  :root { --bg:#fafaf9; --fg:#18181b; --muted:#71717a; --line:#e4e4e7; --card:#ffffff; --code:#f4f4f5; --ok:#16a34a; --bad:#dc2626; --warn:#b45309; --accent:#18181b; --accent-fg:#fafafa; }
-  @media (prefers-color-scheme: dark) { :root { --bg:#0a0a0a; --fg:#fafafa; --muted:#a1a1aa; --line:#27272a; --card:#111113; --code:#18181b; --ok:#22c55e; --bad:#f87171; --warn:#fbbf24; --accent:#fafafa; --accent-fg:#0a0a0a; } }
   * { box-sizing:border-box; }
   body { margin:0; background:var(--bg); color:var(--fg); font:16px/1.6 ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif; }
   header { border-bottom:1px solid var(--line); position:sticky; top:0; background:var(--bg); z-index:5; }
@@ -61,10 +59,11 @@
   .err-text { color:var(--bad); font-size:14px; min-height:20px; margin:6px 0; }
   .hidden { display:none !important; }
 </style>
+<link rel="stylesheet" href="/portal.css">
 </head>
 <body>
 <header><div class="bar">
-  <div class="brand">Kitani Providers <span>· Subnet 132</span></div>
+  <div class="identity"><a class="brand" href="https://kitani.ai" aria-label="Kitani home"><span class="brand-mark" aria-hidden="true"></span>kitani</a><span>Providers</span></div>
   <nav>
     <a href="#start" data-view="start">Get started</a>
     <a href="#account" data-view="account">Your account</a>
@@ -76,8 +75,9 @@
 
 <!-- GET STARTED -->
 <section class="view" id="v-start">
-  <h1>Serve the Kitani API from your GPU</h1>
+  <h1>Serve the Kitani API<br>from your GPU.</h1>
   <p class="muted">Kitani's customer traffic is served by miners on Bittensor subnet 132. You run a model with vLLM and the Kitani miner connects it to our gateway. You earn emissions for the paid traffic you serve, your uptime and verification work. The miner only dials out, so you never open a port.</p>
+  <div class="entry-actions"><a href="#account">Find my miner</a><a href="#docs">Provider docs</a></div>
   <div class="notice"><b>Most traffic is zero data retention (ZDR).</b> Without ZDR approval you're admitted and paid for uptime, but you only get the small share of open-tier traffic. Finish the setup, then <a href="#zdr">become a ZDR provider</a>.</div>
   <ol class="steps">
     <li><h3>Check your hardware</h3>
@@ -109,11 +109,20 @@ kitani-miner --tier open --wallet miner --hotkey default \
 <!-- ACCOUNT -->
 <section class="view" id="v-account">
   <h1>Your account</h1>
-  <p class="muted">Enter a hotkey to see its status. Everything here is public on chain or on the leaderboard, except the check reasons, which help you fix problems before they cost you an epoch.</p>
-  <form id="acct-form" class="row" autocomplete="off">
-    <input id="acct-hotkey" placeholder="5F… hotkey address" spellcheck="false" style="flex:1;min-width:260px">
-    <button>Look up</button>
-  </form>
+  <p class="muted">Find your miners on Subnet 132 and check their status, model checks and ZDR approval.</p>
+  <div class="lookup-grid">
+    <section class="card"><h2>Browser wallet</h2><p class="muted small">Choose a wallet account to find its registered miners. No signature required.</p>
+      <label for="wallet-source">Wallet</label><select id="wallet-source"></select>
+      <button id="wallet-connect" type="button">Connect wallet</button>
+      <div id="wallet-accounts" class="hidden"><label for="wallet-account">Account</label><select id="wallet-account"></select></div>
+      <div id="wallet-miners" class="hidden"><label for="wallet-miner">Miner</label><select id="wallet-miner"></select><button id="wallet-view" type="button">View miner</button></div>
+      <p id="wallet-status" class="small muted" role="status"></p>
+    </section>
+    <form id="acct-form" class="card" autocomplete="off"><h2>Hotkey lookup</h2><p class="muted small">Look up any miner using its public address.</p>
+      <label for="acct-hotkey">Miner hotkey</label><input id="acct-hotkey" required placeholder="5F…" spellcheck="false">
+      <button class="ghost">Look up miner</button>
+    </form>
+  </div>
   <div id="acct-err" class="err-text"></div>
   <div id="acct" class="hidden"></div>
 </section>
@@ -229,6 +238,7 @@ kitani-miner --tier open --wallet miner --hotkey default \
     if (!document.querySelector('section.view.on')) $('v-start').classList.add('on');
     const q = new URLSearchParams(location.hash.split('?')[1] || '');
     if (v === 'account' && q.get('hotkey') && $('acct-hotkey').value !== q.get('hotkey')) { $('acct-hotkey').value = q.get('hotkey'); lookup(); }
+    document.querySelectorAll('nav a').forEach(a => { if (a.classList.contains('on')) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current'); });
     window.scrollTo(0, 0);
   }
   addEventListener('hashchange', show);
@@ -241,11 +251,14 @@ kitani-miner --tier open --wallet miner --hotkey default \
     probe_failed: 'a test request failed or timed out', unknown_model: "not a model the subnet serves", verification_failed: 'model re-check failed' };
   const explain = r => { if (!r) return ''; const k = Object.keys(REASONS).find(k => r.startsWith(k)); return esc(r) + (k ? ` <span class="muted">— ${REASONS[k]}</span>` : ''); };
   const STATUS = { awaiting_id: ['Signed, ID not uploaded yet', 'warn'], pending_review: ['Under review', 'warn'], approved: ['Approved', 'ok'], rejected: ['Not approved', 'bad'], withdrawn: ['Withdrawn', 'muted'] };
+  let lookupRevision = 0;
   async function lookup() {
+    const revision = ++lookupRevision;
     const hk = $('acct-hotkey').value.trim(); $('acct-err').textContent = '';
     if (!hk) return;
     try {
       const a = await api('/api/account?hotkey=' + encodeURIComponent(hk));
+      if (revision !== lookupRevision) return;
       history.replaceState(null, '', '#account?hotkey=' + encodeURIComponent(hk));
       const m = a.miner, app = a.zdr.application;
       const zdr = a.zdr.approved ? '<span class="ok">Approved</span>' : app ? `<span class="${STATUS[app.status][1]}">${STATUS[app.status][0]}</span>` : '<span class="muted">Not applied</span>';
@@ -272,9 +285,78 @@ kitani-miner --tier open --wallet miner --hotkey default \
         : '<p class="muted small">No model checks in the last 24 hours.</p>';
       $('acct').innerHTML = html + '</div>'; $('acct').classList.remove('hidden');
       document.querySelectorAll('.apply-link').forEach(l => l.onclick = () => { $('z-hotkey').value = l.dataset.hk; });
-    } catch (e) { $('acct-err').textContent = e.message; $('acct').classList.add('hidden'); }
+    } catch (e) { if (revision !== lookupRevision) return; $('acct-err').textContent = e.message; $('acct').classList.add('hidden'); }
   }
   $('acct-form').onsubmit = e => { e.preventDefault(); lookup(); };
+
+  // Wallet access is read-only. Look up coldkey ownership on the subnet registry.
+  const walletNames = {'polkadot-js': 'Polkadot.js', talisman: 'Talisman', 'subwallet-js': 'SubWallet'};
+  const source = $('wallet-source'), accounts = $('wallet-account'), miners = $('wallet-miner');
+  const walletStatus = $('wallet-status');
+  let walletRevision = 0;
+  function refreshWallets() {
+    const previous = source.value;
+    const injected = window.injectedWeb3 || {};
+    const ids = [...new Set([...Object.keys(injected), ...Object.keys(walletNames)])];
+    source.replaceChildren(...ids.map(id => new Option(walletNames[id] || id, id)));
+    if (ids.includes(previous)) source.value = previous;
+  }
+  function resetWallet() {
+    walletRevision++;
+    $('wallet-accounts').classList.add('hidden');
+    $('wallet-miners').classList.add('hidden');
+    accounts.replaceChildren(); miners.replaceChildren();
+    walletStatus.textContent = '';
+    $('wallet-connect').disabled = false;
+  }
+  refreshWallets();
+  source.addEventListener('focus', refreshWallets);
+  source.onchange = resetWallet;
+  $('wallet-connect').onclick = async () => {
+    resetWallet();
+    const revision = walletRevision;
+    const extension = window.injectedWeb3?.[source.value];
+    if (!extension) {
+      walletStatus.textContent = 'Install or unlock the selected extension and reload, or use the hotkey lookup.';
+      return;
+    }
+    $('wallet-connect').disabled = true;
+    walletStatus.textContent = 'Approve account access in your wallet.';
+    try {
+      const wallet = await extension.enable('Kitani Providers');
+      const list = await wallet.accounts.get();
+      if (revision !== walletRevision) return;
+      const usable = list.filter(a => typeof a.address === 'string' && !/^0x[0-9a-f]{40}$/i.test(a.address));
+      accounts.replaceChildren(new Option('Select an account', ''), ...usable.map(a =>
+        new Option((a.name || 'Account') + ' · ' + a.address.slice(0, 8) + '…' + a.address.slice(-6), a.address)));
+      $('wallet-accounts').classList.toggle('hidden', !usable.length);
+      walletStatus.textContent = usable.length ? '' : 'No Substrate accounts shared. Check account access in your extension.';
+    } catch {
+      if (revision === walletRevision) walletStatus.textContent = 'Wallet access was declined or unavailable. You can reconnect.';
+    } finally {
+      if (revision === walletRevision) $('wallet-connect').disabled = false;
+    }
+  };
+  accounts.onchange = async () => {
+    const revision = ++walletRevision;
+    $('wallet-miners').classList.add('hidden');
+    miners.replaceChildren();
+    walletStatus.textContent = '';
+    if (!accounts.value) return;
+    walletStatus.textContent = 'Finding miners on Subnet 132…';
+    try {
+      const result = await api('/api/wallet?address=' + encodeURIComponent(accounts.value));
+      if (revision !== walletRevision) return;
+      miners.replaceChildren(...result.miners.map(m => new Option('UID ' + m.uid + ' · ' + m.hotkey, m.hotkey)));
+      $('wallet-miners').classList.toggle('hidden', !miners.length);
+      walletStatus.textContent = miners.length ? '' : 'No miners are registered to this account on Subnet 132.';
+    } catch (e) {
+      if (revision === walletRevision) walletStatus.textContent = e.message;
+    }
+  };
+  $('wallet-view').onclick = () => {
+    if (miners.value) { $('acct-hotkey').value = miners.value; lookup(); }
+  };
 
   // ZDR wizard
   const st = store.get('kp_apply') || {};

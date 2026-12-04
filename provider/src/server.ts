@@ -39,6 +39,11 @@ const app = createApp({
   baseUrl: process.env.KITANI_PROVIDER_URL ?? 'https://provider.kitani.ai',
   adminEmails: (process.env.KITANI_PROVIDER_ADMINS ?? '').split(',').map(s => s.trim().toLowerCase()).filter(Boolean),
   gateway: async path => { const r = await fetch(gatewayUrl + path, { signal: AbortSignal.timeout(5000) }); if (!r.ok) throw new Error(String(r.status)); return r.json(); },
+  walletMiners: async address => {
+    const res = await fetch(registryUrl + '/v1/wallet/' + address, {signal: AbortSignal.timeout(5000)});
+    if (!res.ok) throw Error('Registry unavailable');
+    return (await res.json()).miners;
+  },
   registered: async hotkey => {
     const r = await fetch(`${registryUrl}/v1/registered/${hotkey}`, { signal: AbortSignal.timeout(5000) });
     return r.ok ? !!(await r.json()).registered : null;

@@ -1,3 +1,4 @@
+import { decodeAddress, encodeAddress } from '@polkadot/util-crypto';
 import type { SQL } from 'bun';
 import { randomBytes, randomUUID } from 'node:crypto';
 import type { Mailer } from './crypto';
@@ -18,6 +19,7 @@ export interface Deps {
   adminEmails: string[];                   // lower-case
   baseUrl: string;                         // https://provider.kitani.ai
   gateway: (path: string) => Promise<any>; // public gateway JSON (leaderboard)
+  walletMiners?: (address: string) => Promise<{hotkey:string; uid:number}[]>;
   registered: (hotkey: string) => Promise<boolean | null>;
   now?: () => Date;
   publicDir: string;
@@ -236,6 +238,21 @@ export function createApp(deps: Deps) {
     const url = new URL(r.url), p = url.pathname, m = r.method;
     if (m === 'GET' && (p === '/' || p === '/index.html')) return page('index.html', siteCsp);
     if (m === 'GET' && p === '/admin') return page('admin.html', adminCsp);
+    if (m === 'GET' && p === '/portal.css') return new Response(Bun.file(deps.publicDir + '/portal.css'), { headers: { ...headers, 'content-type': 'text/css' } });
+    if (m === 'GET' && p === '/api/wallet') {
+      const raw = url.searchParams.get('address') ?? '';
+      let address: string;
+      try {
+        if (raw.length > 100) throw Error();
+        const key = decodeAddress(raw);
+        if (key.length !== 32) throw Error();
+        address = encodeAddress(key, 42);
+      } catch { throw bad('Choose a Substrate account with a 32-byte public key.'); }
+      try {
+        if (!deps.walletMiners) throw Error();
+        return json({ miners: await deps.walletMiners(address) });
+      } catch { throw new HttpError(503, 'Miner registry unavailable. Retry or look up your hotkey below.'); }
+    }
     if (m === 'GET' && p === '/health') return new Response('ok');
     if (m === 'GET' && p === '/api/config') return json({ agreement_version: AGREEMENT_VERSION, email_login: !!deps.mail });
     if (m === 'GET' && p === '/api/account') return json(await account(url.searchParams.get('hotkey') ?? ''));

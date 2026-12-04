@@ -27,6 +27,7 @@ beforeAll(async () => {
   app = createApp({ sql, agreement: readFileSync(join(root, 'agreement/v2.md'), 'utf8'), challenges: new Challenges(key), vault: new Vault(randomBytes(32)),
     sessions: new Sessions(key), links: new LoginLinks(), mail: async (to, subject, text) => { sent.push({ to, subject, text }); },
     baseUrl: 'https://provider.test', adminEmails: [ADMIN],
+    walletMiners: async address => address === hotkey ? [{hotkey, uid: 0}] : [],
     gateway: async () => leaderboard, registered: async () => true, publicDir: join(root, 'public') });
 });
 beforeEach(async () => {
@@ -167,4 +168,10 @@ test('pages are served with a content security policy', async () => {
   expect(r.headers.get('content-security-policy')).toContain("frame-ancestors 'none'");
   expect(await r.text()).toContain('Become a ZDR provider');
   expect((await call('/admin')).headers.get('content-type')).toContain('text/html');
+});
+
+test('wallet lookup normalizes SS58 prefixes and rejects Ethereum accounts', async () => {
+  const address = encodeAddress(pair.publicKey, 0);
+  expect(await (await call('/api/wallet?address=' + address)).json()).toEqual({miners: [{hotkey, uid: 0}]});
+  expect((await call('/api/wallet?address=0x' + 'ab'.repeat(20))).status).toBe(400);
 });
