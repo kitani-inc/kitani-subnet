@@ -1,12 +1,19 @@
-import React, { useEffect, useReducer } from 'react';
+import React, { useEffect, useReducer, useRef } from 'react';
 import { createRoot } from 'react-dom/client';
 import * as Select from '@radix-ui/react-select';
 
+// Shared portal controls. Each native <select id> stays in the page as the source of truth
+// (page scripts read and write it); this renders the dashboard-style Radix menu in its place.
+const icon = (d: string, size = 14) => <svg width={size} height={size} viewBox="0 0 16 16" fill="none" aria-hidden="true">
+  <path d={d} stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"/></svg>;
+const DOWN = 'm4 6 4 4 4-4', UP = 'm4 10 4-4 4 4', CHECK = 'm3.5 8.5 3 3 6-6.5';
+
 function PortalSelect({ field }: { field: HTMLSelectElement }) {
   const [, refresh] = useReducer(n => n + 1, 0);
+  const pointerDismissed = useRef(false);
   useEffect(() => {
     const observer = new MutationObserver(refresh);
-    observer.observe(field, {childList: true, subtree: true, attributes: true});
+    observer.observe(field, { childList: true, subtree: true, attributes: true });
     field.addEventListener('change', refresh);
     return () => { observer.disconnect(); field.removeEventListener('change', refresh); };
   }, [field]);
@@ -16,25 +23,36 @@ function PortalSelect({ field }: { field: HTMLSelectElement }) {
     onOpenChange={open => { if (open) field.dispatchEvent(new Event('wallet-discovery')); }}
     onValueChange={value => {
       field.value = value.slice(7);
-      field.dispatchEvent(new Event('change', {bubbles:true}));
+      field.dispatchEvent(new Event('change', { bubbles: true }));
     }}>
-    <Select.Trigger className="portal-select" id={field.id + '-trigger'} aria-label={field.getAttribute('aria-label') || field.labels?.[0]?.textContent || field.dataset.label}>
-      <Select.Value/><Select.Icon className="chevron" aria-hidden="true"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="m4 6 4 4 4-4" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"/></svg></Select.Icon>
+    <Select.Trigger className="portal-select" id={field.id + '-trigger'} aria-label={field.getAttribute('aria-label') || undefined}>
+      <Select.Value/><Select.Icon className="chevron">{icon(DOWN)}</Select.Icon>
     </Select.Trigger>
-    <Select.Portal><Select.Content className="portal-menu" position="popper" sideOffset={6} collisionPadding={12}>
-      <Select.Viewport>{options.map(opt => <Select.Item className="portal-option" key={opt.value} value={'option:' + opt.value} disabled={opt.disabled}>
-        <Select.ItemText>{opt.label}</Select.ItemText><Select.ItemIndicator aria-hidden="true">✓</Select.ItemIndicator>
-      </Select.Item>)}</Select.Viewport>
+    <Select.Portal><Select.Content className="portal-menu" position="popper" sideOffset={6} collisionPadding={12}
+      onPointerDownOutside={() => { pointerDismissed.current = true; }}
+      onCloseAutoFocus={event => {
+        // Clicking elsewhere must not put focus (and its ring) back on the trigger.
+        // Keyboard dismissal still restores the trigger for continued navigation.
+        if (pointerDismissed.current) event.preventDefault();
+        pointerDismissed.current = false;
+      }}>
+      <Select.ScrollUpButton className="portal-menu-scroll">{icon(UP)}</Select.ScrollUpButton>
+      <Select.Viewport className="portal-menu-viewport">{options.map(opt =>
+        <Select.Item className="portal-option" key={opt.value} value={'option:' + opt.value} disabled={opt.disabled}>
+          <Select.ItemText>{opt.label}</Select.ItemText>
+          <span className="portal-option-check"><Select.ItemIndicator>{icon(CHECK, 13)}</Select.ItemIndicator></span>
+        </Select.Item>)}</Select.Viewport>
+      <Select.ScrollDownButton className="portal-menu-scroll">{icon(DOWN)}</Select.ScrollDownButton>
     </Select.Content></Select.Portal>
   </Select.Root>;
 }
 
 for (const field of document.querySelectorAll<HTMLSelectElement>('select[id]')) {
   const mount = document.createElement('div');
-  mount.className = 'select-mount';
+  mount.className = ('select-mount ' + field.className).trim();
   field.after(mount);
-  const label = field.labels?.[0];
-  if (label) { field.dataset.label = label.textContent || ''; label.htmlFor = field.id + '-trigger'; }
+  // The label now names the visible trigger, which is a labelable button.
+  for (const label of Array.from(field.labels ?? [])) label.htmlFor = field.id + '-trigger';
   field.hidden = true;
   createRoot(mount).render(<PortalSelect field={field}/>);
 }

@@ -5,48 +5,32 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex, nofollow">
 <title>Provider Review</title>
-<style>
-  * { box-sizing:border-box; }
-  body { margin:0; background:var(--bg); color:var(--fg); font:15px/1.55 ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif; }
-  header { border-bottom:1px solid var(--line); } .bar { max-width:1100px; margin:0 auto; padding:12px 16px; display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap; }
-  main { max-width:1100px; margin:0 auto; padding:24px 16px 80px; }
-  h1 { font-size:22px; margin:0 0 12px; } h2 { font-size:17px; margin:20px 0 8px; }
-  .muted { color:var(--muted); } .small { font-size:13px; } .ok { color:var(--ok); } .bad { color:var(--bad); } .warn { color:var(--warn); }
-  code { font:12px ui-monospace,SFMono-Regular,Menlo,monospace; background:var(--code); padding:1px 5px; border-radius:4px; word-break:break-all; }
-  button { font:inherit; font-weight:500; border:0; border-radius:8px; padding:8px 14px; background:var(--accent); color:var(--accent-fg); cursor:pointer; }
-  button.ghost { background:transparent; color:var(--fg); border:1px solid var(--line); } button.danger { background:var(--bad); color:#fff; }
-  select, textarea { font:inherit; color:var(--fg); background:var(--card); border:1px solid var(--line); border-radius:8px; padding:8px 10px; }
-  textarea { width:100%; min-height:60px; }
-  .scroll { overflow-x:auto; border:1px solid var(--line); border-radius:8px; }
-  table { width:100%; border-collapse:collapse; font-size:14px; }
-  th, td { padding:8px 12px; text-align:left; border-bottom:1px solid var(--line); white-space:nowrap; }
-  th { font-size:12px; color:var(--muted); font-weight:500; text-transform:uppercase; } tr:last-child td { border-bottom:0; }
-  tr.click { cursor:pointer; } tr.click:hover td { background:var(--code); }
-  .card { border:1px solid var(--line); border-radius:10px; padding:16px; background:var(--card); margin:0 0 14px; }
-  dl { display:grid; grid-template-columns:max-content 1fr; gap:6px 18px; margin:0; font-size:14px; } dt { color:var(--muted); } dd { margin:0; word-break:break-word; }
-  .docs { display:grid; grid-template-columns:repeat(auto-fit,minmax(260px,1fr)); gap:12px; }
-  .doc { border:1px solid var(--line); border-radius:8px; padding:8px; } .doc img { width:100%; border-radius:6px; display:block; } .doc iframe { width:100%; height:360px; border:0; }
-  .agreement { white-space:pre-wrap; font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace; max-height:300px; overflow:auto; background:var(--code); padding:12px; border-radius:8px; }
-  .row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; } .hidden { display:none !important; }
-  .err { color:var(--bad); min-height:20px; }
-</style>
+<link rel="preload" href="/inter-variable.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="/portal.css">
 </head>
 <body>
-<header><div class="bar"><div class="identity"><a class="brand" href="https://kitani.ai" aria-label="Kitani home"><span class="brand-mark" aria-hidden="true"></span>kitani</a><span>Provider review</span></div><div class="row small"><span id="who" class="muted"></span><button id="logout" class="ghost hidden">Sign out</button></div></div></header>
-<main>
-  <div id="login" class="card hidden"><h1>Sign in</h1><p class="muted">Only Kitani's reviewer account can open this page. We'll email you a one-time sign-in link.</p>
-    <form id="login-form" class="row"><input id="login-email" type="email" autocomplete="email" placeholder="you@example.com" aria-label="Reviewer email"><button>Email me a link</button></form>
-    <p id="login-msg" class="small muted"></p><p id="login-err" class="err"></p></div>
-  <div id="app" class="hidden">
-    <div class="row" style="justify-content:space-between"><h1>Applications</h1>
-      <div class="row"><select id="filter" aria-label="Application status"><option value="">Open and decided</option><option value="pending_review">Under review</option><option value="awaiting_id">Waiting for ID</option><option value="approved">Approved</option><option value="rejected">Rejected</option><option value="withdrawn">Withdrawn</option></select>
-      <button class="ghost" id="show-audit">Audit log</button></div></div>
-    <div class="scroll"><table><thead><tr><th>Submitted</th><th>Status</th><th>Operator</th><th>Hotkey</th><th>Host</th><th>ZDR</th></tr></thead><tbody id="rows"></tbody></table></div>
-    <div id="detail" style="margin-top:20px"></div>
-    <div id="audit" class="hidden" style="margin-top:20px"></div>
+<header class="site-header"><div class="frame flex h-16 items-center gap-4">
+  <a class="brand" href="https://kitani.ai" aria-label="Kitani home"><svg viewBox="390 399 473 455" aria-hidden="true"><path d="M390 399H863V488L670 589H583L390 488Z"/><path d="M390 767 586 665H667L863 767V854H390Z"/></svg><span>kitani</span></a>
+  <span class="border-l border-line-strong pl-4 text-[13px] text-muted">Provider review</span>
+  <div class="ml-auto flex min-w-0 items-center gap-3 text-[13px]"><span id="who" class="truncate text-muted max-sm:hidden"></span><button id="logout" class="btn btn-secondary btn-sm hidden" type="button">Sign out</button></div>
+</div></header>
+<main class="frame pt-10 pb-24 sm:pt-14">
+  <div id="login" class="panel reveal mx-auto mt-10 hidden max-w-[420px]"><h1 class="text-2xl font-medium tracking-tight">Sign in</h1><p class="mt-2 text-sm text-muted">Only Kitani's reviewer account can open this page. We'll email you a one-time sign-in link.</p>
+    <form id="login-form" class="mt-6"><label class="label" for="login-email">Reviewer email</label><input id="login-email" class="input" type="email" required autocomplete="email" placeholder="you@example.com"><button class="btn btn-primary mt-4 h-10 w-full">Email me a link</button></form>
+    <p id="login-msg" class="mt-4 text-[13px] text-ink-2 empty:hidden" role="status"></p><p id="login-err" class="err-text empty:hidden" role="alert"></p></div>
+  <div id="app" class="reveal hidden">
+    <div class="flex flex-wrap items-center justify-between gap-4"><h1 class="text-[28px] leading-tight font-medium tracking-tight">Applications</h1>
+      <div class="flex flex-wrap items-center gap-2"><select id="filter" class="w-48" aria-label="Application status"><option value="">Open and decided</option><option value="pending_review">Under review</option><option value="awaiting_id">Waiting for ID</option><option value="approved">Approved</option><option value="rejected">Rejected</option><option value="withdrawn">Withdrawn</option></select>
+      <button class="btn btn-secondary h-10" id="show-audit" type="button" aria-expanded="false" aria-controls="audit">Audit log</button></div></div>
+    <div class="table-wrap mt-6"><table class="data"><thead><tr><th>Submitted</th><th>Status</th><th>Operator</th><th>Hotkey</th><th>Host</th><th>ZDR</th></tr></thead><tbody id="rows"></tbody></table></div>
+    <div id="detail" class="mt-8 scroll-mt-20"></div>
+    <div id="audit" class="reveal mt-10 hidden"></div>
   </div>
 </main>
+<dialog id="confirm" class="confirm" aria-labelledby="confirm-text">
+  <p id="confirm-text" class="text-[15px] font-medium"></p>
+  <form method="dialog" class="mt-6 flex justify-end gap-2"><button class="btn btn-secondary" value="cancel">Cancel</button><button id="confirm-ok" class="btn btn-primary" value="ok">Confirm</button></form>
+</dialog>
 <script>
 (() => {
   const $ = id => document.getElementById(id);
@@ -60,7 +44,19 @@
     return b;
   };
   const STATUS = { awaiting_id: 'warn', pending_review: 'warn', approved: 'ok', rejected: 'bad', withdrawn: 'muted' };
+  const LABEL = { awaiting_id: 'Waiting for ID', pending_review: 'Under review', approved: 'Approved', rejected: 'Rejected', withdrawn: 'Withdrawn', id_front: 'ID front', id_back: 'ID back', selfie: 'Selfie' };
+  const label = k => esc(LABEL[k] || k.replace('_', ' '));
+  const status = s => `<span class="status ${STATUS[s]}">${label(s)}</span>`;
   const urls = [];
+  // A native <dialog> gives the focus trap and Escape handling; resolves true only on Confirm.
+  const ask = (text, { label = 'Confirm', danger = false } = {}) => new Promise(resolve => {
+    const d = $('confirm'), ok = $('confirm-ok');
+    $('confirm-text').textContent = text; ok.textContent = label;
+    ok.classList.toggle('btn-danger', danger); ok.classList.toggle('btn-primary', !danger);
+    d.returnValue = 'cancel';
+    d.onclose = () => resolve(d.returnValue === 'ok');
+    d.showModal();
+  });
 
   function showLogin() {
     $('app').classList.add('hidden'); $('login').classList.remove('hidden');
@@ -91,65 +87,71 @@
 
   async function list() {
     const { applications } = await api('/api/admin/applications' + ($('filter').value ? '?status=' + $('filter').value : ''));
-    $('rows').innerHTML = applications.length ? applications.map(a => `<tr class="click" data-id="${a.id}"><td>${when(a.id_submitted_at || a.created_at)}</td>
-      <td class="${STATUS[a.status]}">${esc(a.status.replace('_', ' '))}</td><td>${esc(a.legal_name)}<div class="small muted">${esc(a.email)}</div></td>
-      <td><code>${esc(a.hotkey.slice(0, 8))}…${esc(a.hotkey.slice(-4))}</code></td><td>${esc(a.hosting_provider)}</td><td>${a.zdr_enabled ? '<span class="ok">on</span>' : '–'}</td></tr>`).join('')
-      : '<tr><td colspan="6" class="muted">Nothing here.</td></tr>';
-    document.querySelectorAll('tr.click').forEach(tr => tr.onclick = () => open(tr.dataset.id));
+    $('rows').innerHTML = applications.length ? applications.map(a => `<tr class="click" data-id="${a.id}" tabindex="0" aria-label="Open application from ${esc(a.legal_name)}"><td>${when(a.id_submitted_at || a.created_at)}</td>
+      <td>${status(a.status)}</td><td><span class="text-ink">${esc(a.legal_name)}</span><div class="text-xs text-muted">${esc(a.email)}</div></td>
+      <td class="font-mono text-xs">${esc(a.hotkey.slice(0, 8))}…${esc(a.hotkey.slice(-4))}</td><td>${esc(a.hosting_provider)}</td><td>${a.zdr_enabled ? '<span class="status ok">On</span>' : '–'}</td></tr>`).join('')
+      : '<tr><td colspan="6" class="muted">No applications with this status.</td></tr>';
+    document.querySelectorAll('tr.click').forEach(tr => {
+      tr.onclick = () => open(tr.dataset.id);
+      tr.onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); open(tr.dataset.id); } };
+    });
   }
 
   async function open(id) {
     urls.splice(0).forEach(u => URL.revokeObjectURL(u));
     const { application: a, documents } = await api('/api/admin/applications/' + id);
     const docs = await Promise.all(documents.map(async d => {
-      if (d.purged_at) return `<div class="doc"><b>${esc(d.kind)}</b><p class="muted small">Deleted ${when(d.purged_at)}</p></div>`;
+      if (d.purged_at) return `<div class="doc"><b>${label(d.kind)}</b><p class="mt-1 text-xs text-muted ">Deleted ${when(d.purged_at)}</p></div>`;
       const r = await fetch('/api/admin/documents/' + d.id, { headers: { 'x-kitani-admin': '1' } });
-      if (!r.ok) return `<div class="doc"><b>${esc(d.kind)}</b><p class="bad small">Could not open</p></div>`;
+      if (!r.ok) return `<div class="doc"><b>${label(d.kind)}</b><p class="mt-1 text-xs text-bad ">Could not open</p></div>`;
       const u = URL.createObjectURL(await r.blob()); urls.push(u);
-      return `<div class="doc"><b>${esc(d.kind.replace('_', ' '))}</b> <span class="small muted">${Math.round(d.bytes / 1024)} KB</span>
-        ${d.mime === 'application/pdf' ? `<iframe src="${u}" sandbox></iframe>` : `<a href="${u}" target="_blank" rel="noopener"><img src="${u}" alt="${esc(d.kind)}"></a>`}</div>`;
+      return `<div class="doc"><b>${label(d.kind)}</b> <span class="ml-1 text-xs text-muted">${Math.round(d.bytes / 1024)} KB</span>
+        ${d.mime === 'application/pdf' ? `<iframe src="${u}" sandbox title="${label(d.kind)}"></iframe>` : `<a href="${u}" target="_blank" rel="noopener"><img src="${u}" alt="${label(d.kind)}"></a>`}</div>`;
     }));
-    $('detail').innerHTML = `<div class="card">
-      <div class="row" style="justify-content:space-between"><h2 style="margin:0">${esc(a.legal_name)}</h2><span class="${STATUS[a.status]}">${esc(a.status.replace('_', ' '))}</span></div>
-      <dl style="margin-top:12px">
-        <dt>Hotkey</dt><dd><code>${esc(a.hotkey)}</code> <a class="small" href="https://subnet.kitani.ai/leaderboard" target="_blank" rel="noopener">leaderboard</a></dd>
+    const h = 'mt-10 mb-3 text-base font-medium';
+    $('detail').innerHTML = `<div class="panel reveal">
+      <div class="flex flex-wrap items-center justify-between gap-3"><h2 class="text-xl font-medium tracking-tight">${esc(a.legal_name)}</h2><span class="text-[13px]">${status(a.status)}</span></div>
+      <dl class="meta mt-6">
+        <dt>Hotkey</dt><dd><code>${esc(a.hotkey)}</code> <a class="ml-1" href="https://subnet.kitani.ai/leaderboard" target="_blank" rel="noopener">Leaderboard ↗</a></dd>
         <dt>Entity</dt><dd>${esc(a.entity)}</dd><dt>Registration no.</dt><dd>${esc(a.registration_number) || '–'}</dd>
         <dt>Address</dt><dd>${esc(a.address)}</dd><dt>Email</dt><dd><a href="mailto:${esc(a.email)}">${esc(a.email)}</a></dd>
         <dt>Host</dt><dd>${esc(a.hosting_provider)}</dd><dt>Models</dt><dd>${esc(a.models)}</dd>
         <dt>Signed by</dt><dd>${esc(a.signer_name)}, ${esc(a.signer_title)} · ${when(a.signed_at)} · IP ${esc(a.signed_ip)}</dd>
         <dt>Agreement</dt><dd>${esc(a.agreement_version)} · <code>${esc(a.agreement_sha256)}</code></dd>
-        <dt>Hotkey proof</dt><dd class="small"><code>${esc(a.hotkey_message)}</code><br><code>${esc(a.hotkey_signature)}</code></dd>
+        <dt>Hotkey proof</dt><dd class="grid gap-1.5"><code class="w-fit">${esc(a.hotkey_message)}</code><code class="w-fit">${esc(a.hotkey_signature)}</code></dd>
         <dt>ID type</dt><dd>${esc(a.id_document_type || '–')} · uploaded ${when(a.id_submitted_at)}</dd>
         ${a.reviewed_at ? `<dt>Reviewed</dt><dd>${when(a.reviewed_at)} by ${esc(a.reviewed_by)}${a.review_note ? ' · ' + esc(a.review_note) : ''}</dd>` : ''}
       </dl>
-      <h2>Identity documents</h2>
-      <p class="small muted">Check that the name matches the signatory, the photo matches the selfie, and the document is valid. Each view is logged.</p>
-      <div class="docs">${docs.join('') || '<p class="muted">None uploaded.</p>'}</div>
-      <h2>Signed agreement</h2><div class="agreement">${esc(a.agreement_text)}</div>
-      <h2>Decision</h2>
-      <textarea id="note" placeholder="Note (shown to the applicant if rejected)"></textarea>
-      <div class="row" style="margin-top:8px">
-        ${a.status === 'pending_review' ? '<button data-d="approve">Approve for ZDR</button>' : ''}
-        ${['pending_review', 'awaiting_id'].includes(a.status) ? '<button class="ghost" data-d="reject">Reject</button>' : ''}
-        ${a.status === 'approved' ? '<button class="danger" data-d="revoke">Revoke ZDR approval</button>' : ''}
-        ${documents.some(d => !d.purged_at) ? '<button class="ghost" id="purge">Delete ID documents now</button>' : ''}
-      </div><p class="err" id="d-err"></p></div>`;
+      <h3 class="${h}">Identity documents</h3>
+      <p class="mb-4 text-[13px] text-muted">Check that the name matches the signatory, the photo matches the selfie, and the document is valid. Each view is logged.</p>
+      <div class="docs">${docs.join('') || '<p class="text-sm text-muted">None uploaded.</p>'}</div>
+      <h3 class="${h}">Signed agreement</h3><div class="agreement-raw" tabindex="0" role="region" aria-label="Signed agreement">${esc(a.agreement_text)}</div>
+      <h3 class="${h}"><label for="note">Decision</label></h3>
+      <textarea id="note" class="input font-sans! text-sm!" placeholder="Note (shown to the applicant if rejected)"></textarea>
+      <div class="mt-4 flex flex-wrap gap-2">
+        ${a.status === 'pending_review' ? '<button class="btn btn-primary" data-d="approve" data-label="Approve for ZDR">Approve for ZDR</button>' : ''}
+        ${['pending_review', 'awaiting_id'].includes(a.status) ? '<button class="btn btn-secondary" data-d="reject" data-label="Reject">Reject</button>' : ''}
+        ${a.status === 'approved' ? '<button class="btn btn-danger" data-d="revoke" data-label="Revoke approval">Revoke ZDR approval</button>' : ''}
+        ${documents.some(d => !d.purged_at) ? '<button class="btn btn-secondary" id="purge">Delete ID documents now</button>' : ''}
+      </div><p class="err-text empty:hidden" id="d-err" role="alert"></p></div>`;
     document.querySelectorAll('[data-d]').forEach(b => b.onclick = async () => {
-      if (!confirm(`${b.dataset.d} ${a.legal_name} (${a.hotkey.slice(0, 8)}…)?`)) return;
+      const verb = { approve: 'Approve', reject: 'Reject', revoke: 'Revoke ZDR approval for' }[b.dataset.d];
+      if (!await ask(`${verb} ${a.legal_name} (${a.hotkey.slice(0, 8)}…)?`, { label: b.dataset.label, danger: b.dataset.d !== 'approve' })) return;
       try { await api(`/api/admin/applications/${id}/decision`, { method: 'POST', body: JSON.stringify({ decision: b.dataset.d, note: $('note').value }) }); await list(); open(id); }
       catch (e) { $('d-err').textContent = e.message; }
     });
     if ($('purge')) $('purge').onclick = async () => {
-      if (!confirm('Permanently delete this applicant\'s identity documents?')) return;
-      await api(`/api/admin/applications/${id}/purge`, { method: 'POST', body: '{}' }); open(id);
+      if (!await ask('Permanently delete this applicant\'s identity documents? This cannot be undone.', { label: 'Delete documents', danger: true })) return;
+      try { await api(`/api/admin/applications/${id}/purge`, { method: 'POST', body: '{}' }); open(id); }
+      catch (e) { $('d-err').textContent = e.message; }
     };
-    $('detail').scrollIntoView({ behavior: 'smooth' });
+    $('detail').scrollIntoView({ behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
   }
 
   $('show-audit').onclick = async () => {
     const { audit } = await api('/api/admin/audit');
-    $('audit').classList.toggle('hidden');
-    $('audit').innerHTML = `<h2>Audit log</h2><div class="scroll"><table><thead><tr><th>When</th><th>Who</th><th>Action</th><th>Detail</th><th>IP</th></tr></thead><tbody>${audit.map(x =>
+    $('show-audit').setAttribute('aria-expanded', $('audit').classList.toggle('hidden') ? 'false' : 'true');
+    $('audit').innerHTML = `<h2 class="mb-4 text-xl font-medium tracking-tight">Audit log</h2><div class="table-wrap" tabindex="0" role="region" aria-label="Audit log"><table class="data"><thead><tr><th>When</th><th>Who</th><th>Action</th><th>Detail</th><th>IP</th></tr></thead><tbody>${audit.map(x =>
       `<tr><td>${when(x.at)}</td><td>${esc(x.actor)}</td><td>${esc(x.action)}</td><td>${esc(x.detail)}</td><td>${esc(x.ip)}</td></tr>`).join('')}</tbody></table></div>`;
   };
 

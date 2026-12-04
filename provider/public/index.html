@@ -5,225 +5,198 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Kitani Providers</title>
 <meta name="description" content="Run a GPU for the Kitani API on Bittensor subnet 132: setup guide, your miner's status, and ZDR provider approval.">
-<style>
-  * { box-sizing:border-box; }
-  body { margin:0; background:var(--bg); color:var(--fg); font:16px/1.6 ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif; }
-  header { border-bottom:1px solid var(--line); position:sticky; top:0; background:var(--bg); z-index:5; }
-  .bar { max-width:920px; margin:0 auto; padding:12px 16px; display:flex; flex-wrap:wrap; gap:8px 20px; align-items:center; justify-content:space-between; }
-  .brand { font-weight:600; letter-spacing:-.01em; } .brand span { color:var(--muted); font-weight:400; }
-  nav { display:flex; flex-wrap:wrap; gap:4px; }
-  nav a { color:var(--muted); text-decoration:none; font-size:14px; padding:6px 10px; border-radius:6px; }
-  nav a.on, nav a:hover { color:var(--fg); background:var(--code); }
-  main { max-width:920px; margin:0 auto; padding:40px 16px 80px; }
-  h1 { font-size:30px; font-weight:600; letter-spacing:-.02em; margin:0 0 8px; }
-  h2 { font-size:20px; font-weight:600; margin:0 0 12px; letter-spacing:-.01em; }
-  h3 { font-size:16px; font-weight:600; margin:0 0 6px; }
-  p { margin:0 0 14px; } .muted { color:var(--muted); } .small { font-size:13px; }
-  a { color:inherit; }
-  code { font:13px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace; background:var(--code); padding:1px 5px; border-radius:4px; }
-  pre { font:13px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace; background:var(--code); padding:12px 14px; border-radius:8px; overflow-x:auto; margin:0 0 14px; white-space:pre; }
-  section.view { display:none; } section.view.on { display:block; }
-  .steps { counter-reset:s; list-style:none; padding:0; margin:24px 0 0; }
-  .steps > li { position:relative; padding:0 0 28px 44px; border-left:1px solid var(--line); margin-left:14px; }
-  .steps > li:last-child { border-left-color:transparent; }
-  .steps > li::before { counter-increment:s; content:counter(s); position:absolute; left:-15px; top:-2px; width:30px; height:30px; border-radius:50%; background:var(--accent); color:var(--accent-fg); display:grid; place-items:center; font-size:14px; font-weight:600; }
-  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(240px,1fr)); gap:12px; }
-  .card { border:1px solid var(--line); border-radius:10px; padding:16px; background:var(--card); }
-  a.card { text-decoration:none; display:block; } a.card:hover { border-color:var(--muted); }
-  .row { display:flex; gap:8px; flex-wrap:wrap; }
-  input, select, textarea { font:inherit; color:var(--fg); background:var(--card); border:1px solid var(--line); border-radius:8px; padding:9px 12px; width:100%; }
-  textarea { font:13px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace; min-height:70px; }
-  input:focus, select:focus, textarea:focus { outline:2px solid var(--muted); outline-offset:1px; }
-  label { display:block; font-size:14px; font-weight:500; margin:0 0 4px; }
-  .field { margin:0 0 14px; } .hint { font-size:12px; color:var(--muted); margin-top:4px; }
-  button { font:inherit; font-weight:500; border:0; border-radius:8px; padding:9px 16px; background:var(--accent); color:var(--accent-fg); cursor:pointer; white-space:nowrap; }
-  button.ghost { background:transparent; color:var(--fg); border:1px solid var(--line); }
-  button:disabled { opacity:.5; cursor:default; }
-  .two { display:grid; grid-template-columns:1fr 1fr; gap:0 14px; } @media (max-width:640px) { .two { grid-template-columns:1fr; } }
-  .stats { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:10px; margin:16px 0; }
-  .stat b { display:block; font-size:20px; font-weight:600; font-variant-numeric:tabular-nums; } .stat > span { font-size:12px; color:var(--muted); }
-  .pill { display:inline-block; font-size:12px; border:1px solid var(--line); border-radius:999px; padding:0 8px; color:var(--muted); margin:2px 4px 2px 0; }
-  .ok { color:var(--ok); } .bad { color:var(--bad); } .warn { color:var(--warn); }
-  .scroll { overflow-x:auto; border:1px solid var(--line); border-radius:8px; }
-  table { width:100%; border-collapse:collapse; font-size:14px; }
-  th, td { padding:8px 12px; text-align:left; border-bottom:1px solid var(--line); white-space:nowrap; }
-  th { font-size:12px; color:var(--muted); font-weight:500; text-transform:uppercase; letter-spacing:.04em; } tr:last-child td { border-bottom:0; }
-  .notice { border:1px solid var(--line); border-left:3px solid var(--warn); border-radius:8px; padding:12px 14px; margin:0 0 16px; font-size:14px; }
-  .notice.good { border-left-color:var(--ok); } .notice.err { border-left-color:var(--bad); }
-  .wizard { display:flex; gap:6px; margin:0 0 20px; flex-wrap:wrap; }
-  .wizard span { font-size:13px; padding:4px 10px; border-radius:999px; border:1px solid var(--line); color:var(--muted); }
-  .wizard span.on { color:var(--accent-fg); background:var(--accent); border-color:var(--accent); } .wizard span.done { color:var(--ok); }
-  .agreement { border:1px solid var(--line); border-radius:8px; padding:16px 20px; max-height:420px; overflow-y:auto; font-size:14px; background:var(--card); margin:0 0 12px; }
-  .agreement h1 { font-size:20px; } .agreement h2 { font-size:15px; margin:18px 0 6px; } .agreement p, .agreement li { margin:0 0 8px; }
-  .check { display:flex; gap:10px; align-items:flex-start; font-size:14px; margin:0 0 14px; } .check input { width:auto; margin-top:4px; }
-  .err-text { color:var(--bad); font-size:14px; min-height:20px; margin:6px 0; }
-  .hidden { display:none !important; }
-</style>
+<link rel="preload" href="/inter-variable.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="/portal.css">
 </head>
 <body>
-<header><div class="bar">
-  <div class="identity"><a class="brand" href="https://kitani.ai" aria-label="Kitani home"><span class="brand-mark" aria-hidden="true"></span>kitani</a><span>Providers</span></div>
-  <nav>
+<header class="site-header"><div class="frame relative flex h-16 items-center gap-4">
+  <a class="brand" href="https://kitani.ai" aria-label="Kitani home"><svg viewBox="390 399 473 455" aria-hidden="true"><path d="M390 399H863V488L670 589H583L390 488Z"/><path d="M390 767 586 665H667L863 767V854H390Z"/></svg><span>kitani</span></a>
+  <span class="border-l border-line-strong pl-4 text-[13px] text-muted">Providers</span>
+  <button id="nav-toggle" class="nav-toggle" type="button" aria-label="Open navigation" aria-expanded="false" aria-controls="site-nav">
+    <svg width="18" height="18" viewBox="0 0 18 18" fill="none" aria-hidden="true"><path d="M2.5 5.5h13M2.5 12.5h13" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg></button>
+  <nav id="site-nav" class="site-nav" aria-label="Primary">
     <a href="#start" data-view="start">Get started</a>
-    <a href="#account" data-view="account">Your account</a>
-    <a href="#zdr" data-view="zdr">Become a ZDR provider</a>
+    <a href="#account" data-view="account">Your miner</a>
+    <a href="#zdr" data-view="zdr">ZDR approval</a>
     <a href="#docs" data-view="docs">Docs</a>
   </nav>
 </div></header>
-<main>
+<main class="frame pt-14 pb-24 sm:pt-20">
 
 <!-- GET STARTED -->
 <section class="view" id="v-start">
-  <h1>Serve the Kitani API<br>from your GPU.</h1>
-  <p class="muted">Kitani's customer traffic is served by miners on Bittensor subnet 132. You run a model with vLLM and the Kitani miner connects it to our gateway. You earn emissions for the paid traffic you serve, your uptime and verification work. The miner only dials out, so you never open a port.</p>
-  <div class="entry-actions"><a href="#account">Find my miner</a><a href="#docs">Provider docs</a></div>
-  <div class="notice"><b>Most traffic is zero data retention (ZDR).</b> Without ZDR approval you're admitted and paid for uptime, but you only get the small share of open-tier traffic. Finish the setup, then <a href="#zdr">become a ZDR provider</a>.</div>
-  <ol class="steps">
+  <h1 class="display">Serve the Kitani API<br>from your GPU.</h1>
+  <p class="lede mt-7">Kitani's customer traffic is served by miners on Bittensor subnet 132. You run a model with vLLM and the Kitani miner connects it to our gateway. You earn emissions for the paid traffic you serve, your uptime and verification work. The miner only dials out, so you never open a port.</p>
+  <div class="mt-9 flex flex-wrap items-center gap-x-7 gap-y-4"><a class="btn btn-primary btn-lg" href="#account">Find my miner</a><a class="arrow-link" href="#docs">Provider docs <span aria-hidden="true">→</span></a></div>
+  <div class="notice mt-14 max-w-[820px]"><b>Most traffic is zero data retention (ZDR).</b> Without ZDR approval you're admitted and paid for uptime, but you only get the small share of open-tier traffic. Finish the setup, then <a href="#zdr">become a ZDR provider</a>.</div>
+  <ol class="steps mt-14">
     <li><h3>Check your hardware</h3>
-      <p class="muted">An NVIDIA Blackwell GPU for the NVFP4 models: RTX 5090, RTX PRO 6000 (any edition), B200 and similar. Python 3.12+, Linux, outbound internet.</p></li>
+      <div><p>An NVIDIA Blackwell GPU for the NVFP4 models: RTX 5090, RTX PRO 6000 (any edition), B200 and similar. Python 3.12+, Linux, outbound internet.</p></div></li>
     <li><h3>Register a hotkey on netuid 132</h3>
-<pre>pip install bittensor-cli
+      <div><pre>pip install bittensor-cli
 btcli wallet new_coldkey --wallet.name miner
 btcli wallet new_hotkey  --wallet.name miner --wallet.hotkey default
 btcli subnet register --netuid 132 --wallet.name miner --wallet.hotkey default</pre>
-      <p class="muted small">One hotkey per miner process. Each extra GPU or model needs its own hotkey.</p></li>
+      <p class="text-sm">One hotkey per miner process. Each extra GPU or model needs its own hotkey.</p></div></li>
     <li><h3>Serve the model with vLLM, using our config exactly</h3>
-<pre>pip install vllm==0.27.1 "transformers==5.15.0"
+      <div><pre>pip install vllm==0.27.1 "transformers==5.15.0"
 curl -LO https://raw.githubusercontent.com/kitani-inc/kitani-subnet-miner/main/configs/qwen3.8-27b-uncensored.yaml
 vllm serve --config qwen3.8-27b-uncensored.yaml</pre>
-      <p class="muted small">Use one GPU per vLLM process, keep request logging off, and don't change the model, revision, <code>hf-overrides</code> or chat-template settings. GLM and other models: see the <a href="https://github.com/kitani-inc/kitani-subnet-miner#3-serve-a-model-with-vllm" target="_blank" rel="noopener">model table</a>.</p></li>
+      <p class="text-sm">Use one GPU per vLLM process, keep request logging off, and don't change the model, revision, <code>hf-overrides</code> or chat-template settings. GLM and other models: see the <a href="https://github.com/kitani-inc/kitani-subnet-miner#3-serve-a-model-with-vllm" target="_blank" rel="noopener">model table</a>.</p></div></li>
     <li><h3>Install and run the miner</h3>
-<pre>pip install "kitani-miner @ git+https://github.com/kitani-inc/kitani-subnet-miner"
+      <div><pre>pip install "kitani-miner @ git+https://github.com/kitani-inc/kitani-subnet-miner"
 kitani-miner --tier open --wallet miner --hotkey default \
   --upstream http://127.0.0.1:8000 \
   --model qwen/qwen3.8-27b-uncensored=16</pre>
-      <p class="muted small">Within a minute the log shows <code>admitted</code>. If it says <code>deny</code>, check <a href="#account">your account</a> for the reason.</p></li>
-    <li><h3>Check your account</h3>
-      <p class="muted">Enter your hotkey under <a href="#account">Your account</a> to see whether it's registered, online, admitted, which checks passed, and your last weight.</p></li>
+      <p class="text-sm">Within a minute the log shows <code>admitted</code>. If it says <code>deny</code>, check <a href="#account">your miner</a> for the reason.</p></div></li>
+    <li><h3>Check your miner</h3>
+      <div><p>Connect a wallet or enter your hotkey under <a href="#account">Your miner</a> to see whether it's registered, online, admitted, which checks passed, and your last weight.</p></div></li>
     <li><h3>Become a ZDR provider</h3>
-      <p class="muted">Sign the ZDR Operator Agreement and verify your identity <a href="#zdr">here</a>. Once approved, the gateway routes ZDR traffic to your hotkey.</p></li>
+      <div><p>Sign the ZDR Operator Agreement and verify your identity <a href="#zdr">here</a>. Once approved, the gateway routes ZDR traffic to your hotkey.</p></div></li>
   </ol>
 </section>
 
 <!-- ACCOUNT -->
 <section class="view" id="v-account">
-  <div class="account-layout">
-    <div class="account-intro"><p class="subnet-id">Bittensor / SN132</p><h1>Miner console</h1>
-      <p>Check your miner’s connection, model checks and ZDR approval on Subnet 132.</p>
-      <a href="https://subnet.kitani.ai/leaderboard">Network leaderboard <span aria-hidden="true">↗</span></a>
+  <div class="grid items-start gap-x-20 gap-y-10 lg:grid-cols-[minmax(0,1fr)_minmax(0,440px)]">
+    <div>
+      <p class="text-[13px] text-muted">Bittensor · Subnet 132</p>
+      <h1 class="display mt-4">Your miner</h1>
+      <p class="lede mt-6 max-w-[36ch]">Check your miner’s connection, model checks and ZDR approval.</p>
+      <a class="arrow-link mt-7" href="https://subnet.kitani.ai/leaderboard" target="_blank" rel="noopener">Network leaderboard <span aria-hidden="true">↗</span></a>
     </div>
-    <div class="lookup-panel">
-      <fieldset class="lookup-method"><legend>Find your miner</legend>
+    <div class="panel">
+      <h2 id="lookup-title" class="text-base font-medium">Find your miner</h2>
+      <fieldset class="segmented mt-4" aria-labelledby="lookup-title">
         <label><input type="radio" name="lookup-mode" value="wallet" checked>Browser wallet</label>
         <label><input type="radio" name="lookup-mode" value="hotkey">Public hotkey</label>
       </fieldset>
-      <div id="wallet-method" class="lookup-body">
-      <label for="wallet-source">Wallet</label><select id="wallet-source"></select>
-      <button id="wallet-connect" type="button">Connect wallet</button>
-      <div id="wallet-accounts" class="hidden"><label for="wallet-account">Account</label><select id="wallet-account"></select></div>
-      <div id="wallet-miners" class="hidden"><label for="wallet-miner">Miner</label><select id="wallet-miner"></select><button id="wallet-view" type="button">View miner</button></div>
-      <p id="wallet-status" class="small muted" role="status"></p>
-      <p class="lookup-hint">Read-only access. No signature required.</p>
+      <div id="wallet-method" class="mt-5">
+        <label class="label" for="wallet-source">Wallet</label><select id="wallet-source"></select>
+        <div id="wallet-accounts" class="reveal mt-4 hidden"><label class="label" for="wallet-account">Account</label><select id="wallet-account"></select></div>
+        <div id="wallet-miners" class="reveal mt-4 hidden"><label class="label" for="wallet-miner">Miner</label><select id="wallet-miner"></select></div>
+        <button id="wallet-connect" class="btn btn-primary mt-5 h-10 w-full" type="button">Connect wallet</button>
+        <button id="wallet-view" class="btn btn-primary mt-5 hidden h-10 w-full" type="button">View miner</button>
+        <p id="wallet-status" class="mt-4 text-[13px] text-ink-2 empty:hidden" role="status"></p>
+        <p class="mt-4 text-center text-xs text-muted">Read-only access. No signature required.</p>
       </div>
-    <form id="acct-form" class="lookup-body hidden" autocomplete="off">
-      <label for="acct-hotkey">Miner hotkey</label><input id="acct-hotkey" required placeholder="5F…" spellcheck="false">
-      <button>Look up miner</button>
-    </form>
+      <form id="acct-form" class="mt-5 hidden" autocomplete="off">
+        <label class="label" for="acct-hotkey">Miner hotkey</label><input id="acct-hotkey" class="input font-mono text-[13px]" required placeholder="5F…" spellcheck="false">
+        <button class="btn btn-primary mt-5 h-10 w-full">Look up miner</button>
+        <p class="mt-4 text-center text-xs text-muted">The SS58 address your miner runs with.</p>
+      </form>
+      <div id="acct-err" class="err-text empty:hidden" role="alert"></div>
     </div>
   </div>
-  <div id="acct-err" class="err-text"></div>
-  <div id="acct" class="hidden"></div>
+  <div id="acct" class="reveal mt-14 hidden border-t border-line pt-10 scroll-mt-20"></div>
 </section>
 
 <!-- ZDR -->
 <section class="view" id="v-zdr">
-  <h1>Become a ZDR provider</h1>
-  <p class="muted">ZDR customers' requests only go to providers who have signed the ZDR Operator Agreement and verified their identity. It takes about 10 minutes. Kitani usually reviews within one business day.</p>
-  <div class="wizard" id="wiz"><span data-s="1">1 · Prove your hotkey</span><span data-s="2">2 · Your details</span><span data-s="3">3 · Sign the agreement</span><span data-s="4">4 · Verify your identity</span><span data-s="5">5 · Done</span></div>
+  <h1 class="title">Become a ZDR provider</h1>
+  <p class="lede mt-6">ZDR customers' requests only go to providers who have signed the ZDR Operator Agreement and verified their identity. It takes about 10 minutes. Kitani usually reviews within one business day.</p>
+  <div class="mt-12 grid items-start gap-x-16 gap-y-6 lg:grid-cols-[200px_minmax(0,720px)]">
+  <ol class="stepper scroll-mt-24 lg:sticky lg:top-24 lg:pt-2" id="wiz" aria-label="Application progress"><li data-s="1"><span class="num">1</span><span class="lbl">Prove your hotkey</span></li><li data-s="2"><span class="num">2</span><span class="lbl">Your details</span></li><li data-s="3"><span class="num">3</span><span class="lbl">Sign the agreement</span></li><li data-s="4"><span class="num">4</span><span class="lbl">Verify your identity</span></li><li data-s="5"><span class="num">5</span><span class="lbl">Done</span></li></ol>
+  <div class="min-w-0">
 
-  <div class="step" data-step="1">
-    <div class="field"><label for="z-hotkey">Hotkey to approve</label><input id="z-hotkey" placeholder="5F… hotkey address" spellcheck="false"><div class="hint">The hotkey your miner runs with. Apply once per hotkey.</div></div>
-    <button id="z-msg-btn" class="ghost">Get the message to sign</button>
-    <div id="z-sign" class="hidden" style="margin-top:16px">
-      <p>Sign this message with that hotkey, on the machine that has it, then paste the signature below. It expires in 30 minutes.</p>
+  <div class="step panel" data-step="1">
+    <div class="field"><label class="label" for="z-hotkey">Hotkey to approve</label><input id="z-hotkey" class="input font-mono text-[13px]" placeholder="5F… hotkey address" spellcheck="false"><div class="hint">The hotkey your miner runs with. Apply once per hotkey.</div></div>
+    <button id="z-msg-btn" class="btn btn-secondary" type="button">Get the message to sign</button>
+    <div id="z-sign" class="reveal mt-8 hidden border-t border-line pt-7">
+      <p class="text-sm text-ink-2">Sign this message with that hotkey, on the machine that has it, then paste the signature below. It expires in 30 minutes.</p>
       <pre id="z-msg"></pre>
-      <p class="small muted">With Python (bittensor installed):</p>
+      <p class="mt-5 text-[13px] text-muted">With Python (bittensor installed):</p>
       <pre id="z-py"></pre>
-      <p class="small muted">Or with btcli:</p>
+      <p class="mt-5 text-[13px] text-muted">Or with btcli:</p>
       <pre id="z-btcli"></pre>
-      <div class="field"><label for="z-sig">Signature (hex)</label><textarea id="z-sig" spellcheck="false" placeholder="0x…"></textarea></div>
-      <button id="z-1-next">Continue</button>
+      <div class="field mt-6"><label class="label" for="z-sig">Signature (hex)</label><textarea id="z-sig" class="input" spellcheck="false" placeholder="0x…"></textarea></div>
+      <button id="z-1-next" class="btn btn-primary" type="button">Continue</button>
     </div>
-    <div class="err-text" id="z-1-err"></div>
+    <div class="err-text empty:hidden" id="z-1-err" role="alert"></div>
   </div>
 
-  <div class="step hidden" data-step="2">
-    <p class="muted">These go into the agreement. An individual can use their own name and home address; "entity type" is then "individual" and the registration number can be blank.</p>
-    <div class="two">
-      <div class="field"><label for="f-legal_name">Legal name</label><input id="f-legal_name" autocomplete="organization"></div>
-      <div class="field"><label for="f-entity">Entity type and jurisdiction</label><input id="f-entity" placeholder="e.g. a limited company under the laws of Germany, or an individual"></div>
-      <div class="field"><label for="f-registration_number">Registration or tax number <span class="muted">(optional)</span></label><input id="f-registration_number"></div>
-      <div class="field"><label for="f-email">Email</label><input id="f-email" type="email" autocomplete="email"><div class="hint">We send review results and notices here.</div></div>
+  <div class="step panel hidden" data-step="2">
+    <p class="mb-6 text-sm text-muted">These go into the agreement. An individual can use their own name and home address; "entity type" is then "individual" and the registration number can be blank.</p>
+    <div class="grid gap-x-5 sm:grid-cols-2">
+      <div class="field"><label class="label" for="f-legal_name">Legal name</label><input id="f-legal_name" class="input" autocomplete="organization"></div>
+      <div class="field"><label class="label" for="f-entity">Entity type and jurisdiction</label><input id="f-entity" class="input" placeholder="e.g. a limited company under the laws of Germany"><div class="hint">Or “an individual”.</div></div>
+      <div class="field"><label class="label" for="f-registration_number">Registration or tax number <span class="font-normal text-muted">(optional)</span></label><input id="f-registration_number" class="input"></div>
+      <div class="field"><label class="label" for="f-email">Email</label><input id="f-email" class="input" type="email" autocomplete="email"><div class="hint">We send review results and notices here.</div></div>
+      <div class="field sm:col-span-2"><label class="label" for="f-address">Address</label><input id="f-address" class="input" autocomplete="street-address"></div>
+      <div class="field"><label class="label" for="f-hosting_provider">Hosting provider</label><input id="f-hosting_provider" class="input" placeholder="e.g. RunPod, Hetzner, own hardware"></div>
+      <div class="field"><label class="label" for="f-models">Models served</label><input id="f-models" class="input" placeholder="qwen/qwen3.8-27b-uncensored"></div>
+      <div class="field"><label class="label" for="f-signer_name">Your full name (signatory)</label><input id="f-signer_name" class="input" autocomplete="name"></div>
+      <div class="field"><label class="label" for="f-signer_title">Your title</label><input id="f-signer_title" class="input" placeholder="e.g. Director, or Individual"></div>
     </div>
-    <div class="field"><label for="f-address">Address</label><input id="f-address" autocomplete="street-address"></div>
-    <div class="two">
-      <div class="field"><label for="f-hosting_provider">Hosting provider</label><input id="f-hosting_provider" placeholder="e.g. RunPod, Hetzner, own hardware"></div>
-      <div class="field"><label for="f-models">Models served</label><input id="f-models" placeholder="qwen/qwen3.8-27b-uncensored"></div>
-      <div class="field"><label for="f-signer_name">Your full name (signatory)</label><input id="f-signer_name" autocomplete="name"></div>
-      <div class="field"><label for="f-signer_title">Your title</label><input id="f-signer_title" placeholder="e.g. Director, or Individual"></div>
-    </div>
-    <div class="row"><button class="ghost" data-back="1">Back</button><button id="z-2-next">Review the agreement</button></div>
-    <div class="err-text" id="z-2-err"></div>
+    <div class="mt-2 flex flex-wrap gap-2"><button class="btn btn-secondary" type="button" data-back="1">Back</button><button id="z-2-next" class="btn btn-primary" type="button">Review the agreement</button></div>
+    <div class="err-text empty:hidden" id="z-2-err" role="alert"></div>
   </div>
 
-  <div class="step hidden" data-step="3">
-    <p class="muted">Read the agreement. It's filled in with your details and is what you sign.</p>
-    <div class="agreement" id="z-agreement"></div>
-    <p class="small muted">Document fingerprint (SHA-256): <code id="z-hash"></code></p>
-    <div class="field"><label for="z-typed">Type your full name to sign</label><input id="z-typed" autocomplete="off"></div>
-    <label class="check"><input type="checkbox" id="z-accept"> <span>I have read the Zero Data Retention Operator Agreement, I am authorised to sign it for the Operator, and I agree that typing my name and clicking "Sign" is my electronic signature.</span></label>
-    <div class="row"><button class="ghost" data-back="2">Back</button><button id="z-3-next">Sign</button></div>
-    <div class="err-text" id="z-3-err"></div>
+  <div class="step panel hidden" data-step="3">
+    <p class="mb-5 text-sm text-muted">Read the agreement. It's filled in with your details and is what you sign.</p>
+    <div class="agreement" id="z-agreement" tabindex="0" role="region" aria-label="Agreement text"></div>
+    <p class="mt-3 text-xs text-muted">Document fingerprint (SHA-256): <code id="z-hash"></code></p>
+    <div class="field mt-6"><label class="label" for="z-typed">Type your full name to sign</label><input id="z-typed" class="input" autocomplete="off"></div>
+    <label class="flex cursor-pointer items-start gap-3 text-sm text-ink-2"><input type="checkbox" class="checkbox" id="z-accept"> <span>I have read the Zero Data Retention Operator Agreement, I am authorised to sign it for the Operator, and I agree that typing my name and clicking "Sign" is my electronic signature.</span></label>
+    <div class="mt-6 flex flex-wrap gap-2"><button class="btn btn-secondary" type="button" data-back="2">Back</button><button id="z-3-next" class="btn btn-primary" type="button">Sign</button></div>
+    <div class="err-text empty:hidden" id="z-3-err" role="alert"></div>
   </div>
 
-  <div class="step hidden" data-step="4">
+  <div class="step panel hidden" data-step="4">
     <div class="notice good">Agreement signed. Last step: verify your identity.</div>
-    <p class="muted">Upload a government photo ID and a photo of you holding it next to your face. Files are encrypted as soon as they arrive, only Kitani's reviewer can open them, every view is logged, and they're deleted 30 days after the review.</p>
-    <div class="field"><label for="d-type">Document type</label>
+    <p class="my-5 text-sm text-muted">Upload a government photo ID and a photo of you holding it next to your face. Files are encrypted as soon as they arrive, only Kitani's reviewer can open them, every view is logged, and they're deleted 30 days after the review.</p>
+    <div class="field"><label class="label" for="d-type">Document type</label>
       <select id="d-type"><option value="">Choose…</option><option value="passport">Passport</option><option value="drivers_license">Driver's licence</option><option value="national_id">National ID card</option></select></div>
-    <div class="two">
-      <div class="field"><label for="d-front">Front of the document</label><input type="file" id="d-front" accept="image/jpeg,image/png,application/pdf"><div class="hint">JPEG, PNG or PDF, up to 10 MB.</div></div>
-      <div class="field"><label for="d-back">Back <span class="muted">(licence or ID card)</span></label><input type="file" id="d-back" accept="image/jpeg,image/png,application/pdf"></div>
+    <div class="grid gap-x-5 sm:grid-cols-2">
+      <div class="field"><label class="label" for="d-front">Front of the document</label><input type="file" class="input" id="d-front" accept="image/jpeg,image/png,application/pdf"><div class="hint">JPEG, PNG or PDF, up to 10 MB.</div></div>
+      <div class="field"><label class="label" for="d-back">Back <span class="font-normal text-muted">(licence or ID card)</span></label><input type="file" class="input" id="d-back" accept="image/jpeg,image/png,application/pdf"></div>
     </div>
-    <div class="field"><label for="d-selfie">Photo of you holding the document</label><input type="file" id="d-selfie" accept="image/jpeg,image/png" capture="user"><div class="hint">Your face and the document's photo page must both be clearly visible.</div></div>
-    <button id="z-4-next">Submit for review</button>
-    <div class="err-text" id="z-4-err"></div>
+    <div class="field"><label class="label" for="d-selfie">Photo of you holding the document</label><input type="file" class="input" id="d-selfie" accept="image/jpeg,image/png" capture="user"><div class="hint">Your face and the document's photo page must both be clearly visible.</div></div>
+    <button id="z-4-next" class="btn btn-primary" type="button">Submit for review</button>
+    <div class="err-text empty:hidden" id="z-4-err" role="alert"></div>
   </div>
 
-  <div class="step hidden" data-step="5">
-    <div class="notice good"><b>Submitted.</b> Kitani reviews applications within one business day. You'll get an email, and the status shows under <a href="#account" id="z-done-acct">Your account</a>. Once approved, ZDR traffic starts on your next connection; no restart needed.</div>
+  <div class="step panel hidden" data-step="5">
+    <h2 class="text-xl font-medium tracking-tight">Application submitted</h2>
+    <p class="mt-3 text-sm text-ink-2">Kitani reviews applications within one business day. You'll get an email, and the status shows under <a href="#account" id="z-done-acct">Your miner</a>. Once approved, ZDR traffic starts on your next connection; no restart needed.</p>
   </div>
+  </div></div>
 </section>
 
 <!-- DOCS -->
 <section class="view" id="v-docs">
-  <h1>Docs</h1>
-  <div class="grid">
-    <a class="card" href="https://github.com/kitani-inc/kitani-subnet-miner" target="_blank" rel="noopener"><h3>Miner guide</h3><p class="muted small">Setup, models, configs, scoring, what gets you zeroed, troubleshooting.</p></a>
-    <a class="card" href="https://github.com/kitani-inc/kitani-subnet-miner/tree/main/configs" target="_blank" rel="noopener"><h3>vLLM configs</h3><p class="muted small">The exact config for each model. Use it unchanged.</p></a>
-    <a class="card" href="https://github.com/kitani-inc/kitani-subnet-miner#7-troubleshooting" target="_blank" rel="noopener"><h3>Troubleshooting</h3><p class="muted small">What each <code>deny</code> reason means and how to fix it.</p></a>
-    <a class="card" href="https://github.com/kitani-inc/kitani-subnet-validator" target="_blank" rel="noopener"><h3>Validator guide</h3><p class="muted small">Verify the signed epoch results and set weights.</p></a>
-    <a class="card" href="https://github.com/kitani-inc/kitani-subnet" target="_blank" rel="noopener"><h3>Gateway source</h3><p class="muted small">The protocol, model test and scoring, in the open.</p></a>
-    <a class="card" href="https://subnet.kitani.ai/leaderboard" target="_blank" rel="noopener"><h3>Leaderboard</h3><p class="muted small">Miners online, requests this epoch, last weights.</p></a>
+  <h1 class="title">Docs</h1>
+  <p class="lede mt-6">Guides and source for running a miner or validator on Subnet 132.</p>
+  <div class="cells mt-12">
+    <a href="https://github.com/kitani-inc/kitani-subnet-miner" target="_blank" rel="noopener"><h3 class="font-medium">Miner guide <span class="text-muted" aria-hidden="true">↗</span></h3><p class="mt-1.5 text-sm text-muted">Setup, models, configs, scoring, what gets you zeroed, troubleshooting.</p></a>
+    <a href="https://github.com/kitani-inc/kitani-subnet-miner/tree/main/configs" target="_blank" rel="noopener"><h3 class="font-medium">vLLM configs <span class="text-muted" aria-hidden="true">↗</span></h3><p class="mt-1.5 text-sm text-muted">The exact config for each model. Use it unchanged.</p></a>
+    <a href="https://github.com/kitani-inc/kitani-subnet-miner#7-troubleshooting" target="_blank" rel="noopener"><h3 class="font-medium">Troubleshooting <span class="text-muted" aria-hidden="true">↗</span></h3><p class="mt-1.5 text-sm text-muted">What each <code>deny</code> reason means and how to fix it.</p></a>
+    <a href="https://github.com/kitani-inc/kitani-subnet-validator" target="_blank" rel="noopener"><h3 class="font-medium">Validator guide <span class="text-muted" aria-hidden="true">↗</span></h3><p class="mt-1.5 text-sm text-muted">Verify the signed epoch results and set weights.</p></a>
+    <a href="https://github.com/kitani-inc/kitani-subnet" target="_blank" rel="noopener"><h3 class="font-medium">Gateway source <span class="text-muted" aria-hidden="true">↗</span></h3><p class="mt-1.5 text-sm text-muted">The protocol, model test and scoring, in the open.</p></a>
+    <a href="https://subnet.kitani.ai/leaderboard" target="_blank" rel="noopener"><h3 class="font-medium">Leaderboard <span class="text-muted" aria-hidden="true">↗</span></h3><p class="mt-1.5 text-sm text-muted">Miners online, requests this epoch, last weights.</p></a>
   </div>
-  <h2 style="margin-top:36px">How you're scored</h2>
-  <p class="muted">Every epoch (about 72 minutes) the gateway scores each miner: <b>65%</b> your share of paid traffic served, <b>30%</b> uptime, <b>5%</b> verification work. A failed re-check, a failed spot check or missing logprobs zero you for that epoch. A failed admission attempt doesn't; that model just isn't routed to you until it passes. Validators set the signed result on chain and emissions are paid to your hotkey each subnet step.</p>
-  <h2 style="margin-top:28px">Contact</h2>
-  <p class="muted">ZDR questions: <a href="mailto:zdrp@kitani.ai">zdrp@kitani.ai</a>. Legal notices: <a href="mailto:legal@kitani.ai">legal@kitani.ai</a>.</p>
+  <div class="mt-20 grid gap-x-16 gap-y-6 border-t border-line pt-12 md:grid-cols-[minmax(0,.7fr)_minmax(0,1.3fr)]">
+    <h2 class="text-2xl font-medium tracking-tight">How you're scored</h2>
+    <div>
+      <dl class="stats md:grid-cols-3">
+        <div><dt>Paid traffic served</dt><dd>65%</dd></div>
+        <div><dt>Uptime</dt><dd>30%</dd></div>
+        <div class="max-md:col-span-2"><dt>Verification work</dt><dd>5%</dd></div>
+      </dl>
+      <p class="mt-6 text-muted">The gateway scores each miner every epoch, about 72 minutes. A failed re-check, a failed spot check or missing logprobs zero you for that epoch. A failed admission attempt doesn't; that model just isn't routed to you until it passes. Validators set the signed result on chain and emissions are paid to your hotkey each subnet step.</p>
+    </div>
+  </div>
+  <div class="mt-12 grid gap-x-16 gap-y-4 border-t border-line pt-12 md:grid-cols-[minmax(0,.7fr)_minmax(0,1.3fr)]">
+    <h2 class="text-2xl font-medium tracking-tight">Contact</h2>
+    <p class="text-muted">ZDR questions: <a href="mailto:zdrp@kitani.ai">zdrp@kitani.ai</a>. Legal notices: <a href="mailto:legal@kitani.ai">legal@kitani.ai</a>.</p>
+  </div>
 </section>
 
 </main>
+<footer class="border-t border-line"><div class="frame flex flex-wrap items-center justify-between gap-x-8 gap-y-3 py-8 text-[13px] text-muted">
+  <span>Kitani, Inc.</span>
+  <nav class="flex flex-wrap gap-x-6 gap-y-2" aria-label="Footer"><a class="hover:text-ink" href="https://kitani.ai">kitani.ai</a><a class="hover:text-ink" href="https://subnet.kitani.ai/leaderboard">Leaderboard</a><a class="hover:text-ink" href="https://github.com/kitani-inc/kitani-subnet-miner">GitHub</a><a class="hover:text-ink" href="mailto:zdrp@kitani.ai">zdrp@kitani.ai</a></nav>
+</div></footer>
 <script>
 (() => {
   const $ = id => document.getElementById(id);
@@ -243,14 +216,39 @@ kitani-miner --tier open --wallet miner --hotkey default \
   function show() {
     const v = (location.hash.slice(1).split('?')[0]) || 'start';
     document.querySelectorAll('section.view').forEach(s => s.classList.toggle('on', s.id === 'v-' + v));
-    document.querySelectorAll('nav a').forEach(a => a.classList.toggle('on', a.dataset.view === v));
     if (!document.querySelector('section.view.on')) $('v-start').classList.add('on');
+    const current = document.querySelector('section.view.on').id.slice(2);
     const q = new URLSearchParams(location.hash.split('?')[1] || '');
     if (v === 'account' && q.get('hotkey') && $('acct-hotkey').value !== q.get('hotkey')) { $('acct-hotkey').value = q.get('hotkey'); lookup(); }
-    document.querySelectorAll('nav a').forEach(a => { if (a.classList.contains('on')) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current'); });
+    document.querySelectorAll('#site-nav a').forEach(a => { if (a.dataset.view === current) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current'); });
+    setNav(false);
     window.scrollTo(0, 0);
   }
   addEventListener('hashchange', show);
+  const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
+
+  // Mobile navigation
+  const navToggle = $('nav-toggle'), nav = $('site-nav');
+  function setNav(open) {
+    nav.toggleAttribute('data-open', open);
+    navToggle.setAttribute('aria-expanded', open);
+    navToggle.setAttribute('aria-label', open ? 'Close navigation' : 'Open navigation');
+  }
+  navToggle.onclick = () => setNav(!nav.hasAttribute('data-open'));
+  nav.onclick = e => { if (e.target.closest('a')) setNav(false); };
+  addEventListener('keydown', e => { if (e.key === 'Escape' && nav.hasAttribute('data-open')) { setNav(false); navToggle.focus(); } });
+
+  // Copy buttons on command blocks. The text is read on click, so blocks filled in later work too.
+  document.querySelectorAll('main pre').forEach(pre => {
+    const box = document.createElement('div'), bar = document.createElement('div'), copy = document.createElement('button');
+    box.className = 'code'; bar.className = 'code-bar'; copy.className = 'copy'; copy.type = 'button'; copy.textContent = 'Copy';
+    bar.append(pre.closest('.steps') ? 'Terminal' : '', copy);
+    pre.before(box); box.append(bar, pre);
+    copy.onclick = async () => {
+      try { await navigator.clipboard.writeText(pre.textContent); copy.textContent = 'Copied'; } catch { copy.textContent = 'Select and copy'; }
+      setTimeout(() => copy.textContent = 'Copy', 1600);
+    };
+  });
 
   // Account
   const ago = t => { if (!t) return '–'; const s = Math.round((Date.now() - new Date(t)) / 1000);
@@ -259,7 +257,7 @@ kitani-miner --tier open --wallet miner --hotkey default \
   const REASONS = { spread_mismatch: "token probabilities didn't match the reference (config, versions or hardware differ)", missing_logprobs: 'your server answered without logprobs',
     probe_failed: 'a test request failed or timed out', unknown_model: "not a model the subnet serves", verification_failed: 'model re-check failed' };
   const explain = r => { if (!r) return ''; const k = Object.keys(REASONS).find(k => r.startsWith(k)); return esc(r) + (k ? ` <span class="muted">— ${REASONS[k]}</span>` : ''); };
-  const STATUS = { awaiting_id: ['Signed, ID not uploaded yet', 'warn'], pending_review: ['Under review', 'warn'], approved: ['Approved', 'ok'], rejected: ['Not approved', 'bad'], withdrawn: ['Withdrawn', 'muted'] };
+  const STATUS = { awaiting_id: ['ID upload needed', 'warn'], pending_review: ['Under review', 'warn'], approved: ['Approved', 'ok'], rejected: ['Not approved', 'bad'], withdrawn: ['Withdrawn', 'muted'] };
   let lookupRevision = 0;
   async function lookup() {
     const revision = ++lookupRevision;
@@ -271,28 +269,31 @@ kitani-miner --tier open --wallet miner --hotkey default \
       history.replaceState(null, '', '#account?hotkey=' + encodeURIComponent(hk));
       const m = a.miner, app = a.zdr.application;
       const zdr = a.zdr.approved ? '<span class="ok">Approved</span>' : app ? `<span class="${STATUS[app.status][1]}">${STATUS[app.status][0]}</span>` : '<span class="muted">Not applied</span>';
-      let html = `<div class="card" style="margin-top:16px">
-        <div class="row" style="justify-content:space-between;align-items:baseline"><code style="background:none;padding:0">${esc(a.hotkey)}</code>
-        <a class="small" href="https://taostats.io/hotkey/${encodeURIComponent(a.hotkey)}" target="_blank" rel="noopener">taostats ↗</a></div>
-        <div class="stats">
-          <div class="stat"><b>${yes(a.registered)}</b><span>Registered on 132</span></div>
-          <div class="stat"><b>${m ? yes(m.online, 'Online', 'Offline') : '<span class="muted">Never seen</span>'}</b><span>Connected to gateway</span></div>
-          <div class="stat"><b>${m ? m.epoch_requests.toLocaleString() : 0}</b><span>Requests this epoch</span></div>
-          <div class="stat"><b>${m ? (m.last_weight * 100).toFixed(1) + '%' : '–'}</b><span>Weight, last epoch${a.epoch?.last_closed ? ' (' + a.epoch.last_closed + ')' : ''}</span></div>
-          <div class="stat"><b>${m && m.last_uptime !== null ? Math.round(m.last_uptime * 100) + '%' : '–'}</b><span>Uptime, last epoch</span></div>
-          <div class="stat"><b>${zdr}</b><span>ZDR</span></div>
-        </div>`;
-      if (m && m.models.length) html += `<p class="small">Admitted models: ${m.models.map(x => `<span class="pill">${esc(x)}</span>`).join('')} <span class="muted">· tier ${esc(m.tier)}${m.online_since ? ' · online since ' + ago(m.online_since) : ''}</span></p>`;
-      if (m && m.last_gated) html += `<div class="notice err">Last epoch this hotkey was <b>zeroed</b>: a re-check, spot check or logprobs check failed during it. See the checks below.</div>`;
-      if (a.registered === false) html += `<div class="notice err">This hotkey isn't registered on netuid 132. Register it first (Get started, step 2).</div>`;
-      if (!a.zdr.approved && !(app && ['pending_review', 'awaiting_id'].includes(app.status))) html += `<div class="notice">Not ZDR-approved, so this hotkey only gets open-tier traffic. <a href="#zdr" data-hk="${esc(a.hotkey)}" class="apply-link">Apply now</a>.</div>`;
-      if (app && app.status === 'rejected' && app.note) html += `<div class="notice err">Review note: ${esc(app.note)}</div>`;
-      html += `<h3 style="margin-top:8px">Model checks, last 24 hours</h3>
-        <p class="small muted">Liveness: ${a.liveness_24h.ok} of ${a.liveness_24h.total} passed. Failed re-checks and spot checks zero the epoch they happen in; failed admissions don't.</p>`;
-      html += a.checks.length ? `<div class="scroll"><table><thead><tr><th>When</th><th>Check</th><th>Model</th><th>Result</th><th>Reason</th></tr></thead><tbody>${a.checks.map(c =>
-        `<tr><td class="muted">${ago(c.at)}</td><td>${esc(c.kind)}</td><td>${esc((c.model || '').split('/').pop())}</td><td>${c.ok ? '<span class="ok">pass</span>' : `<span class="bad">fail</span>${c.gates_epoch ? ' <span class="pill">zeroes epoch</span>' : ''}`}</td><td>${c.ok ? '' : explain(c.reason)}</td></tr>`).join('')}</tbody></table></div>`
-        : '<p class="muted small">No model checks in the last 24 hours.</p>';
-      $('acct').innerHTML = html + '</div>'; $('acct').classList.remove('hidden');
+      const stat = (label, value) => `<div><dt>${label}</dt><dd>${value}</dd></div>`;
+      let html = `<div class="flex flex-wrap items-end justify-between gap-x-8 gap-y-3">
+        <div class="min-w-0"><h2 class="text-xs text-muted">Hotkey</h2><p class="mt-1.5 font-mono text-sm break-all">${esc(a.hotkey)}</p></div>
+        <a class="link text-[13px]" href="https://taostats.io/hotkey/${encodeURIComponent(a.hotkey)}" target="_blank" rel="noopener">View on taostats ↗</a></div>
+        <dl class="stats mt-6">
+          ${stat('Registered on SN132', yes(a.registered))}
+          ${stat('Connected to gateway', m ? yes(m.online, 'Online', 'Offline') : '<span class="muted">Never seen</span>')}
+          ${stat('ZDR', zdr)}
+          ${stat('Requests this epoch', m ? m.epoch_requests.toLocaleString() : 0)}
+          ${stat('Weight, last epoch' + (a.epoch?.last_closed ? ' (' + a.epoch.last_closed + ')' : ''), m ? (m.last_weight * 100).toFixed(1) + '%' : '–')}
+          ${stat('Uptime, last epoch', m && m.last_uptime !== null ? Math.round(m.last_uptime * 100) + '%' : '–')}
+        </dl>`;
+      if (m && m.models.length) html += `<div class="mt-5 flex flex-wrap items-center gap-2 text-[13px] text-muted"><span class="mr-1">Admitted models</span>${m.models.map(x => `<span class="badge">${esc(x)}</span>`).join('')}<span>· tier ${esc(m.tier)}${m.online_since ? ' · online since ' + ago(m.online_since) : ''}</span></div>`;
+      if (m && m.last_gated) html += `<div class="notice err mt-5">Last epoch this hotkey was <b>zeroed</b>: a re-check, spot check or logprobs check failed during it. See the checks below.</div>`;
+      if (a.registered === false) html += `<div class="notice err mt-5">This hotkey isn't registered on netuid 132. Register it first (<a href="#start">Get started</a>, step 2).</div>`;
+      if (!a.zdr.approved && !(app && ['pending_review', 'awaiting_id'].includes(app.status))) html += `<div class="notice mt-5">Not ZDR-approved, so this hotkey only gets open-tier traffic. <a href="#zdr" data-hk="${esc(a.hotkey)}" class="apply-link link">Apply now</a>.</div>`;
+      if (app && app.status === 'rejected' && app.note) html += `<div class="notice err mt-5">Review note: ${esc(app.note)}</div>`;
+      html += `<h3 class="mt-12 text-lg font-medium tracking-tight">Model checks, last 24 hours</h3>
+        <p class="mt-2 mb-5 max-w-[72ch] text-sm text-muted">Liveness: ${a.liveness_24h.ok} of ${a.liveness_24h.total} passed. Failed re-checks and spot checks zero the epoch they happen in; failed admissions don't.</p>`;
+      html += a.checks.length ? `<div class="table-wrap" tabindex="0" role="region" aria-label="Model checks"><table class="data"><thead><tr><th>When</th><th>Check</th><th>Model</th><th>Result</th><th>Reason</th></tr></thead><tbody>${a.checks.map(c =>
+        `<tr><td class="muted">${ago(c.at)}</td><td>${esc(c.kind)}</td><td>${esc((c.model || '').split('/').pop())}</td><td>${c.ok ? '<span class="status ok">Pass</span>' : `<span class="status bad">Fail</span>${c.gates_epoch ? ' <span class="badge ml-2">zeroes epoch</span>' : ''}`}</td><td class="min-w-72 whitespace-normal!">${c.ok ? '' : explain(c.reason)}</td></tr>`).join('')}</tbody></table></div>`
+        : '<p class="text-sm text-muted">No model checks in the last 24 hours.</p>';
+      const first = $('acct').classList.contains('hidden');
+      $('acct').innerHTML = html; $('acct').classList.remove('hidden');
+      if (first || $('acct').getBoundingClientRect().top > innerHeight - 120) $('acct').scrollIntoView({ behavior: reducedMotion.matches ? 'auto' : 'smooth', block: 'start' });
       document.querySelectorAll('.apply-link').forEach(l => l.onclick = () => { $('z-hotkey').value = l.dataset.hk; });
     } catch (e) { if (revision !== lookupRevision) return; $('acct-err').textContent = e.message; $('acct').classList.add('hidden'); }
   }
@@ -312,19 +313,25 @@ kitani-miner --tier open --wallet miner --hotkey default \
     const previous = source.value;
     const injected = window.injectedWeb3 || {};
     const ids = [...new Set([...Object.keys(injected), ...Object.keys(walletNames)])];
-    source.replaceChildren(...ids.map(id => new Option(walletNames[id] || id, id)));
-    if (ids.includes(previous)) source.value = previous;
+    source.replaceChildren(...ids.map(id => new Option((walletNames[id] || id) + (injected[id] ? '' : ' (not detected)'), id)));
+    // Keep the user's pick, but don't sit on an undetected wallet when another one is installed.
+    if (ids.includes(previous) && (injected[previous] || !Object.keys(injected).length)) source.value = previous;
+  }
+  // With miners listed, the panel's one primary action becomes "View miner".
+  function showMiners(on) {
+    $('wallet-miners').classList.toggle('hidden', !on);
+    $('wallet-view').classList.toggle('hidden', !on);
+    $('wallet-connect').classList.toggle('hidden', on);
   }
   function resetWallet() {
     walletRevision++;
     $('wallet-accounts').classList.add('hidden');
-    $('wallet-miners').classList.add('hidden');
+    showMiners(false);
     accounts.replaceChildren(); miners.replaceChildren();
     walletStatus.textContent = '';
     $('wallet-connect').disabled = false;
   }
   refreshWallets();
-  source.addEventListener('focus', refreshWallets);
   source.addEventListener('wallet-discovery', refreshWallets);
   source.onchange = resetWallet;
   $('wallet-connect').onclick = async () => {
@@ -345,6 +352,7 @@ kitani-miner --tier open --wallet miner --hotkey default \
       accounts.replaceChildren(new Option('Select an account', ''), ...usable.map(a =>
         new Option((a.name || 'Account') + ' · ' + a.address.slice(0, 8) + '…' + a.address.slice(-6), a.address)));
       $('wallet-accounts').classList.toggle('hidden', !usable.length);
+      if (usable.length) $('wallet-account-trigger')?.focus();
       walletStatus.textContent = usable.length ? '' : 'No Substrate accounts shared. Check account access in your extension.';
     } catch {
       if (revision === walletRevision) walletStatus.textContent = 'Wallet access was declined or unavailable. You can reconnect.';
@@ -354,7 +362,7 @@ kitani-miner --tier open --wallet miner --hotkey default \
   };
   accounts.onchange = async () => {
     const revision = ++walletRevision;
-    $('wallet-miners').classList.add('hidden');
+    showMiners(false);
     miners.replaceChildren();
     walletStatus.textContent = '';
     if (!accounts.value) return;
@@ -363,7 +371,7 @@ kitani-miner --tier open --wallet miner --hotkey default \
       const result = await api('/api/wallet?address=' + encodeURIComponent(accounts.value));
       if (revision !== walletRevision) return;
       miners.replaceChildren(...result.miners.map(m => new Option('UID ' + m.uid + ' · ' + m.hotkey, m.hotkey)));
-      $('wallet-miners').classList.toggle('hidden', !miners.length);
+      showMiners(miners.length > 0);
       walletStatus.textContent = miners.length ? '' : 'No miners are registered to this account on Subnet 132.';
     } catch (e) {
       if (revision === walletRevision) walletStatus.textContent = e.message;
@@ -379,7 +387,12 @@ kitani-miner --tier open --wallet miner --hotkey default \
   function step(n) {
     st.step = n; save();
     document.querySelectorAll('.step').forEach(s => s.classList.toggle('hidden', s.dataset.step != n));
-    document.querySelectorAll('#wiz span').forEach(s => { s.classList.toggle('on', s.dataset.s == n); s.classList.toggle('done', s.dataset.s < n); });
+    document.querySelectorAll('#wiz li').forEach(s => {
+      s.classList.toggle('on', s.dataset.s == n); s.classList.toggle('done', s.dataset.s < n);
+      if (s.dataset.s == n) s.setAttribute('aria-current', 'step'); else s.removeAttribute('aria-current');
+    });
+    // A shorter step must not leave the reader below its content.
+    if ($('wiz').getBoundingClientRect().top < 0) $('wiz').scrollIntoView({ behavior: reducedMotion.matches ? 'auto' : 'smooth' });
   }
   document.querySelectorAll('[data-back]').forEach(b => b.onclick = () => step(Number(b.dataset.back)));
   const FIELDS = ['legal_name', 'entity', 'registration_number', 'email', 'address', 'hosting_provider', 'models', 'signer_name', 'signer_title'];

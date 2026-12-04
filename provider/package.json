@@ -5,6 +5,7 @@
   "scripts": {
     "start": "bun run build:ui && bun src/server.ts",
     "test": "bun test",
+    "preview": "bun run build:ui && bun scripts/preview.ts",
     "build:ui": "bun build ./ui/controls.tsx --target=browser --minify --production --outfile=public/portal-ui.js && tailwindcss -i ./ui/portal.css -o ./public/portal.css --minify"
   },
   "dependencies": {

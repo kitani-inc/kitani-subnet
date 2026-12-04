@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "provider-preview",
+      "runtimeExecutable": "bun",
+      "runtimeArgs": ["provider/scripts/preview.ts"],
+      "port": 8193
+    }
+  ]
+}
