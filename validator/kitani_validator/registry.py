@@ -18,12 +18,18 @@ class Registry:
     def sync(self):
         meta = self.subtensor.subnets.metagraph(self.netuid)
         wallets: dict[str, dict[str, int]] = {}
-        for hot, cold, uid in zip(meta.hotkeys, meta.coldkeys, meta.uids, strict=True):
+        if hasattr(meta, "uids"):
+            miners = zip(meta.hotkeys, meta.coldkeys, meta.uids, strict=True)
+        else:
+            miners = ((n.hotkey, n.coldkey, n.uid) for n in meta.neurons)
+        uids = {}
+        for hot, cold, uid in miners:
+            uids[hot] = int(uid)
             for address in (hot, cold):
                 wallets.setdefault(address, {})[hot] = int(uid)
         self.wallet_miners = {address: [{"hotkey": h, "uid": u} for h, u in miners.items()]
                               for address, miners in wallets.items()}
-        self.uids = {hotkey: int(uid) for hotkey, uid in zip(meta.hotkeys, meta.uids, strict=True)}
+        self.uids = uids
         self.synced_at = time.time()
 
     def current_uids(self) -> dict[str, int]:

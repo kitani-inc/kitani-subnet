@@ -8,7 +8,8 @@ def test_uid_snapshot_handles_zero_reassignment_and_staleness():
     chain = Mock()
     chain.subnets.metagraph.side_effect = [
         SimpleNamespace(hotkeys=["first", "other"], coldkeys=["owner", "owner"], uids=[7, 0]),
-        SimpleNamespace(hotkeys=["replacement", "other"], coldkeys=["owner", "owner"], uids=[7, 0]),
+        SimpleNamespace(neurons=[SimpleNamespace(hotkey="replacement", coldkey="owner", uid=7),
+                                 SimpleNamespace(hotkey="other", coldkey="owner", uid=0)]),
     ]
     registry = Registry(chain, 132)
     registry.sync()
