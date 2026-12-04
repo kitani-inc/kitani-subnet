@@ -74,7 +74,7 @@ The image accepts only these keys. Use a dedicated hotkey for each machine.
 
 ## 4. What gets you scored, and what gets you zeroed
 
-- Score = 30% uptime + 65% share of paid traffic served + 5% verification work, every epoch (~72 min).
+- Score = 30% uptime + 65% share of paid traffic served + 5% verification work, every epoch (~72 min). One customer counts for at most 25% of an epoch's paid traffic.
 - Zero for the epoch: failing attestation, failing a token-spread probe, a spot check confirmed
   against the reference or by two independent verifiers, returning wrong results when acting as a
   verifier, or answering without the logprobs the gateway asked for (vLLM always returns them; do not

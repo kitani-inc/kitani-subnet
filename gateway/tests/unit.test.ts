@@ -119,6 +119,18 @@ test('a failed admission test does not gate the epoch; a failed re-check does', 
   expect(stats.A.gated).toBe(false);
   expect(stats.B.gated).toBe(true);
 });
+test('one customer counts for at most a quarter of the epoch revenue, scaled across the miners it used', () => {
+  const live = (h: string) => ({ hotkey: h, kind: 'liveness', ok: true });
+  const served = [{ hotkey: 'A', usd: 6, customer: 'whale' }, { hotkey: 'B', usd: 2, customer: 'whale' },
+    { hotkey: 'B', usd: 1, customer: 'k1' }, { hotkey: 'C', usd: 1, customer: 'k2' }];
+  const { stats } = computeWeights([live('A'), live('B'), live('C')], served, 'OWNER');
+  expect(stats.A.usd).toBeCloseTo(1.875);   // whale spent 8 of 10: counted as 2.5, split 6:2
+  expect(stats.B.usd).toBeCloseTo(1.625);
+  expect(stats.C.usd).toBeCloseTo(1);
+  const single = computeWeights([live('A'), live('B')], [{ hotkey: 'A', usd: 3, customer: 'only' }, { hotkey: 'B', usd: 1, customer: 'only' }], 'OWNER');
+  expect(single.weights.find(w => w.hotkey === 'A')!.weight).toBeGreaterThan(single.weights.find(w => w.hotkey === 'B')!.weight);
+});
+
 test('no qualifying miner burns to owner; served without liveness is gated', () => {
   expect(computeWeights([], [], 'OWNER').weights).toEqual([{ hotkey: 'OWNER', weight: 1 }]);
   expect(computeWeights([], [{ hotkey: 'X', usd: 5 }], 'OWNER').weights).toEqual([{ hotkey: 'OWNER', weight: 1 }]);

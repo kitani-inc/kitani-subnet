@@ -22,11 +22,14 @@ export interface EpochResult {
  * score = gate * (0.30 * uptime_share + 0.65 * served_share + 0.05 * verification_share)
  * gate is 0 if, in the epoch, the miner failed attestation, a model re-check (not the admission test), a confirmed spot check,
  * or was caught lying as a verifier; or never passed liveness.
- * Only settled, paid USD counts toward served. No qualifying miner: all weight to the owner hotkey.
+ * Only settled, paid USD counts toward served. No one customer (API key) counts for more than
+ * CUSTOMER_CAP of the epoch's paid USD: a heavy customer, or a miner paying for its own traffic, is scaled
+ * down across the miners it used. No qualifying miner: all weight to the owner hotkey.
  */
+export const CUSTOMER_CAP = 0.25;
 export function computeWeights(
   checks: { hotkey: string; kind: string; ok: boolean }[],
-  served: { hotkey: string; usd: number }[],
+  served: { hotkey: string; usd: number; customer?: string }[],
   ownerHotkey: string,
   verifications: { hotkey: string; n: number }[] = [],
 ) {
@@ -38,7 +41,13 @@ export function computeWeights(
     if (c.kind !== 'liveness' && c.kind !== 'admission' && !c.ok) stats[c.hotkey].gated = true;
     if (c.kind === 'liveness') { const v = live.get(c.hotkey) ?? [0, 0]; v[1]++; if (c.ok) v[0]++; live.set(c.hotkey, v); }
   }
-  for (const s of served) { stats[s.hotkey] ??= { uptime: 0, usd: 0, gated: false }; stats[s.hotkey].usd += s.usd; }
+  const paid = served.reduce((a, s) => a + s.usd, 0), byCustomer = new Map<string, number>();
+  for (const s of served) if (s.customer) byCustomer.set(s.customer, (byCustomer.get(s.customer) ?? 0) + s.usd);
+  for (const s of served) {
+    stats[s.hotkey] ??= { uptime: 0, usd: 0, gated: false };
+    const spent = s.customer ? byCustomer.get(s.customer)! : 0;
+    stats[s.hotkey].usd += spent > CUSTOMER_CAP * paid ? s.usd * CUSTOMER_CAP * paid / spent : s.usd;
+  }
   const work = new Map(verifications.map(v => [v.hotkey, v.n]));
   for (const [h, [ok, n]] of live) stats[h].uptime = n ? ok / n : 0;
   for (const s of Object.values(stats)) if (s.uptime === 0) s.gated = true;
@@ -97,9 +106,9 @@ export class Epochs {
     const checks = await this.sql`SELECT hotkey,CASE WHEN detail LIKE 'admission:%' THEN 'admission' ELSE kind END AS kind,ok
       FROM subnet_checks WHERE epoch=${epoch}`;
     // Paid USD per miner = api2's final charge for each job it served; unsettled or failed jobs count 0.
-    const served = (await this.sql`SELECT s.hotkey,COALESCE(SUM(j.charged_cost_usd),0)::float8 AS usd FROM subnet_served s
-      LEFT JOIN jobs j ON j.id=s.job_id AND j.status='completed' WHERE s.epoch=${epoch} GROUP BY s.hotkey`)
-      .map((r: any) => ({ hotkey: r.hotkey, usd: Number(r.usd) }));
+    const served = (await this.sql`SELECT s.hotkey,j.api_key_id AS customer,COALESCE(SUM(j.charged_cost_usd),0)::float8 AS usd FROM subnet_served s
+      LEFT JOIN jobs j ON j.id=s.job_id AND j.status='completed' WHERE s.epoch=${epoch} GROUP BY s.hotkey,j.api_key_id`)
+      .map((r: any) => ({ hotkey: r.hotkey, usd: Number(r.usd), customer: r.customer ?? undefined }));
     const work = (await this.sql`SELECT hotkey,COUNT(*)::int AS n FROM subnet_verifications WHERE epoch=${epoch} GROUP BY hotkey`)
       .map((r: any) => ({ hotkey: r.hotkey, n: Number(r.n) }));
     const { weights, stats } = computeWeights(checks as any, served, this.ownerHotkey, work);
