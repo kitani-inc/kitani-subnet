@@ -9,7 +9,7 @@ const json = (body: unknown, status = 200) => Response.json(body, { status, head
 const ago = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString();
 const MODEL = 'qwen/qwen3.8-27b-uncensored';
 const HOTKEYS = ['5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty', '5DAAnrj7VHTznn2AWBemMuyBwZWs6FNFjdyVXUeYum3PTXFy'];
-const TYPES: Record<string, string> = { html: 'text/html; charset=utf-8', js: 'text/javascript', css: 'text/css', woff2: 'font/woff2' };
+const TYPES: Record<string, string> = { html: 'text/html; charset=utf-8', js: 'text/javascript', css: 'text/css', woff2: 'font/woff2', svg: 'image/svg+xml' };
 
 const applications = [
   { id: 'a1', status: 'pending_review', legal_name: 'Example GmbH', email: 'ops@example.com', hotkey: HOTKEYS[0], hosting_provider: 'RunPod', zdr_enabled: false, created_at: ago(300), id_submitted_at: ago(240) },
@@ -39,7 +39,7 @@ function account(hotkey: string) {
 let signedIn = false;
 Bun.serve({ port: Number(process.env.PORT ?? 8193), async fetch(r) {
   const url = new URL(r.url), p = url.pathname, m = r.method;
-  const file = p === '/' ? 'index.html' : p === '/admin' ? 'admin.html' : /^\/[\w.-]+\.(js|css|woff2)$/.test(p) ? p.slice(1) : null;
+  const file = p === '/' ? 'index.html' : p === '/admin' ? 'admin.html' : /^\/[\w.-]+\.(js|css|woff2|svg)$/.test(p) ? p.slice(1) : null;
   if (m === 'GET' && file) return new Response(Bun.file(join(publicDir, file)), { headers: { 'content-type': TYPES[file.split('.').pop()!], 'cache-control': 'no-cache',
     'content-security-policy': "default-src 'self'; img-src 'self' blob: data:; frame-src 'self' blob:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'" } });
   if (p === '/api/config') return json({ agreement_version: 'v2', email_login: true });

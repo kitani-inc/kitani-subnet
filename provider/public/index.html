@@ -1,6 +1,7 @@
 <!doctype html>
 <html lang="en">
 <head>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Kitani Providers</title>
@@ -309,13 +310,21 @@ kitani-miner --tier open --wallet miner --hotkey default \
   const source = $('wallet-source'), accounts = $('wallet-account'), miners = $('wallet-miner');
   const walletStatus = $('wallet-status');
   let walletRevision = 0;
+  let walletListKey;
   function refreshWallets() {
     const previous = source.value;
-    const injected = window.injectedWeb3 || {};
-    const ids = [...new Set([...Object.keys(injected), ...Object.keys(walletNames)])];
-    source.replaceChildren(...ids.map(id => new Option((walletNames[id] || id) + (injected[id] ? '' : ' (not detected)'), id)));
-    // Keep the user's pick, but don't sit on an undetected wallet when another one is installed.
-    if (ids.includes(previous) && (injected[previous] || !Object.keys(injected).length)) source.value = previous;
+    const detected = Object.entries(window.injectedWeb3 || {})
+      .filter(([, wallet]) => typeof wallet?.enable === 'function')
+      .map(([id]) => id);
+    const key = JSON.stringify(detected);
+    if (key === walletListKey) return;
+    walletListKey = key;
+    const ids = [...new Set([...detected, ...Object.keys(walletNames)])];
+    const options = ids.map(id => new Option((walletNames[id] || id) + (detected.includes(id) ? '' : ' (not detected)'), id));
+    if (!detected.length) options.unshift(new Option('No wallet detected', ''));
+    source.replaceChildren(...options);
+    source.value = detected.includes(previous) ? previous : (detected[0] || '');
+    if (previous !== source.value) resetWallet();
   }
   // With miners listed, the panel's one primary action becomes "View miner".
   function showMiners(on) {
@@ -332,10 +341,17 @@ kitani-miner --tier open --wallet miner --hotkey default \
     $('wallet-connect').disabled = false;
   }
   refreshWallets();
+  // Extensions can inject after the account view has already rendered.
+  window.addEventListener('focus', refreshWallets);
+  window.addEventListener('hashchange', refreshWallets);
+  window.setInterval(() => {
+    if (!document.hidden && source.closest('section')?.getClientRects().length) refreshWallets();
+  }, 800);
   source.addEventListener('wallet-discovery', refreshWallets);
   source.onchange = resetWallet;
   $('wallet-connect').onclick = async () => {
     resetWallet();
+    refreshWallets();
     const revision = walletRevision;
     const extension = window.injectedWeb3?.[source.value];
     if (!extension) {
