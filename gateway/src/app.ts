@@ -205,7 +205,8 @@ export async function chat(deps: AppDeps, request: Request, zdr=false): Promise<
     // ZDR conversations are never retained for or replayed to spot verifiers/reference workers.
     deps.metrics?.inc('kitani_subnet_completion_tokens_total', { tier }, completion);
     const cached = zdr ? 0 : Math.min(minerCached, inputTokens);
-    deps.metrics?.inc('kitani_subnet_cached_tokens_total', { tier }, cached);
+    deps.metrics?.inc('kitani_subnet_cached_tokens_total', { tier, model: body.model }, cached);
+    deps.metrics?.inc('kitani_subnet_prompt_tokens_total', { tier, model: body.model }, inputTokens);
     return { prompt_tokens: inputTokens, completion_tokens: completion, total_tokens: inputTokens + completion, prompt_tokens_details: { cached_tokens: cached } };
   })();
   const chunks = async function* () {
