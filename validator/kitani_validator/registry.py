@@ -13,6 +13,7 @@ class Registry:
         self.subtensor, self.netuid = subtensor, netuid
         self.uids: dict[str, int] = {}
         self.wallet_miners: dict[str, list[dict]] = {}
+        self.snapshot = None
         self.synced_at = 0.0
 
     def sync(self):
@@ -31,6 +32,8 @@ class Registry:
                               for address, miners in wallets.items()}
         self.uids = uids
         self.synced_at = time.time()
+        block = getattr(meta, "block", None)
+        self.snapshot = {"uids": uids, "block": int(block) if block is not None else None, "synced_at": self.synced_at}
 
     def current_uids(self) -> dict[str, int]:
         return self.uids if time.time() - self.synced_at < 600 else {}
@@ -49,6 +52,8 @@ def handler(registry: Registry):
                 if time.time() - registry.synced_at >= 600:
                     self.send_error(503); return
                 body = {"miners": registry.wallet_miners.get(self.path.rsplit("/", 1)[1], [])}
+            elif self.path == "/v1/registry-snapshot":
+                body = registry.snapshot
             elif self.path == "/v1/uids":
                 body = registry.current_uids()
             elif self.path == "/health":

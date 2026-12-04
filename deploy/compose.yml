@@ -6,6 +6,7 @@ services:
     image: kitani-subnet-gateway:${TAG:-latest}
     restart: unless-stopped
     environment:
+      KITANI_SUPPORT_GATEWAY_TOKEN: ${KITANI_SUPPORT_GATEWAY_TOKEN:-}
       KITANI_SUBNET_PRODUCTION: "1"
       KITANI_SUBNET_NETUID: ${NETUID:?set NETUID}
       KITANI_SUBNET_OWNER_HOTKEY: ${OWNER_HOTKEY:?set OWNER_HOTKEY}

@@ -17,6 +17,8 @@ const MAX_OUTPUT = 32_768;
 const DEFAULT_OUTPUT = 4_096;
 
 export interface AppDeps {
+  supportToken?: string;
+  supportWindow?: { since: string; zdrPicks: number; overflow:boolean; pairs:Map<string,{eligible:number;picked:number;served:number}> };
   zdrPolicy?: ZdrPolicy;
   minerUids?: () => Promise<Record<string, number>>;
   context: ContextLimits; hub: Hub; epochs: Epochs; spot?: SpotChecker;
@@ -150,6 +152,17 @@ export async function chat(deps: AppDeps, request: Request, zdr=false): Promise<
   const tiers = tiersFor(request, zdr?'open':deps.defaultTier);
   // `X-Kitani-Routing: ttft` (api2's ttft-first mode): prefer the miner with the lowest measured time to first token.
   const fastest = request.headers.get('x-kitani-routing')?.trim().toLowerCase() === 'ttft';
+  const window = zdr ? deps.supportWindow : undefined;
+  const count = (hotkey:string,field:'eligible'|'picked'|'served') => {
+    if (!window) return;
+    const key=hotkey+'|'+body.model;
+    let row=window.pairs.get(key);
+    if (!row) {
+      if(window.pairs.size>=4096){window.overflow=true;return;}
+      row={eligible:0,picked:0,served:0};window.pairs.set(key,row);
+    }
+    row[field]++;
+  };
   const pick = async (exclude?: ReadonlySet<string>) => {
     let allowed: Set<string>|undefined;
     if(zdr){
@@ -159,7 +172,7 @@ export async function chat(deps: AppDeps, request: Request, zdr=false): Promise<
       catch {throw unavailable('ZDR approvals are unavailable.');}
       for(const hotkey of deps.hub.hotkeys())if(deps.hub.teeVerified(hotkey))allowed.add(hotkey);
     }
-    return deps.hub.pick(body.model,tiers,exclude,allowed,affinityKey(body),fastest);
+    return deps.hub.pick(body.model,tiers,exclude,allowed,affinityKey(body),fastest,window && !exclude ? hot=>count(hot,'eligible') : undefined);
   };
   if (!deps.hub.models(tiers).includes(body.model)) throw unavailable(`No subnet miner serves ${body.model}.`);
   if (Number(body.n ?? 1) !== 1) throw new ApiError(422, 'n must be 1.');
@@ -174,7 +187,9 @@ export async function chat(deps: AppDeps, request: Request, zdr=false): Promise<
   const reservedInput = Number.isSafeInteger(reservedHeader) && reservedHeader > 0 ? reservedHeader : estimatePrompt(body);
   try { maxOutput = await deps.context.checkContext(body.model, inputTokens, maxOutput, explicit); }
   catch { throw unavailable('Request does not fit the subnet context window.'); }
+  if (zdr && deps.supportWindow) deps.supportWindow.zdrPicks++;
   const picked = await pick();
+  if (picked) count(picked,'picked');
   if (!picked) throw unavailable(zdr?'No approved ZDR subnet miner is free.':'No subnet miner is free.');
 
   const wantLogprobs = body.logprobs === true ? Math.min(Math.max(Number(body.top_logprobs ?? 0), 0), 20) : null;
@@ -203,6 +218,7 @@ export async function chat(deps: AppDeps, request: Request, zdr=false): Promise<
     }
   }
   if (!served || !hotkey) throw unavailable('Subnet miners did not respond.');
+  count(hotkey,'served');
   const minerHotkey = hotkey;
   deps.metrics?.observe('kitani_subnet_ttft_seconds', (performance.now() - started) / 1000, { tier });
 
@@ -330,6 +346,8 @@ export function leaderboard(deps: AppDeps) {
 
 /** Bun server: HTTP API plus the miner websocket. */
 export function serve(deps: AppDeps, port: number) {
+  if (deps.supportToken && (deps.supportToken.length<32 || [deps.internalKey,deps.metricsToken].includes(deps.supportToken))) throw Error("Invalid support-only credential");
+  if (deps.supportToken) deps.supportWindow = {since:new Date().toISOString(), zdrPicks:0,overflow:false,pairs:new Map()};
   const sockets = new WeakMap<ServerWebSocket<{ ip: string }>, Socket>();
   const adapt = (ws: ServerWebSocket<{ ip: string }>) => {
     let s = sockets.get(ws);
@@ -347,6 +365,16 @@ export function serve(deps: AppDeps, port: number) {
           return new Response('Expected websocket', { status: 426 });
         }
         if (url.pathname === '/health') return Response.json({ ok: !deps.draining, miners: deps.hub.hotkeys().length }, { status: deps.draining ? 503 : 200 });
+        if (url.pathname === '/support/miner' && request.method === 'GET') {
+          const token = request.headers.get('authorization')?.match(/^Bearer (.+)$/)?.[1];
+          if (!deps.supportToken || !token || !sameKey(token,deps.supportToken)) return new Response(null,{status:404});
+          const hotkey=url.searchParams.get('hotkey') ?? '';
+          if (!/^[1-9A-HJ-NP-Za-km-z]{48}$/.test(hotkey)) return new Response(null,{status:400});
+          return Response.json({observed_at:new Date().toISOString(),draining:!!deps.draining,
+            flag:deps.zdrPolicy?(await deps.zdrPolicy.approvedHotkeys()).has(hotkey):null,miner:deps.hub.supportState(hotkey),window:deps.supportWindow && {since:deps.supportWindow.since,zdrPicks:deps.supportWindow.zdrPicks,
+              pair:deps.supportWindow.pairs.get(hotkey+'|'+url.searchParams.get('model')) ??
+                (deps.supportWindow.overflow?null:{eligible:0,picked:0,served:0})}},{headers:{'cache-control':'no-store'}});
+        }
         if (url.pathname === '/metrics' && request.method === 'GET') {
           if (!deps.metrics || !deps.metricsToken || request.headers.get('authorization') !== `Bearer ${deps.metricsToken}`)
             return new Response('Not found', { status: 404 });

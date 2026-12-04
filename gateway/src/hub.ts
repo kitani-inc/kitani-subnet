@@ -307,12 +307,12 @@ export class Hub {
     return v && this.now() - v.at < TTFT_TTL_MS ? v.ms : undefined;
   }
 
-  pick(model: string, tiers: ReadonlySet<Tier> = PRIVATE, exclude?: ReadonlySet<string>, allowed?: ReadonlySet<string>, key?: string, fastest = false): string | null {
+  pick(model: string, tiers: ReadonlySet<Tier> = PRIVATE, exclude?: ReadonlySet<string>, allowed?: ReadonlySet<string>, key?: string, fastest = false, onEligible?: (hotkey:string)=>void): string | null {
     const free: [string, number][] = [];
     for (const s of this.byHotkey.values()) {
       const m = s.models.get(model);
       if (s.state !== 'serving' || !m?.verified || m.holding || !tiers.has(s.tier) || exclude?.has(s.hello!.hotkey) || (allowed && !allowed.has(s.hello!.hotkey))) continue;
-      if (m.max > m.active) free.push([s.hello!.hotkey, m.max - m.active]);
+      if (m.max > m.active) { free.push([s.hello!.hotkey, m.max - m.active]); onEligible?.(s.hello!.hotkey); }
     }
     if (key) {
       // Same conversation, same miner, while it is eligible and has a free slot; otherwise re-pick below.
@@ -359,6 +359,13 @@ export class Hub {
   }
 
   /** Public view of connected miners for the leaderboard: no IPs, no internal state. */
+  supportState(hotkey: string) {
+    const s=this.byHotkey.get(hotkey);
+    if (!s) return null;
+    return {serving:s.state==='serving',tier:s.tier,tee:this.teeVerified(hotkey),
+      models:[...s.models].map(([id,m])=>({id,verified:m.verified,holding:!!m.holding,max:m.max,active:m.active,normalized_ttft_ms:this.ttftOf(hotkey,id)??null}))};
+  }
+
   miners() {
     return [...this.byHotkey.values()].filter(s => s.state === 'serving').map(s => ({
       hotkey: s.hello!.hotkey, tier: s.tier, since: s.servingSince ?? null,

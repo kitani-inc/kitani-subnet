@@ -92,7 +92,7 @@ const minerUids = registryDisabled ? undefined : async () => {
   return await response.json() as Record<string, number>;
 };
 const deps = { minerUids, zdrPolicy: new DatabaseZdrPolicy(sql), context, hub, epochs, spot, tokenizers, metrics, metricsToken: config.metricsToken, draining: false, trustProxy: config.trustProxy, defaultTier: config.defaultTier,
-  limits: { handshakes: new RateLimiter(30, 30) }, internalKey: config.internalKey };
+  limits: { handshakes: new RateLimiter(30, 30) }, supportToken:process.env.KITANI_SUPPORT_GATEWAY_TOKEN, internalKey: config.internalKey };
 const server = serve(deps, config.port);
 
 // Graceful shutdown: stop new work, let in-flight streams finish (up to 60s), then move miners off.
