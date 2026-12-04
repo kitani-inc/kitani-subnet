@@ -161,8 +161,27 @@ export function scoreFingerprint(fp: Fingerprint, observed: Map<string, Position
  */
 export function minerRequest(body: Record<string, unknown>, maxTokens: number, topLogprobs = 5) {
   // Only what generation needs: nothing that identifies the customer (user, metadata, ...) reaches a miner.
-  const kept = Object.fromEntries(GENERATION_FIELDS.filter(k => body[k] !== undefined).map(k => [k, body[k]]));
+  const kept: Record<string, unknown> = Object.fromEntries(GENERATION_FIELDS.filter(k => body[k] !== undefined).map(k => [k, body[k]]));
+  if ('reasoning_effort' in kept) {
+    const effort = minerEffort(kept.reasoning_effort);
+    if (effort === undefined) delete kept.reasoning_effort; else kept.reasoning_effort = effort;
+  }
   return { ...kept, stream: true, max_tokens: maxTokens, stream_options: { include_usage: true }, logprobs: true, top_logprobs: topLogprobs };
+}
+/** The reasoning_effort values vLLM 0.27 accepts. Anything else is refused with a 400 before the model runs. */
+const MINER_EFFORTS = new Set(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
+/**
+ * reasoning_effort as a miner's vLLM will accept it: spellings for "no reasoning" (off, false, disabled) become
+ * `none`, other on-values (on, true, enabled) become `medium`, and anything unrecognised is dropped so the
+ * model's default applies. Every miner, verifier and reference gets the same value, so spot checks still agree.
+ */
+export function minerEffort(value: unknown): string | undefined {
+  if (value === null || value === undefined) return undefined;
+  const v = String(value).trim().toLowerCase();
+  if (MINER_EFFORTS.has(v)) return v;
+  if (['off', 'false', 'disabled', 'disable', '0', 'no'].includes(v)) return 'none';
+  if (['on', 'true', 'enabled', 'enable', '1', 'yes'].includes(v)) return 'medium';
+  return undefined;
 }
 const GENERATION_FIELDS = ['model', 'messages', 'tools', 'tool_choice', 'parallel_tool_calls', 'response_format', 'reasoning_effort',
   'temperature', 'top_p', 'top_k', 'min_p', 'frequency_penalty', 'presence_penalty', 'repetition_penalty', 'seed', 'stop', 'logit_bias'];

@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { agreement, minerRequest, probeBody, type Position } from '../src/verify';
+import { agreement, minerEffort, minerRequest, probeBody, type Position } from '../src/verify';
 import { SpotChecker, type SpotStore } from '../src/spot';
 import { makeFingerprint, toyGenerate } from './fake-miner';
 
@@ -131,4 +131,17 @@ test('maybe() respects the sampling rate', async () => {
   const c = new SpotChecker({ hub, store: fakeStore().store, fingerprints: new Map(), rate: 0.03, knownAnswerRate: 0, random: () => 0.5 });
   c.maybe('m', req, 'M', 'open', gen('real')); await Bun.sleep(5);
   expect(hub.calls).toEqual([]);
+});
+
+test('miners only ever get a reasoning_effort their vLLM accepts', () => {
+  const body = (reasoning_effort: unknown) => minerRequest({ model: 'm', messages: [{ role: 'user', content: 'hi' }], reasoning_effort }, 4096) as any;
+  for (const ok of ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']) expect(body(ok).reasoning_effort).toBe(ok);
+  expect(body('off').reasoning_effort).toBe('none');
+  expect(body(false).reasoning_effort).toBe('none');
+  expect(body('High').reasoning_effort).toBe('high');
+  expect(body('on').reasoning_effort).toBe('medium');
+  expect('reasoning_effort' in body('turbo')).toBe(false);
+  expect('reasoning_effort' in body(null)).toBe(false);
+  expect('reasoning_effort' in minerRequest({ model: 'm', messages: [] }, 4096)).toBe(false);
+  expect(minerEffort(['high'])).toBe('high');
 });
