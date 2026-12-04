@@ -238,6 +238,7 @@ export function createApp(deps: Deps) {
     const url = new URL(r.url), p = url.pathname, m = r.method;
     if (m === 'GET' && (p === '/' || p === '/index.html')) return page('index.html', siteCsp);
     if (m === 'GET' && p === '/admin') return page('admin.html', adminCsp);
+    if (m === 'GET' && (p === '/portal-ui.js' || p === '/kitani-sans.woff2')) return new Response(Bun.file(deps.publicDir + p), { headers: { ...headers, 'content-type': p.endsWith('.js') ? 'text/javascript' : 'font/woff2' } });
     if (m === 'GET' && p === '/portal.css') return new Response(Bun.file(deps.publicDir + '/portal.css'), { headers: { ...headers, 'content-type': 'text/css' } });
     if (m === 'GET' && p === '/api/wallet') {
       const raw = url.searchParams.get('address') ?? '';

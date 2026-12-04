@@ -40,7 +40,7 @@
     <p id="login-msg" class="small muted"></p><p id="login-err" class="err"></p></div>
   <div id="app" class="hidden">
     <div class="row" style="justify-content:space-between"><h1>Applications</h1>
-      <div class="row"><select id="filter"><option value="">Open and decided</option><option value="pending_review">Under review</option><option value="awaiting_id">Waiting for ID</option><option value="approved">Approved</option><option value="rejected">Rejected</option><option value="withdrawn">Withdrawn</option></select>
+      <div class="row"><select id="filter" aria-label="Application status"><option value="">Open and decided</option><option value="pending_review">Under review</option><option value="awaiting_id">Waiting for ID</option><option value="approved">Approved</option><option value="rejected">Rejected</option><option value="withdrawn">Withdrawn</option></select>
       <button class="ghost" id="show-audit">Audit log</button></div></div>
     <div class="scroll"><table><thead><tr><th>Submitted</th><th>Status</th><th>Operator</th><th>Hotkey</th><th>Host</th><th>ZDR</th></tr></thead><tbody id="rows"></tbody></table></div>
     <div id="detail" style="margin-top:20px"></div>
@@ -156,5 +156,6 @@
   fromLink().then(done => done || api('/api/admin/me').then(start).catch(showLogin));
 })();
 </script>
+<script type="module" src="/portal-ui.js"></script>
 </body>
 </html>

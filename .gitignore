@@ -4,3 +4,5 @@ __pycache__/
 *.pyc
 .env
 gateway/api2/
+
+provider/public/portal-ui.js

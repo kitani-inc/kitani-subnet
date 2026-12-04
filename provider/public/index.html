@@ -108,20 +108,29 @@ kitani-miner --tier open --wallet miner --hotkey default \
 
 <!-- ACCOUNT -->
 <section class="view" id="v-account">
-  <h1>Your account</h1>
-  <p class="muted">Find your miners on Subnet 132 and check their status, model checks and ZDR approval.</p>
-  <div class="lookup-grid">
-    <section class="card"><h2>Browser wallet</h2><p class="muted small">Choose a wallet account to find its registered miners. No signature required.</p>
+  <div class="account-layout">
+    <div class="account-intro"><p class="subnet-id">Bittensor / SN132</p><h1>Miner console</h1>
+      <p>Check your miner’s connection, model checks and ZDR approval on Subnet 132.</p>
+      <a href="https://subnet.kitani.ai/leaderboard">Network leaderboard <span aria-hidden="true">↗</span></a>
+    </div>
+    <div class="lookup-panel">
+      <fieldset class="lookup-method"><legend>Find your miner</legend>
+        <label><input type="radio" name="lookup-mode" value="wallet" checked>Browser wallet</label>
+        <label><input type="radio" name="lookup-mode" value="hotkey">Public hotkey</label>
+      </fieldset>
+      <div id="wallet-method" class="lookup-body">
       <label for="wallet-source">Wallet</label><select id="wallet-source"></select>
       <button id="wallet-connect" type="button">Connect wallet</button>
       <div id="wallet-accounts" class="hidden"><label for="wallet-account">Account</label><select id="wallet-account"></select></div>
       <div id="wallet-miners" class="hidden"><label for="wallet-miner">Miner</label><select id="wallet-miner"></select><button id="wallet-view" type="button">View miner</button></div>
       <p id="wallet-status" class="small muted" role="status"></p>
-    </section>
-    <form id="acct-form" class="card" autocomplete="off"><h2>Hotkey lookup</h2><p class="muted small">Look up any miner using its public address.</p>
+      <p class="lookup-hint">Read-only access. No signature required.</p>
+      </div>
+    <form id="acct-form" class="lookup-body hidden" autocomplete="off">
       <label for="acct-hotkey">Miner hotkey</label><input id="acct-hotkey" required placeholder="5F…" spellcheck="false">
-      <button class="ghost">Look up miner</button>
+      <button>Look up miner</button>
     </form>
+    </div>
   </div>
   <div id="acct-err" class="err-text"></div>
   <div id="acct" class="hidden"></div>
@@ -287,6 +296,11 @@ kitani-miner --tier open --wallet miner --hotkey default \
       document.querySelectorAll('.apply-link').forEach(l => l.onclick = () => { $('z-hotkey').value = l.dataset.hk; });
     } catch (e) { if (revision !== lookupRevision) return; $('acct-err').textContent = e.message; $('acct').classList.add('hidden'); }
   }
+  document.querySelectorAll('input[name="lookup-mode"]').forEach(input => input.onchange = () => {
+    const manual = input.value === 'hotkey';
+    $('wallet-method').classList.toggle('hidden', manual);
+    $('acct-form').classList.toggle('hidden', !manual);
+  });
   $('acct-form').onsubmit = e => { e.preventDefault(); lookup(); };
 
   // Wallet access is read-only. Look up coldkey ownership on the subnet registry.
@@ -311,6 +325,7 @@ kitani-miner --tier open --wallet miner --hotkey default \
   }
   refreshWallets();
   source.addEventListener('focus', refreshWallets);
+  source.addEventListener('wallet-discovery', refreshWallets);
   source.onchange = resetWallet;
   $('wallet-connect').onclick = async () => {
     resetWallet();
@@ -445,5 +460,6 @@ kitani-miner --tier open --wallet miner --hotkey default \
   show();
 })();
 </script>
+<script type="module" src="/portal-ui.js"></script>
 </body>
 </html>

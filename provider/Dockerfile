@@ -3,6 +3,8 @@ FROM oven/bun:1.4.2-slim@sha256:cb3bbbb08e13a4a2ff400f24c7a2a1d5efa83f6ef8544d52
 WORKDIR /app
 COPY package.json bun.lock ./
 RUN bun install --frozen-lockfile --production
+COPY ui ./ui
+RUN bun run build:ui
 
 FROM oven/bun:1.4.2-slim@sha256:cb3bbbb08e13a4a2ff400f24c7a2a1d5efa83f6ef8544d52d95a519631e2fc61
 WORKDIR /app
@@ -12,6 +14,7 @@ COPY src ./src
 COPY schema ./schema
 COPY agreement ./agreement
 COPY public ./public
+COPY --from=dependencies /app/public/portal-ui.js ./public/portal-ui.js
 USER bun
 ENV NODE_ENV=production PORT=8093
 EXPOSE 8093
