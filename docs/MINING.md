@@ -32,6 +32,7 @@ token-spread test and spot checks.
 |---|---|---|
 | `z-ai/glm-5.3-flash-uncensored` | `dealignai/GLM-5.3-Flash-UNCENSORED-NVFP4` @ `745aac2ff0f10acf961f396df3f9418598aa7327` | NVFP4 (Blackwell). `--reasoning-parser glm45 --tool-call-parser glm47` |
 | `qwen/qwen3.8-27b-uncensored` | `orcarouter/Qwen3.8-27B-Uncensored-NVFP4` @ `8d4383a4105f9a53adae560fd34c3afca9fb84ac` | NVFP4 + FP8. Run with the reference config [`configs/qwen3.8-27b-uncensored.yaml`](https://github.com/kitani-inc/kitani-subnet-miner/blob/main/configs/qwen3.8-27b-uncensored.yaml) and transformers 5.15.0: it sets `enable_thinking: false` and the YaRN `hf-overrides`, without which the model test fails |
+| `qwen/qwen4-35b-a3b` | `Qwen/Qwen4-35B-A3B-FP8` @ `7e689cc8aa1658cac9c3186dacd502852f312385` | vLLM's Qwen4 image `vllm/vllm-openai:qwen4@sha256:63a160daa7b2c7eac713d2097c6d84d52d4ccf9a935788acdd610a563d39d286` with [`configs/qwen4-35b-a3b.yaml`](https://github.com/kitani-inc/kitani-subnet-miner/blob/main/configs/qwen4-35b-a3b.yaml). Reasoning off by default |
 
 ```bash
 pip install vllm==0.27.1
