@@ -19,7 +19,9 @@ export interface Thresholds { top1: number; overlap: number; distance: number }
 /** `hardware` names the GPU class the reference was captured on. A model may have several references
  *  (one per GPU class whose kernels give slightly different numbers): the first is primary and the
  *  rest are in `variants`. All of them use the same probe prompts, so one probe run is scored against each. */
-export interface Fingerprint { model: string; max_tokens: number; thresholds: Thresholds; probes: Probe[]; hardware?: string; variants?: Fingerprint[] }
+export interface Fingerprint { model: string; max_tokens: number; thresholds: Thresholds; probes: Probe[]; hardware?: string; variants?: Fingerprint[];
+  /** Per-model override of SEED_BOUNDS, for configs whose runs drift more (speculative decoding, FP4 KV cache). */
+  seed_bounds?: Thresholds }
 export interface Score { top1: number; overlap: number; distance: number; compared: number; pass: boolean; reason?: string; reference?: string }
 
 export const DEFAULT_THRESHOLDS: Thresholds = { top1: 0.9, overlap: 0.7, distance: 0.35 };
@@ -56,7 +58,7 @@ export const MAX_SEEDED_PER_MODEL = 8;
 export const seededThresholds = (primary: Thresholds): Thresholds => ({ top1: Math.min(primary.top1, 0.75),
   overlap: Math.min(primary.overlap, 0.82), distance: Math.max(primary.distance, 0.5) });
 export function nearPrimary(fp: Fingerprint, observed: Map<string, Position[]>): boolean {
-  const r = scoreFingerprint({ ...fp, thresholds: SEED_BOUNDS }, observed);
+  const r = scoreFingerprint({ ...fp, thresholds: fp.seed_bounds ?? SEED_BOUNDS }, observed);
   return r.pass && fp.probes.every(p => (observed.get(p.id)?.length ?? 0) >= Math.min(p.positions.length, fp.max_tokens) / 2);
 }
 /** One GPU type per chip: the RTX PRO 6000 editions (Server, Workstation, Max-Q) share one reference. */

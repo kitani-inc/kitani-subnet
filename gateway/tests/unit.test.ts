@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test';
 import { createPublicKey, verify } from 'node:crypto';
 import { sr25519PairFromSeed, sr25519Sign, encodeAddress, cryptoWaitReady } from '@polkadot/util-crypto';
 import { u8aToHex } from '@polkadot/util';
-import { gpuType, seededThresholds, hasReference, referenceCount, scoreFingerprint, scoreAny, loadFingerprints, positionsFromChunks, type Position } from '../src/verify';
+import { gpuType, nearPrimary, seededThresholds, hasReference, referenceCount, scoreFingerprint, scoreAny, loadFingerprints, positionsFromChunks, type Position } from '../src/verify';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -184,4 +184,11 @@ test('prompt band: digits count per character, the band brackets an exact count 
   expect(band.ceiling).toBeLessThan(800);
   const tools = promptBand({ model: 'm', messages: [{ role: 'user', content: 'hi' }], tools: [{ type: 'function', function: { name: 'f', parameters: {} } }] } as any, tk);
   expect(tools.ceiling - tools.floor).toBeGreaterThan(1024);         // room for a template's tool instructions
+});
+
+test('a model can loosen the bounds for seeding a new GPU reference, but a different model still fails', () => {
+  const drifted = run('real-weights', 3), loose = { ...fp, seed_bounds: { top1: 0.4, overlap: 0.7, distance: 0.85 } };
+  expect(nearPrimary(fp, drifted)).toBe(false);
+  expect(nearPrimary(loose, drifted)).toBe(true);
+  expect(nearPrimary(loose, run('cheap-substitute'))).toBe(false);
 });
