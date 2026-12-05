@@ -4,7 +4,7 @@ import { RouteHealth, generatedDelta, decodeRate, median } from './route-health'
 import type { OpenDevicePilot } from './open-device-pilot';
 import { RECOMMENDED_MINER_VERSION, Challenges, verifyHello, type Hello, type Tier } from './identity';
 import { confirmedAttestationFailure, type Attestor, type AttestationFrame, type Verdict } from './attestation';
-import { adoptPrimary, awaitingFirstHost, usableAsReference, minerRequest, positionsFromChunks, probeBody, realisticMaxTokens, scoreAny, nearPrimary, referenceCount, MAX_SEEDED_PER_GPU, gpuType, seededThresholds, MAX_SEEDED_PER_MODEL, type Fingerprint, type Position, type Score } from './verify';
+import { adoptPrimary, awaitingFirstHost, usableAsReference, minerRequest, chunkPositions, probeBody, realisticMaxTokens, scoreAny, nearPrimary, referenceCount, MAX_SEEDED_PER_GPU, gpuType, seededThresholds, MAX_SEEDED_PER_MODEL, type Fingerprint, type Position, type Score } from './verify';
 
 /** One log line per model test, so a failed admission can be diagnosed from the gateway side. */
 function logScore(when: string, hotkey: string, model: string, r: Score | { pass: false; reason: string }) {
@@ -264,10 +264,11 @@ export class Hub {
     const observed = new Map<string, Position[]>();
     let reasoned = false;
     for (const probe of fp.probes) {
-      const chunks: unknown[] = [];
-      try { for await (const c of this.run(s, probeBody(fp, probe))) { chunks.push(c); if (positionsFromChunks(chunks).length >= fp.max_tokens) break; } }
+      const chunks: unknown[] = [], got: Position[] = [];
+      // Positions are read once per chunk as they arrive (re-reading every chunk each time was quadratic).
+      try { for await (const c of this.run(s, probeBody(fp, probe))) { chunks.push(c); got.push(...chunkPositions(c)); if (got.length >= fp.max_tokens) break; } }
       catch (e) { return { top1: 0, overlap: 0, distance: Infinity, compared: 0, pass: false, reason: 'probe_failed:' + (e as Error).message }; }
-      observed.set(probe.id, positionsFromChunks(chunks));
+      observed.set(probe.id, got);
       if (chunks.some((c: any) => { const d = c?.choices?.[0]?.delta; return !!(d?.reasoning_content || d?.reasoning); })) reasoned = true;
     }
     const score: Score & { observed?: Map<string, Position[]>; reasoned?: boolean } = scoreAny(fp, observed);
@@ -546,7 +547,7 @@ export class Hub {
     if (!s || s.state !== 'serving') throw new Error('miner_unavailable');
     const chunks: unknown[] = [];
     let seen = 0;
-    for await (const c of this.run(s, body)) { chunks.push(c); seen += positionsFromChunks([c]).length; if (seen >= positions) break; }
+    for await (const c of this.run(s, body)) { chunks.push(c); seen += chunkPositions(c).length; if (seen >= positions) break; }
     return chunks;
   }
 

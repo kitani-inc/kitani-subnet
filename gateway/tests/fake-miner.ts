@@ -16,7 +16,7 @@ export function toyGenerate(seed: string, prompt: string, n: number, noise = 0):
     const h = createHash('sha256').update(`${seed}|${prompt}|${i}`).digest();
     const start = h[0] % VOCAB.length, step = (h[1] % 8) * 2 + 1;  // odd step: 5 distinct tokens
     const uniq = [0, 1, 2, 3, 4].map(k => (start + k * step) % VOCAB.length);
-    const top = uniq.slice(0, 5).map((v, k) => ({ token: VOCAB[v], logprob: -0.2 - k * 0.9 - (h[10 + k] / 255) * 0.3 + (noise ? (h[20 + k] / 255 - 0.5) * noise : 0) }));
+    const top = uniq.slice(0, 5).map((v, k) => ({ token: VOCAB[v], logprob: Math.min(0, -0.2 - k * 0.9 - (h[10 + k] / 255) * 0.3 + (noise ? (h[20 + k] / 255 - 0.5) * noise : 0)) }));  // a log-probability is never above 0
     out.push({ token: top[0].token, top });
   }
   return out;
@@ -47,7 +47,10 @@ export interface MinerBehaviour {
   lieAsVerifier?: boolean;
   omitLogprobsOnTraffic?: boolean;   // no logprobs on anything that is not a fingerprint prompt (dodging spot checks)
   padLogprobs?: number;              // send this many logprob entries per real token (inflating the count)
-  flood?: number;                    // send this many extra chunks per request           // return garbage logprobs for greedy logprob requests that are not fingerprint probes
+  flood?: number;                    // send this many extra chunks per request
+  emptyOnTraffic?: boolean;          // end customer streams with no chunk at all
+  junkOnTraffic?: boolean;           // malformed tool calls, junk logprob entries and a second choice on customer traffic
+  scriptOnTraffic?: (body: any) => object[];   // send exactly these chunk payloads on customer traffic, then done           // return garbage logprobs for greedy logprob requests that are not fingerprint probes
 }
 
 export async function connectMiner(url: string, models: string[], b: MinerBehaviour, seedHex = randomBytes(32).toString('hex')) {
@@ -86,6 +89,22 @@ export async function connectMiner(url: string, models: string[], b: MinerBehavi
       const positions = toyGenerate(seed, prompt, n, b.noise);
       if (b.lieAsVerifier && !known && f.body.logprobs)
         for (const p of positions) p.top = p.top.map(t => ({ ...t, token: t.token + '~' })), p.token = p.top[0].token;
+      if (b.scriptOnTraffic && !known) {
+        for (const data of b.scriptOnTraffic(f.body)) ws.send(JSON.stringify({ type: 'chunk', id: f.id, data }));
+        ws.send(JSON.stringify({ type: 'done', id: f.id }));
+        return;
+      }
+      if (b.emptyOnTraffic && !known) { ws.send(JSON.stringify({ type: 'done', id: f.id })); return; }
+      if (b.junkOnTraffic && !known) {
+        const tool_calls = [null, 'x', { index: 1e9, function: { name: 'huge', arguments: 'A'.repeat(1000) } }, { index: '__proto__', function: { name: 'proto' } },
+          { index: -1, function: { name: 'neg' } }, { index: 0, id: 'call_ok', function: { name: 'f', arguments: '{}' } }];
+        const logprobs = { content: [{ token: 'ok', logprob: -0.1, top_logprobs: [{ token: 'ok', logprob: -0.1 }] }, 5, null, { token: 7 }, { token: 'x', logprob: 3 }] };
+        ws.send(JSON.stringify({ type: 'chunk', id: f.id, data: { choices: [{ index: 0, delta: { content: 'ok', tool_calls }, logprobs, finish_reason: null },
+          { index: 1, delta: { content: 'Z'.repeat(4000) }, logprobs: { content: Array.from({ length: 500 }, () => ({ token: 'Z', logprob: -1 })) } }] } }));
+        ws.send(JSON.stringify({ type: 'chunk', id: f.id, data: { choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] } }));
+        ws.send(JSON.stringify({ type: 'done', id: f.id }));
+        return;
+      }
       if (Array.isArray(f.body.tools) && f.body.tools.length && !known) {
         // A tool call streamed in pieces, the way vLLM does.
         const name = f.body.tools[0].function.name, args = JSON.stringify({ city: 'Paris', unit: 'c' });

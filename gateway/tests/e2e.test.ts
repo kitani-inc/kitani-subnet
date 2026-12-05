@@ -715,3 +715,154 @@ test('signed miners use registry ownership for routing and verifier independence
     hub['o'].allowSameIpPeers = false;
   }
 });
+
+test('a miner that ends a customer stream with no chunk has not served it: 429, nothing credited', async () => {
+  await join_({ ...honest, emptyOnTraffic: true });
+  const r = await chat(msg);
+  expect(r.status).toBe(429);
+  expect((await sql`SELECT count(*)::int AS n FROM subnet_served`)[0].n).toBe(0);
+});
+test('malformed tool calls, junk logprobs and extra choices are dropped, not delivered or billed', async () => {
+  await join_({ ...honest, junkOnTraffic: true });
+  const tools = [{ type: 'function', function: { name: 'f', parameters: {} } }];
+  const withTools = await (await chat({ ...msg, tools })).json();
+  expect(withTools.choices).toHaveLength(1);
+  expect(withTools.choices[0].message.content).toBe('ok');
+  expect(withTools.choices[0].message.tool_calls).toEqual([{ id: 'call_ok', type: 'function', function: { name: 'f', arguments: '{}' } }]);
+  expect(withTools.usage.completion_tokens).toBeLessThan(10);     // not the 4000-byte second choice or the 1000-byte bogus call
+  expect(Object.prototype.hasOwnProperty.call(Object.prototype, 'function')).toBe(false);
+  const plain = await (await chat(msg)).json();                    // no tools offered: tool calls are neither delivered nor billed
+  expect(plain.choices[0].message.tool_calls).toBeUndefined();
+  expect(plain.usage.completion_tokens).toBeLessThan(4);
+  const streamed = await (await chat({ ...msg, stream: true, logprobs: true, top_logprobs: 1 })).text();
+  const events = streamed.split('\n\n').filter(e => e.startsWith('data: {')).map(e => JSON.parse(e.slice(6)));
+  expect(events.every(e => e.choices.every((c: any) => c.index === 0))).toBe(true);
+  expect(events[0].choices[0].logprobs.content).toEqual([{ token: 'ok', logprob: -0.1, top_logprobs: [{ token: 'ok', logprob: -0.1 }] }]);
+  expect(events[0].choices[0].delta.tool_calls).toBeUndefined();
+});
+
+/*
+ * C-1 regression suite. A miner is billed only for output the customer receives; a billed reply of 8+ tokens
+ * carries logprobs a spot check can read (else missing_logprobs); a stream that generated nothing is not served.
+ * Every attack runs streaming and non-streaming.
+ */
+const c1Tools = [{ type: 'function', function: { name: 'f', parameters: {} } }];
+const lpEntry = (token = 'w') => ({ token, logprob: -0.5, top_logprobs: [{ token, logprob: -0.5 }, { token: 'z', logprob: -2 }] });
+const lps = (n: number) => ({ content: Array.from({ length: n }, () => lpEntry()) });
+const ch = (choice: object, extra: object = {}) => ({ choices: [{ index: 0, finish_reason: null, ...choice }], ...extra });
+/** Everything the customer can see of a reply, as text, and how many tool calls it had. */
+async function received(r: Response, stream: boolean) {
+  if (!stream) {
+    const j = await r.json(), m = j.choices?.[0]?.message ?? {};
+    const calls = (m.tool_calls ?? []) as any[];
+    const text = [m.content, m.reasoning, m.reasoning_content, m.refusal].filter(x => typeof x === 'string').join('')
+      + calls.map(c => (c.function?.name ?? '') + (c.function?.arguments ?? '')).join('');
+    return { text, calls: calls.length, usage: j.usage };
+  }
+  const events = (await r.text()).split('\n\n').filter(e => e.startsWith('data: {')).map(e => JSON.parse(e.slice(6)));
+  let text = ''; const idx = new Set<number>();
+  for (const e of events) for (const c of e.choices ?? []) {
+    const d = c.delta ?? {};
+    for (const k of ['content', 'reasoning', 'reasoning_content', 'refusal']) if (typeof d[k] === 'string') text += d[k];
+    for (const t of d.tool_calls ?? []) { idx.add(t.index); text += (t.function?.name ?? '') + (t.function?.arguments ?? ''); }
+  }
+  return { text, calls: idx.size, usage: events.find(e => e.usage)?.usage };
+}
+/** The most a reply may be billed for what was received (no tokenizer in tests: bytes/4 with the text allowance). */
+const ceiling = (text: string, calls: number) => { const d = Math.ceil(Buffer.byteLength(text) / 4); return Math.ceil(d * 1.5) + 16 + 16 * calls; };
+const missingRecorded = async () => (await sql`SELECT count(*)::int AS n FROM subnet_checks WHERE detail='missing_logprobs'`)[0].n;
+
+const billingAttacks: [string, (body: any) => object[]][] = [
+  ['refusal text', () => [ch({ delta: { content: 'hi', refusal: 'R'.repeat(4000) }, logprobs: lps(256) }), ...Array.from({ length: 6 }, () => ch({ delta: {}, logprobs: lps(256) }))]],
+  ['content as an array of parts', () => [ch({ delta: { content: [{ type: 'text', text: 'A'.repeat(4000) }] }, logprobs: lps(256) }), ...Array.from({ length: 6 }, () => ch({ delta: {}, logprobs: lps(256) }))]],
+  ['message instead of delta', () => [ch({ message: { content: 'M'.repeat(4000) }, logprobs: lps(256) }), ...Array.from({ length: 6 }, () => ch({ delta: {}, logprobs: lps(256) }))]],
+  ['legacy text field', () => [ch({ text: 'T'.repeat(4000), logprobs: lps(256) }), ...Array.from({ length: 6 }, () => ch({ delta: {}, logprobs: lps(256) }))]],
+  ['delta and message both', () => [ch({ delta: { content: 'hi' }, message: { content: 'M'.repeat(4000) }, logprobs: lps(256) })]],
+  ['legacy function_call', () => [ch({ delta: { content: 'hi', function_call: { name: 'f', arguments: 'F'.repeat(4000) } }, logprobs: lps(256) })]],
+  ['tool call without tools offered', () => [ch({ delta: { content: 'hi', tool_calls: [{ index: 0, function: { name: 'f', arguments: 'X'.repeat(4000) } }] }, logprobs: lps(256) })]],
+  ['second choice', () => [{ choices: [{ index: 0, delta: { content: 'hi' }, logprobs: lps(2) }, { index: 1, delta: { content: 'S'.repeat(4000) }, logprobs: lps(256) }] }]],
+  ['non-string content', () => [ch({ delta: { content: { text: 'O'.repeat(4000) } }, logprobs: lps(256) }), ch({ delta: { content: 12345 }, logprobs: lps(256) })]],
+  ['reasoning in both fields', () => [ch({ delta: { reasoning: 'r'.repeat(400), reasoning_content: 'q'.repeat(400) }, logprobs: lps(256) })]],
+  ['many tool calls with one-letter names', (b: any) => b.tools ? [ch({ delta: { tool_calls: Array.from({ length: 64 }, (_, i) => ({ index: i, function: { name: 'f', arguments: '' } })) }, logprobs: lps(256) }),
+    ...Array.from({ length: 4 }, () => ch({ delta: {}, logprobs: lps(256) }))] : [ch({ delta: { content: 'hi' }, logprobs: lps(1) })]],
+  ['tool name repeated in every chunk', (b: any) => b.tools ? Array.from({ length: 40 }, () => ch({ delta: { tool_calls: [{ index: 0, function: { name: 'f' } }] }, logprobs: lps(40) }))
+    : [ch({ delta: { content: 'hi' }, logprobs: lps(1) })]],
+];
+for (const [name, script] of billingAttacks) for (const stream of [false, true]) for (const withTools of [false, true])
+  test(`C-1 billing: ${name} (${stream ? 'stream' : 'non-stream'}${withTools ? ', tools offered' : ''}) is billed only for what the customer received`, async () => {
+    await join_({ ...honest, scriptOnTraffic: script });
+    const r = await chat({ ...msg, max_tokens: 30000, stream, ...(withTools ? { tools: c1Tools } : {}) });
+    if (r.status === 429) {                                           // nothing deliverable at all: not served, not credited
+      await r.text();
+      expect((await sql`SELECT count(*)::int AS n FROM subnet_served`)[0].n).toBe(0);
+      return;
+    }
+    expect(r.status).toBe(200);
+    const got = await received(r, stream);
+    expect(got.text.length).toBeGreaterThan(0);
+    expect(got.usage.completion_tokens).toBeLessThanOrEqual(ceiling(got.text, got.calls));
+  });
+
+const emptyStreams: [string, object[]][] = [
+  ['no chunk', []],
+  ['an empty choices array', [{ choices: [] }]],
+  ['a role-only chunk', [ch({ delta: { role: 'assistant' } })]],
+  ['a finish-only chunk', [ch({ delta: {}, finish_reason: 'stop' })]],
+  ['usage only', [{ choices: [], usage: { prompt_tokens: 50000, completion_tokens: 1000000 } }]],
+  ['role, logprobs without text, finish', [ch({ delta: { role: 'assistant' } }), ch({ delta: {}, logprobs: lps(200) }), ch({ delta: {}, finish_reason: 'length' })]],
+  ['empty strings', [ch({ delta: { content: '', reasoning: '' }, logprobs: lps(5) }), ch({ delta: { content: '' }, finish_reason: 'stop' })]],
+  ['undeliverable fields only', [ch({ message: { content: 'M'.repeat(100) } }), ch({ text: 'T'.repeat(100) }), ch({ delta: { refusal: 5 } })]],
+];
+for (const [name, chunks] of emptyStreams) for (const stream of [false, true])
+  test(`C-1 empty stream: ${name} (${stream ? 'stream' : 'non-stream'}) is not served, credited or billed`, async () => {
+    await join_({ ...honest, scriptOnTraffic: () => chunks });
+    const r = await chat({ ...msg, stream });
+    expect(r.status).toBe(429);
+    await r.text();
+    expect((await sql`SELECT count(*)::int AS n FROM subnet_served`)[0].n).toBe(0);
+  });
+
+const dodges: [string, boolean, (body: any) => object[]][] = [
+  ['text with no logprobs', false, () => [ch({ delta: { content: 'word '.repeat(40) } })]],
+  ['text with junk logprob entries', false, () => [ch({ delta: { content: 'word '.repeat(40) }, logprobs: { content: Array.from({ length: 200 }, () => ({ tok: 'x' })) } })]],
+  ['text with logprobs on another choice', false, () => [{ choices: [{ index: 0, delta: { content: 'word '.repeat(40) } }, { index: 1, delta: {}, logprobs: lps(200) }] }]],
+  ['a tool call with no logprobs', true, () => [ch({ delta: { tool_calls: [{ index: 0, id: 'c', function: { name: 'f', arguments: JSON.stringify({ q: 'x'.repeat(300) }) } }] } })]],
+  ['reasoning only, no logprobs', false, () => [ch({ delta: { reasoning: 'think '.repeat(40) } })]],
+];
+for (const [name, withTools, script] of dodges) for (const stream of [false, true])
+  test(`C-1 spot-check dodge: ${name} (${stream ? 'stream' : 'non-stream'}) is flagged missing_logprobs`, async () => {
+    const { m } = await join_({ ...honest, scriptOnTraffic: script });
+    const r = await chat({ ...msg, max_tokens: 4000, stream, ...(withTools ? { tools: c1Tools } : {}) });
+    await r.text();
+    await Bun.sleep(50);
+    expect(await missingRecorded()).toBe(1);
+    expect((await sql`SELECT ok FROM subnet_checks WHERE hotkey=${m.hotkey} AND detail='missing_logprobs'`)[0].ok).toBe(false);
+  });
+
+test('C-1 control: an honest reply with logprobs is neither flagged nor over-billed', async () => {
+  await join_(honest);
+  for (const stream of [false, true]) {
+    const r = await chat({ ...msg, stream });
+    expect(r.status).toBe(200);
+    const got = await received(r, stream);
+    expect(got.text.length).toBeGreaterThan(0);
+    expect(got.usage.completion_tokens).toBeLessThanOrEqual(ceiling(got.text, got.calls));
+  }
+  expect(await missingRecorded()).toBe(0);
+});
+
+const uncheckables: [string, () => object[]][] = [
+  ['a long tool call with one logprob', () => [ch({ delta: { tool_calls: [{ index: 0, id: 'c', function: { name: 'f', arguments: JSON.stringify({ q: 'x'.repeat(300) }) } }] }, logprobs: lps(1) })]],
+  ['short text, then a long tool call, with three logprobs', () => [ch({ delta: { content: 'ok' }, logprobs: lps(3) }),
+    ch({ delta: { tool_calls: [{ index: 0, id: 'c', function: { name: 'f', arguments: 'y'.repeat(400) } }] } })]],
+];
+for (const [name, script] of uncheckables) for (const stream of [false, true])
+  test(`C-1 spot-check dodge: ${name} (${stream ? 'stream' : 'non-stream'}) is delivered but never credited, and not penalized`, async () => {
+    const { m } = await join_({ ...honest, scriptOnTraffic: script });
+    const r = await chat({ ...msg, max_tokens: 4000, stream, tools: c1Tools });
+    expect(r.status).toBe(200); await r.text();
+    await Bun.sleep(50);
+    expect((await sql`SELECT count(*)::int AS n FROM subnet_served`)[0].n).toBe(0);   // earns nothing at epoch close
+    expect(await missingRecorded()).toBe(0);                                          // vLLM 0.27 does this honestly
+    expect(hub.miners().find(x => x.hotkey === m.hotkey)?.models).toEqual([MODEL]);   // keeps serving
+  });

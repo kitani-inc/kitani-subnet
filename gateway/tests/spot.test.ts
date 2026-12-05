@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { agreement, minerEffort, minerRequest, probeBody, type Position } from '../src/verify';
+import { agreement, greedy, minerEffort, minerRequest, probeBody, type Position } from '../src/verify';
 import { SpotChecker, type SpotStore } from '../src/spot';
 import { makeFingerprint, toyGenerate } from './fake-miner';
 
@@ -110,12 +110,13 @@ test('a verifier that is down is skipped, not punished', async () => {
   expect(await c.check('m', req, 'M', 'open', gen('real'))).toBe('verifier_lied');
   expect(s.records.some(r => r[0] === 'V1')).toBe(false);
 });
-test('the verifier gets exactly the request the miner got, and is read only for the compared tokens', async () => {
+test('the verifier re-runs the miner\'s request greedily, and is read only for the compared tokens', async () => {
   let seen: any, limit = 0;
   const hub = { ownerOf: (h:string) => h, peers: () => ['V1'], collect: async (_: string, b: any, n: number) => { seen = b; limit = n; return asChunks(gen('real')); } } as any;
-  const minerGot = minerRequest({ ...req, model: 'm', user: 'cust-123', metadata: { x: 1 } }, 4096);
+  const minerGot = minerRequest({ ...req, model: 'm', user: 'cust-123', metadata: { x: 1 }, seed: 7, top_p: 0.9, presence_penalty: 0.5 }, 4096);
   await make(hub, fakeStore().store).check('m', minerGot, 'M', 'open', gen('real'));
-  expect(seen).toEqual(minerGot);
+  const { seed: _s, top_p: _p, ...same } = minerGot as any;
+  expect(seen).toEqual({ ...same, temperature: 0 });                // penalties kept: they change the logits
   expect(seen.user).toBeUndefined(); expect(seen.metadata).toBeUndefined();
   expect(limit).toBe(8);
 });
@@ -172,4 +173,35 @@ test('two hotkeys with one chain owner cannot supply a two-verifier mismatch',as
   expect(await make(hub,s.store).check('m',req,'M','open',gen('real'))).toBe('unconfirmed');
   expect(hub.calls).toHaveLength(1);
   expect(s.records).toEqual([]);
+});
+
+test('an honest miner on another GPU (distance ~0.43) is judged with calibrated cross-GPU limits, not the same-GPU defaults', async () => {
+  const other = gen('real', 16, 1.8);
+  expect(agreement(gen('real', 16), other).pass).toBe(false);        // the old comparison convicted this miner
+  const hub = fakeHub({ V1: 'real', V2: 'real' }, ['V1', 'V2']), s = fakeStore();
+  expect(await make(hub, s.store).check('m', req, 'M', 'open', other)).toBe('agreed');
+  expect(s.records).toEqual([['M', 'spot', true, undefined]]);
+});
+test('a reply that leaves the greedy path within a few tokens is inconclusive: no credit, no penalty', async () => {
+  const miner = gen('real'); miner[1] = { ...miner[1], token: miner[1].top[2].token };   // sampled at position 1
+  for (const reference of [undefined, 'real']) {
+    const hub = fakeHub({ V1: 'real', V2: 'real' }, ['V1', 'V2']), s = fakeStore();
+    expect(await make(hub, s.store, reference).check('m', req, 'M', 'open', miner)).toBe('inconclusive');
+    expect(s.records).toEqual([]); expect(s.credits).toEqual([]);
+  }
+});
+test('a miner token outside the trusted top-5 fails even on the first position', async () => {
+  const miner = gen('real'); miner[0] = { ...miner[0], token: 'never-predicted' };
+  const hub = fakeHub({ V1: 'real', V2: 'real' }, ['V1', 'V2']), s = fakeStore();
+  expect(await make(hub, s.store).check('m', req, 'M', 'open', miner)).toBe('miner_caught');
+});
+test('replies too short to compare are not spot-checked', async () => {
+  const hub = fakeHub({ V1: 'real' }, ['V1']);
+  const c = new SpotChecker({ hub, store: fakeStore().store, fingerprints: new Map(), rate: 1, knownAnswerRate: 0, random: () => 0 });
+  c.maybe('m', req, 'M', 'open', gen('real', 3)); await Bun.sleep(5);
+  expect(hub.calls).toEqual([]);
+});
+test('greedy() drops sampling knobs and keeps everything else', () => {
+  expect(greedy({ model: 'm', temperature: 1.3, top_p: 0.9, top_k: 40, min_p: 0.1, seed: 3, frequency_penalty: 0.2 }))
+    .toEqual({ model: 'm', temperature: 0, frequency_penalty: 0.2 });
 });

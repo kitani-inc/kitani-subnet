@@ -3,13 +3,14 @@ import type {ZdrPolicy} from './zdr';
 import type { Server, ServerWebSocket } from 'bun';
 import { validateChat, type ChatRequest } from './lib/chat';
 import { estimatePrompt, estimateTokens, OutputCounter, promptBand } from './lib/tokens';
+import { minerChoice, type MinerChoice } from './lib/chunk';
 import { encodeEvent, DONE } from './lib/sse';
 import { ApiError, publicError } from './lib/errors';
 import type { ContextLimits } from './context';
 import { ALL, OPEN, PRIVATE, type Hub, type Socket } from './hub';
 import type { Epochs } from './scoring';
 import type { SpotChecker } from './spot';
-import { minerRequest, positionsFromChunks, type Position } from './verify';
+import { MIN_SPOT_POSITIONS, minerRequest, type Position } from './verify';
 import type { RateLimiter } from './limits';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import type { Metrics } from './metrics';
@@ -60,15 +61,17 @@ const SPOT_POSITIONS = 64;
  * with text but (almost) no logprobs is a miner avoiding spot checks.
  */
 export class TokenCounter {
-  private text = new OutputCounter();
+  private text: OutputCounter;
   private positions = 0;
-  constructor(private tokenizer?: { count(text: string): number }) {}
-  add(chunk: any) {
-    const choices = Array.isArray(chunk?.choices) ? chunk.choices : [];
-    // One generated sequence (n = 1): only choice 0's logprobs count.
-    const lp = choices[0]?.logprobs?.content;
-    if (Array.isArray(lp)) this.positions += lp.length;
-    this.text.add(choices);
+  /** `tools`: whether the request offered tools; without them, tool-call text is neither billed nor delivered. */
+  constructor(private tokenizer?: { count(text: string): number }, private tools = true) { this.text = new OutputCounter(); }
+  /** A raw miner chunk, read exactly as the gateway reads it for delivery. */
+  add(chunk: unknown) { this.addChoice(minerChoice(chunk, this.tools)); }
+  /** Bills the canonical choice: the same object that is delivered, and the same logprob entries that are spot-checked. */
+  addChoice(c: MinerChoice | null) {
+    if (!c) return;
+    this.positions += c.logprobs.length;
+    this.text.add(c.delta);
   }
   /** Tokens in the delivered text. */
   delivered() { return this.tokenizer ? this.tokenizer.count(this.text.delivered()) : this.text.count(); }
@@ -85,24 +88,26 @@ export class TokenCounter {
    *  parser buffers (arrays, objects, numbers), so an honest tool call can arrive with far fewer positions. */
   missingLogprobs() {
     const t = this.text.deliveredOutsideToolCalls(), d = this.tokenizer ? this.tokenizer.count(t) : estimateTokens(t);
-    return d >= 8 && this.positions < d * 0.5;
+    // A reply of tool calls alone still needs some logprobs: every delta vLLM emits carries its step's, so none at all
+    // is a miner hiding from spot checks.
+    return (d >= 8 && this.positions < d * 0.5) || (this.positions === 0 && this.delivered() >= 8);
   }
+  /** 8+ tokens delivered, but too few logprobs to spot-check (a long tool call on vLLM < 0.31 can arrive with 1-3,
+   *  since its parser drops buffered tokens' logprobs). Not a penalty: the job is billed but not credited to the
+   *  miner, so dodging spot checks this way earns nothing. */
+  uncheckable() { return !this.missingLogprobs() && this.delivered() >= 8 && this.positions < MIN_SPOT_POSITIONS; }
   source() {
     if (this.positions === 0) return 'text';
     return this.positions <= this.allowance(this.delivered()) ? 'logprobs' : 'capped';
   }
 }
 
-/** Copy a miner chunk for api2: its job id, no miner-reported usage, no miner fields, and
- *  only the logprobs the customer asked for (the gateway always requests them, for spot checks). */
-function clean(chunk: any, id: string, model: string, logprobs: number | null) {
-  const choices = (Array.isArray(chunk?.choices) ? chunk.choices : []).map((c: any) => {
-    if (!c || typeof c !== 'object') return c;
-    const { logprobs: lp, ...rest } = c;
-    if (logprobs === null || !lp) return rest;
-    return { ...rest, logprobs: { ...lp, content: Array.isArray(lp.content)
-      ? lp.content.map((p: any) => ({ ...p, top_logprobs: Array.isArray(p?.top_logprobs) ? p.top_logprobs.slice(0, logprobs) : [] })) : lp.content } };
-  });
+/** The chunk api2 receives: the canonical choice (lib/chunk.ts, exactly what is billed) under the job id, no
+ *  miner-reported usage, and only the logprobs the customer asked for (the gateway always requests them). */
+function clean(c: MinerChoice | null, id: string, model: string, logprobs: number | null) {
+  const choices = c ? [{ index: 0, delta: c.delta, finish_reason: c.finish_reason,
+    ...(logprobs !== null && c.logprobs.length ? { logprobs: { content: c.logprobs.map(e => ({ token: e.token,
+      ...(e.logprob !== undefined ? { logprob: e.logprob } : {}), ...(e.bytes ? { bytes: e.bytes } : {}), top_logprobs: e.top.slice(0, logprobs) })) } } : {}) }] : [];
   return { id, object: 'chat.completion.chunk', created: Math.floor(Date.now() / 1000), model, choices };
 }
 
@@ -196,25 +201,37 @@ export async function chat(deps: AppDeps, request: Request, zdr=false): Promise<
   const wantLogprobs = body.logprobs === true ? Math.min(Math.max(Number(body.top_logprobs ?? 0), 0), 20) : null;
   const upstream = minerRequest(body, maxOutput, Math.max(5, wantLogprobs ?? 0));
   const positions: Position[] = [];
-  const observe = (raw: unknown) => { if (positions.length < SPOT_POSITIONS) positions.push(...positionsFromChunks([raw]).slice(0, SPOT_POSITIONS - positions.length)); };
+  const observe = (c: MinerChoice | null) => { if (c && positions.length < SPOT_POSITIONS)
+    for (const e of c.logprobs.slice(0, SPOT_POSITIONS - positions.length)) positions.push({ token: e.token, top: e.top.map(t => ({ token: t.token, logprob: t.logprob })) }); };
+  // Tool calls are only delivered and billed when the customer offered tools (`functions` never reaches a miner).
+  const tools = Array.isArray(body.tools) && body.tools.length > 0;
   const abort = new AbortController();
   request.signal.addEventListener('abort', () => abort.abort(), { once: true });
-  const counter = new TokenCounter(tk);
+  const counter = new TokenCounter(tk, tools);
   const sampleDecode = tk && Math.random() < 0.25 ? {
-    firstTokens: (chunk: unknown) => { const first = new TokenCounter(tk); first.add(chunk); return first.delivered(); },
+    firstTokens: (chunk: unknown) => { const first = new TokenCounter(tk, tools); first.add(chunk); return first.delivered(); },
     delivered: () => counter.delivered(),
   } : {};
 
   // Wait for the first chunk: a dead miner is then a clean 429 and api2 serves the request elsewhere.
   // The picked miner can fail before its first token: try up to two others.
-  let hotkey: string | null = picked, iterator!: AsyncIterator<unknown>, first!: IteratorResult<unknown>, served = false, tier = deps.hub.tierOf(picked) ?? 'private';
+  let hotkey: string | null = picked, iterator!: AsyncIterator<unknown>, head: unknown[] = [], served = false, tier = deps.hub.tierOf(picked) ?? 'private';
   const tried = new Set<string>();
   for (let attempt = 0; attempt < 3 && hotkey && !abort.signal.aborted; attempt++) {
     tried.add(hotkey); tier = deps.hub.tierOf(hotkey) ?? tier;
     try {
       iterator = deps.hub.serve(hotkey, upstream, abort.signal, {...sampleDecode, promptTokens:inputTokens,
         draining:()=>!!deps.draining, first:()=>deps.metrics?.observe('kitani_subnet_ttft_seconds', (performance.now()-started)/1000,{tier})})[Symbol.asyncIterator]();
-      first = await iterator.next(); served = true;
+      // Served means generated: read (and hold) chunks until one carries output the customer receives. A stream that
+      // ends first (no chunk, or only empty, role, finish, usage or malformed chunks) served nothing: next miner.
+      head = [];
+      while (true) {
+        const n = await iterator.next();
+        if (n.done) { await iterator.return?.(undefined); throw new Error('empty_stream'); }
+        head.push(n.value);
+        if (minerChoice(n.value, tools)?.generated) break;
+      }
+      served = true;
       break;
     } catch {
       deps.metrics?.inc('kitani_subnet_miner_failures_total', { tier: deps.hub.tierOf(hotkey) ?? 'gone' });
@@ -238,7 +255,8 @@ export async function chat(deps: AppDeps, request: Request, zdr=false): Promise<
     const completion = Math.min(counter.count(), maxOutput);
     deps.metrics?.inc('kitani_subnet_usage_source_total', { source: counter.source() });
     // Credit is the amount api2 finally charges for this job, looked up when the epoch closes.
-    await deps.epochs.recordServed(jobId, minerHotkey, body.model).catch(e => console.error('record served', e));
+    if (counter.uncheckable()) deps.metrics?.inc('kitani_subnet_uncheckable_total', { tier });
+    else await deps.epochs.recordServed(jobId, minerHotkey, body.model).catch(e => console.error('record served', e));
     if (counter.missingLogprobs()) {
       // A real model server always sends the logprobs it was asked for: this miner is dodging spot checks.
       deps.metrics?.inc('kitani_subnet_missing_logprobs_total', { tier });
@@ -257,8 +275,11 @@ export async function chat(deps: AppDeps, request: Request, zdr=false): Promise<
     return { prompt_tokens: prompt, completion_tokens: completion, total_tokens: prompt + completion, prompt_tokens_details: { cached_tokens: cached } };
   })();
   const chunks = async function* () {
-    if (!first.done) yield first.value;
-    while (true) { const n = await iterator.next(); if (n.done) return; yield n.value; }
+    // Always release the miner stream (its slot and queued chunks), however the reader stops.
+    try {
+      yield* head;
+      while (true) { const n = await iterator.next(); if (n.done) return; yield n.value; }
+    } finally { await iterator.return?.(undefined); }
   };
   const headers = { 'x-kitani-job': jobId, 'x-kitani-tier': tier, ...(zdr?{'x-kitani-zdr':'true'}:{}) };
 
@@ -268,9 +289,10 @@ export async function chat(deps: AppDeps, request: Request, zdr=false): Promise<
         let finishReason: string | null = null;
         try {
           for await (const raw of chunks()) {
-            observe(raw); cachedFrom(raw); counter.add(raw); const c = clean(raw, jobId, body.model, wantLogprobs);
-            for (const ch of c.choices) if (ch?.finish_reason) finishReason = ch.finish_reason;
-            if (c.choices.length) controller.enqueue(encodeEvent(c));
+            const choice = minerChoice(raw, tools);
+            observe(choice); cachedFrom(raw); counter.addChoice(choice);
+            if (choice?.finish_reason) finishReason = choice.finish_reason;
+            if (choice) controller.enqueue(encodeEvent(clean(choice, jobId, body.model, wantLogprobs)));
           }
         } catch { /* miner failed mid-stream: api2 bills what was delivered */ }
         try {
@@ -287,29 +309,35 @@ export async function chat(deps: AppDeps, request: Request, zdr=false): Promise<
     return new Response(stream, { headers: { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', ...headers } });
   }
 
-  let content = '', reasoning = '', reasoningField = 'reasoning_content', finish_reason: string | null = null;
-  const toolCalls: any[] = [];
+  let content = '', reasoning = '', refusal = '', reasoningField = 'reasoning_content', finish_reason: string | null = null;
+  const toolCalls = new Map<number, { id?: string; type: 'function'; function: { name: string; arguments: string } }>();
   try {
     for await (const raw of chunks()) {
-      observe(raw); cachedFrom(raw); counter.add(raw); const c = clean(raw, jobId, body.model, wantLogprobs);
-      const choice = c.choices[0], delta = choice?.delta ?? {};
-      if (typeof delta.content === 'string') content += delta.content;
+      // Everything billed is assembled here: the same canonical choice, field for field.
+      const choice = minerChoice(raw, tools);
+      observe(choice); cachedFrom(raw); counter.addChoice(choice);
+      if (!choice) continue;
+      const delta = choice.delta;
+      if (delta.content) content += delta.content;
       // vLLM 0.27 streams thinking as `reasoning`, older servers as `reasoning_content`: keep whichever arrived.
-      if (typeof delta.reasoning === 'string') { reasoning += delta.reasoning; reasoningField = 'reasoning'; }
-      if (typeof delta.reasoning_content === 'string') reasoning += delta.reasoning_content;
-      if (Array.isArray(delta.tool_calls)) for (const t of delta.tool_calls) {
-        const i = t.index ?? 0; toolCalls[i] ??= { id: t.id, type: 'function', function: { name: '', arguments: '' } };
-        if (t.id) toolCalls[i].id = t.id;
-        if (t.function?.name) toolCalls[i].function.name += t.function.name;
-        if (t.function?.arguments) toolCalls[i].function.arguments += t.function.arguments;
+      if (delta.reasoning) { reasoning += delta.reasoning; reasoningField = 'reasoning'; }
+      if (delta.reasoning_content) reasoning += delta.reasoning_content;
+      if (delta.refusal) refusal += delta.refusal;
+      for (const t of delta.tool_calls ?? []) {
+        let call = toolCalls.get(t.index);
+        if (!call) toolCalls.set(t.index, call = { type: 'function', function: { name: '', arguments: '' } });
+        if (t.id) call.id = t.id;
+        call.function.name += t.function.name ?? '';
+        call.function.arguments += t.function.arguments ?? '';
       }
-      if (choice?.finish_reason) finish_reason = choice.finish_reason;
+      if (choice.finish_reason) finish_reason = choice.finish_reason;
     }
   } catch {}
   const usage = await finish();
   const message: any = { role: 'assistant', content };
   if (reasoning) message[reasoningField] = reasoning;
-  if (toolCalls.length) message.tool_calls = toolCalls.filter(Boolean);
+  if (refusal) message.refusal = refusal;
+  if (toolCalls.size) message.tool_calls = [...toolCalls].sort(([a], [b]) => a - b).map(([, call]) => call);
   return Response.json({ id: jobId, object: 'chat.completion', created: Math.floor(Date.now() / 1000), model: body.model,
     choices: [{ index: 0, message, finish_reason: finish_reason ?? 'stop' }], usage }, { headers });
 }
