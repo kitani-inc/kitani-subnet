@@ -123,7 +123,7 @@ export class Hub {
         }
         return;
       case 'open_gpu_evidence':
-        await this.o.openDevicePilot?.observe(socket, f.evidence, () => s.state === 'serving' && s.tier === 'open')
+        await this.o.openDevicePilot?.observe(socket, f.evidence, () => s.state === 'serving' && s.tier === 'open', f.reason)
           .catch(() => console.warn('Open GPU pilot observation unavailable'));
         return;
       case 'pong': return;

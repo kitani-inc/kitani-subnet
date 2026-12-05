@@ -82,3 +82,17 @@ test('reconfirmation requires fresh matching evidence from both active hotkeys',
     'gpu_access_observed','shared_gpu_access','shared_gpu_access','shared_gpu_access_reconfirmed'
   ]);
 });
+
+test('only allowlisted miner-reported reasons accompany unavailable outcomes',async()=>{
+  const events:{event:string;reason?:string}[]=[];
+  const p=new OpenDevicePilot(null,async()=>new Set(['a','b']),async()=>{throw Error('unexpected');},
+    (_key,_model,event,reason)=>events.push({event,reason}));
+  for(const [key,reason] of [['a','corelib_unsupported_arch'],['b','shared_gpu_access']]){
+    const socket={send:()=>{},close:()=>{}};
+    await p.challenge(socket,key,'m',()=>true);
+    await p.observe(socket,[],()=>true,reason);
+  }
+  expect(events.filter(e=>e.event!=='challenge_sent')).toEqual([
+    {event:'single_gpu_evidence_unavailable',reason:'corelib_unsupported_arch'},
+    {event:'single_gpu_evidence_unavailable',reason:undefined}]);
+});

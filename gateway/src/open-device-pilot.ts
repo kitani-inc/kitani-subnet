@@ -2,6 +2,9 @@
 import { randomBytes } from 'node:crypto';
 import type { Socket } from './hub';
 
+const collectorReasons = new Set(['corelib_unsupported_arch','corelib_missing','nvml_unavailable',
+  'corelib_timeout','corelib_failed','invalid_collector','multiple_reports','no_report','invalid_report','collector_failed']);
+
 export class OpenDevicePilot {
   private pending = new WeakMap<Socket, { hotkey: string; model: string; nonce: string; until: number; live: () => boolean; timer: ReturnType<typeof setTimeout> }>();
   private verifying = 0;
@@ -10,8 +13,8 @@ export class OpenDevicePilot {
 
   constructor(private volunteers: ReadonlySet<string> | null, private approved: () => Promise<ReadonlySet<string>>,
     private verify: (nonce: string, evidence: unknown[]) => Promise<string | null>,
-    private record = (hotkey: string, model: string, outcome: string) =>
-      console.info(JSON.stringify({ event: 'open_gpu_pilot', hotkey, model, outcome })),
+    private record = (hotkey: string, model: string, outcome: string, miner_reported_reason?: string) =>
+      console.info(JSON.stringify({ event: 'open_gpu_pilot', hotkey, model, outcome, miner_reported_reason })),
     private now = Date.now) {
     if (volunteers && volunteers.size > 4) throw new Error('Select at most four open GPU pilot hotkeys');
   }
@@ -35,14 +38,15 @@ export class OpenDevicePilot {
     socket.send(JSON.stringify({ type: 'open_gpu_challenge', model, nonce }));
   }
 
-  async observe(socket: Socket, evidence: unknown, live: () => boolean) {
+  async observe(socket: Socket, evidence: unknown, live: () => boolean, reason?: unknown) {
     const p = this.pending.get(socket);
     this.pending.delete(socket);
     if (!p) return;
     clearTimeout(p.timer);
     if (!live() || this.now() >= p.until) return this.record(p.hotkey, p.model, 'response_expired');
     let device: string | null = null;
-    if (!Array.isArray(evidence) || evidence.length !== 1) return this.record(p.hotkey, p.model, 'single_gpu_evidence_unavailable');
+    if (!Array.isArray(evidence) || evidence.length !== 1) return this.record(p.hotkey, p.model, 'single_gpu_evidence_unavailable',
+      typeof reason === 'string' && collectorReasons.has(reason) ? reason : undefined);
     if (this.verifying >= 4) return this.record(p.hotkey, p.model, 'verifier_busy');
     this.verifying++;
     try { device = await this.verify(p.nonce, evidence); }
