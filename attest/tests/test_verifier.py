@@ -123,12 +123,24 @@ def test_authenticated_device_requires_matching_nonce_single_gpu_and_uuid():
     assert verified_device(token, "other", b"one", 1) is None
     assert verified_device(token, "abc", b"one", 2) is None
 
+    def device(ueid, **kwargs):
+        claims.pop("x-nvidia-gpu-uuid", None)
+        claims["ueid"] = ueid
+        encoded = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode()
+        evidence = json.dumps([{}, {"REMOTE_GPU_CLAIMS": [[], {"gpu": "header."+encoded+".sig"}]}])
+        return verified_device(evidence, "abc", b"one", 1, **kwargs)
+    assert device("123") is None
+    assert device("123", open_pilot=True) != device("456", open_pilot=True)
+    assert device("123", open_pilot=True) == device("0123", open_pilot=True)
+    assert device("", open_pilot=True) is None
+
 
 def test_open_pilot_only_returns_gpu_identity():
     challenge = nonce()
     evidence = [{"evidence":"test", "certificate":"test"}]
     class Verified:
-        def verify(self, items, nonce_hex):
+        def verify(self, items, nonce_hex, *, open_pilot):
+            assert open_pilot
             assert items == evidence and nonce_hex == challenge
             return 1, "a"*64
     c = TestClient(create_app(make(gpu=Verified())))

@@ -41,7 +41,7 @@ class Verdict:
 
 
 class GpuVerifier(Protocol):
-    def verify(self, evidence: object, nonce_hex: str) -> int | tuple[int, Optional[str]]:
+    def verify(self, evidence: object, nonce_hex: str, *, open_pilot: bool = False) -> int | tuple[int, Optional[str]]:
         """Return the number of verified GPUs, or raise ValueError."""
 
 

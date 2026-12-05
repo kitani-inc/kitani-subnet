@@ -25,11 +25,12 @@ export class Challenges {
   private sweep() { const t = this.now(); for (const [n, e] of this.open) if (e < t) this.open.delete(n); }
 }
 
-export const RECOMMENDED_MINER_VERSION = '0.2.3';
+export const RECOMMENDED_MINER_VERSION = '0.2.4';
 
 export type Tier = 'private' | 'open';
 export interface Hello {
   open_gpu_pilot?: boolean;
+  open_gpu_refresh?: boolean;
   type: 'hello'; hotkey: string; session_key: string;
   models: { id: string; max_concurrency: number }[];
   /** 'private' = TEE-attested (default). 'open' = any GPU, model-verified and spot-checked only. */

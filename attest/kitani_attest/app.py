@@ -35,7 +35,7 @@ def create_app(verifier: Verifier) -> FastAPI:
         if verifier.gpu is None:
             return {"device": None}
         try:
-            result = verifier.gpu.verify(body.evidence, body.nonce)
+            result = verifier.gpu.verify(body.evidence, body.nonce, open_pilot=True)
         except Exception:
             return {"device": None}
         return {"device": result[1] if isinstance(result, tuple) and result[0] == 1 else None}

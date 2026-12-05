@@ -38,6 +38,7 @@ export interface MinerBehaviour {
   dieAfter?: number;         // close socket after N customer chunks
   stall?: boolean;           // never answer serve requests
   forgeOtherStream?: boolean;// try to inject frames into a stream id it did not get
+  openGpuEvidence?: unknown[];
   attestation?: (nonce: string, sessionKey: string) => object;
   tier?: 'private' | 'open';
   signedTier?: 'private' | 'open';   // sign one tier, claim another (tamper test)
@@ -64,8 +65,10 @@ export async function connectMiner(url: string, models: string[], b: MinerBehavi
     if (f.type === 'challenge') {
       const hello = { hotkey, session_key: sessionKey, models: models.map(id => ({ id, max_concurrency: b.slots ?? 4 })), tier: b.tier };
       const signed = { ...hello, tier: b.signedTier ?? b.tier };
-      ws.send(JSON.stringify({ type: 'hello', ...hello, version: 'test', ...(b.gpu ? { gpu_class: b.gpu } : {}),
+      ws.send(JSON.stringify({ type: 'hello', ...hello, version: 'test', open_gpu_pilot: !!b.openGpuEvidence, ...(b.gpu ? { gpu_class: b.gpu } : {}),
         signature: u8aToHex(sr25519Sign(helloMessage(f.nonce, signed), pair)) }));
+    } else if (f.type === 'open_gpu_challenge') {
+      ws.send(JSON.stringify({type:'open_gpu_evidence', evidence:b.openGpuEvidence}));
     } else if (f.type === 'attest') {
       ws.send(JSON.stringify({ type: 'attestation', ...(b.attestation?.(f.nonce, sessionKey) ?? { tdx_quote: 'ab'.repeat(32), report_data: reportData(f.nonce, sessionKey) }) }));
     } else if (f.type === 'admit' || f.type === 'deny') resolveAdmit(f);

@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { testDatabase, initializeTestDatabase } from './db';
 import { ContextLimits } from '../src/context';
 import { Attestor } from '../src/attestation';
+import { OpenDevicePilot } from '../src/open-device-pilot';
 import { Hub, OPEN } from '../src/hub';
 import { Epochs } from '../src/scoring';
 import { serve, type AppDeps } from '../src/app';
@@ -567,4 +568,27 @@ test('public demand counts distinct served jobs in completed UTC hours and exclu
   expect(await response.json()).toEqual({end, rows:[
     {at:end-hour,model:'m/a',requests:2},{at:end-hour,model:'m/b',requests:1},
   ]});
+});
+
+test('open miner without device evidence keeps admission, routing and epoch weight', async()=>{
+  const events:string[]=[];
+  hub['o'].openDevicePilot=new OpenDevicePilot(null,async()=>new Set(hub.hotkeys()),async()=>{throw Error('unexpected verifier call');},
+    (_key,_model,event)=>events.push(event));
+  try {
+    const {m,verdict}=await join_({...honest,tier:'open',openGpuEvidence:[]});
+    expect(verdict.type).toBe('admit');
+    const job='unattested-open-job';
+    const res=await chat(msg,INTERNAL,'open',job);
+    expect(res.status).toBe(200);
+    await res.text();
+    expect(events).toContain('single_gpu_evidence_unavailable');
+    await settle(job,1);
+    await hub.liveness(m.hotkey);
+    const checks=await sql`SELECT kind,ok FROM subnet_checks WHERE hotkey=${m.hotkey}`;
+    expect(checks.every((c:{ok:boolean})=>c.ok)).toBe(true);
+    const epoch=epochs.current();
+    const end=new Epochs(sql,'22'.repeat(32),132,360,'OWNER',()=>clock+5_000_000,epoch);
+    const result=JSON.parse((await end.close(epoch)).payload);
+    expect(result.weights).toEqual([{hotkey:m.hotkey,weight:1}]);
+  } finally { hub['o'].openDevicePilot=undefined; }
 });

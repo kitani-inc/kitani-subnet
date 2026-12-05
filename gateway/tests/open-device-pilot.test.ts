@@ -51,3 +51,34 @@ test('all-approved observations distinguish missing evidence and verifier outage
   await pilot.observe(socket,[{}],()=>true);
   expect(events).toEqual(['challenge_sent','single_gpu_evidence_unavailable','challenge_sent','verifier_unavailable']);
 });
+
+test('reassigned rental after disconnect has no concurrent device conflict',async()=>{
+  const outcomes:string[]=[];
+  const p=new OpenDevicePilot(null,async()=>new Set(['a','b']),async()=>'a'.repeat(64),
+    (_k,_m,outcome)=>outcomes.push(outcome));
+  let active=true;
+  for (const [key,live] of [['a',()=>active],['b',()=>true]] as const) {
+    const socket={send:()=>{},close:()=>{}};
+    await p.challenge(socket,key,'m',live);
+    await p.observe(socket,[{}],live);
+    active=false;
+  }
+  expect(outcomes.filter(o=>o==='gpu_access_observed')).toHaveLength(2);
+  expect(outcomes).not.toContain('shared_gpu_access');
+});
+
+test('reconfirmation requires fresh matching evidence from both active hotkeys',async()=>{
+  let now=0;
+  const outcomes:string[]=[];
+  const p=new OpenDevicePilot(null,async()=>new Set(['a','b']),async()=>'c'.repeat(64),
+    (_key,_model,event)=>outcomes.push(event),()=>now);
+  const sockets={a:{send:()=>{},close:()=>{}},b:{send:()=>{},close:()=>{}}};
+  for (const key of ['a','b','a','b'] as const) {
+    now+=61_000;
+    await p.challenge(sockets[key],key,'m',()=>true);
+    await p.observe(sockets[key],[{}],()=>true);
+  }
+  expect(outcomes.filter(x=>x!=='challenge_sent')).toEqual([
+    'gpu_access_observed','shared_gpu_access','shared_gpu_access','shared_gpu_access_reconfirmed'
+  ]);
+});

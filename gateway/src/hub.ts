@@ -200,10 +200,16 @@ export class Hub {
     if (!admitted.length) return this.deny(s.socket, 'no_verified_models');
     s.state = 'serving'; s.servingSince = this.now();
     s.socket.send(JSON.stringify({ type: 'admit', models: admitted, results }));
-    if (s.tier === 'open' && admitted.length === 1 && s.hello?.open_gpu_pilot === true) {
-      void this.o.openDevicePilot?.challenge(s.socket, s.hello.hotkey, admitted[0], () => s.state === 'serving')
-        .catch(() => console.warn('Open GPU pilot challenge unavailable'));
-    }
+    this.challengeOpenDevice(s, admitted);
+  }
+
+  private challengeOpenDevice(s: Session, models: string[]) {
+    if (s.tier !== 'open' || models.length !== 1 || !s.hello?.open_gpu_pilot) return;
+    const model = models[0], hotkey = s.hello.hotkey;
+    const live = () => this.byHotkey.get(hotkey) === s && s.state === 'serving' &&
+      !s.draining && s.models.get(model)?.verified === true;
+    void this.o.openDevicePilot?.challenge(s.socket, hotkey, model, live)
+      .catch(() => console.warn('Open GPU pilot challenge unavailable'));
   }
 
   /** A model shipped without a reference: the first miner whose probe answers are complete logprob streams
@@ -287,7 +293,15 @@ export class Hub {
       await this.o.events.check(hotkey, 'verify', score.pass, model, score.reason);
       if (!score.pass) { slot.verified = false; logScore('recheck', hotkey, model, score); }
     }
-    if (![...s.models.values()].some(m => m.verified)) this.deny(s.socket, 'verification_failed');
+    const admitted = [...s.models].filter(([, slot]) => slot.verified).map(([id]) => id);
+    if (!admitted.length) this.deny(s.socket, 'verification_failed');
+
+  }
+
+  async refreshOpenDevice(hotkey: string) {
+    const s = this.byHotkey.get(hotkey);
+    if (!s || s.state !== 'serving' || s.draining || s.hello?.open_gpu_refresh !== true) return;
+    this.challengeOpenDevice(s, [...s.models].filter(([,slot]) => slot.verified).map(([model]) => model));
   }
 
   /** Liveness: a tiny probe on one verified model. */

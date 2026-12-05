@@ -1,3 +1,5 @@
+import { randomBytes, randomInt } from 'node:crypto';
+import { compareCapacity } from './capacity-canary';
 import { OpenDevicePilot } from './open-device-pilot';
 import { deviceClaimer } from './device-claims';
 import {DatabaseZdrPolicy} from './zdr';
@@ -128,42 +130,57 @@ for (const signal of ['SIGTERM', 'SIGINT'] as const) process.on(signal, async ()
 const probeKeys = (process.env.KITANI_CAPACITY_CANARY_KEYS || '').split(',').filter(Boolean);
 if (probeKeys.length) {
   const model = process.env.KITANI_CAPACITY_CANARY_MODEL;
-  if (!model || !fingerprints.has(model) || probeKeys.length > 4 || new Set(probeKeys).size !== probeKeys.length)
-    throw new Error('Expected a configured model and at most four distinct canary hotkeys');
+  if (!model || !fingerprints.has(model) || probeKeys.length > 5 || new Set(probeKeys).size !== probeKeys.length)
+    throw new Error('Expected a configured model and at most five distinct canary hotkeys');
+  const firstMs = Number(process.env.KITANI_CAPACITY_CANARY_MAX_TTFT_MS);
+  const perTokenMs = Number(process.env.KITANI_CAPACITY_CANARY_MAX_TPOT_MS);
+  const hasTargets = !!(process.env.KITANI_CAPACITY_CANARY_MAX_TTFT_MS || process.env.KITANI_CAPACITY_CANARY_MAX_TPOT_MS);
+  if (hasTargets && ![firstMs,perTokenMs].every(v=>Number.isFinite(v) && v > 0))
+    throw new Error('Capacity canary requires both positive latency targets');
+  const targets = hasTargets ? {firstMs,perTokenMs} : undefined;
   let probing = false;
   setInterval(async () => {
     if (stopping || probing) return;
-    const ready = probeKeys.every(key => {
+    const slotFor = (key: string) => {
       const state = hub.supportState(key);
-      const slot = state?.models.find(m => m.id === model);
-      return state?.serving && !state.draining && slot?.verified && !slot.holding && slot.active === 0;
+      return state?.serving && !state.draining ? state.models.find(m => m.id === model) : undefined;
+    };
+    const depth = Math.min(1 + randomInt(2), ...probeKeys.map(k => slotFor(k)?.max ?? 0));
+    const ready = () => !stopping && depth > 0 && probeKeys.every(k => {
+      const slot = slotFor(k);
+      return slot?.verified && !slot.holding && slot.active === 0 && slot.max >= depth;
     });
-    if (!ready) return;
+    if (!ready()) return;
     probing = true;
     try {
-      const results = await Promise.all(probeKeys.map(async hotkey => {
+      const comparison = await compareCapacity(probeKeys, depth, ready, async hotkey => {
+        const phrase = randomBytes(16).toString('hex');
         const start = performance.now();
-        let first: number | null = null, last = 0, firstText = '', text = '', completed = false;
+        let first: number | null = null, last = 0, firstChunk = '', text = '', finished = false;
         try {
-          const body = {model, stream: true, messages: [{role: 'user', content: 'List four colors.'}], max_tokens: 16};
+          const body = {model, stream: true, messages: [{role:'user',content:'Reply with exactly this string: '+phrase}], max_tokens:96};
           for await (const chunk of hub.serve(hotkey, body, AbortSignal.timeout(12000))) {
             const choice = (chunk as {choices?: {delta?: {content?: string}; finish_reason?: string}[]}).choices?.[0];
-            if (typeof choice?.delta?.content === 'string' && choice.delta.content.length) {
+            const part = choice?.delta?.content;
+            if (typeof part === 'string' && part) {
               last = performance.now() - start;
-              if (first === null) { first = last; firstText = choice.delta.content; }
-              if (text.length + choice.delta.content.length > 8192) break;
-              text += choice.delta.content;
+              if (first === null) { first = last; firstChunk = part; }
+              if (text.length + part.length > 8192) break;
+              text += part;
             }
-            if (choice?.finish_reason) completed = true;
+            if (choice?.finish_reason === 'stop') finished = true;
           }
-        } catch { completed = false; }
-        const tk = tokenizers.get(model);
-        const tokensAfterFirst = tk ? tk.count(text) - tk.count(firstText) : 0;
-        const tps = completed && first !== null && last > first && tokensAfterFirst > 0 ? 1000 * tokensAfterFirst / (last - first) : null;
-        return {hotkey, visible_decode_tokens_per_second: tps, first_content_ms: first, elapsed_ms: performance.now() - start, completed: completed && first !== null};
-      }));
-      console.info(JSON.stringify({event: 'capacity_canary', model, results}));
-    } finally { probing = false; }
+        } catch { finished = false; }
+        const completed = finished && text.trim() === phrase;
+        const tokenizer = tokenizers.get(model);
+        const tokens = completed && tokenizer ? tokenizer.count(text) : null;
+        const afterFirst = tokens !== null && tokenizer ? tokens - tokenizer.count(firstChunk) : 0;
+        return {completed, tokens, decode_ms_per_token:afterFirst > 0 && first !== null && last > first ? (last-first)/afterFirst : null,
+          first_content_ms:first, elapsed_ms:performance.now()-start};
+      }, randomInt(2) === 0, performance.now.bind(performance), targets);
+      console.info(JSON.stringify({event:'capacity_canary', model, targets, ...comparison}));
+    } catch { console.warn('Capacity canary unavailable'); }
+    finally { probing = false; }
   }, 900_000);
 }
 
@@ -172,6 +189,7 @@ const every = (seconds: number, fn: (hotkey: string) => Promise<void>) => setInt
   for (const h of hub.hotkeys()) setTimeout(() => fn(h).catch(console.error), Math.random() * seconds * 500);
 }, seconds * 1000);
 every(config.livenessSeconds, h => hub.liveness(h));
+if (pilotSetting) every(300, h => hub.refreshOpenDevice(h));
 every(config.verifySeconds, h => hub.reverify(h));
 setInterval(() => hub.expire(), 60_000);
 console.log(`kitani-subnet gateway on :${server.port} netuid=${config.netuid} tee=${config.tee} epoch_pubkey=${epochs.publicKey}`);
