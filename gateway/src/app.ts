@@ -1,3 +1,4 @@
+import { RECOMMENDED_MINER_VERSION } from './identity';
 import type {ZdrPolicy} from './zdr';
 import type { Server, ServerWebSocket } from 'bun';
 import { validateChat, type ChatRequest } from './lib/chat';
@@ -336,7 +337,7 @@ export function leaderboard(deps: AppDeps) {
         epoch_requests: s?.requests ?? 0, gpu: o?.gpu ?? null, slots: o?.slots ?? {},
         last_weight: weight.get(hotkey) ?? 0, last_uptime: st?.uptime ?? null, last_gated: st?.gated ?? null };
     }).sort((a, b) => b.last_weight - a.last_weight || b.epoch_requests - a.epoch_requests || a.hotkey.localeCompare(b.hotkey));
-    return { updated: Date.now(),
+    return { updated: Date.now(), recommended_miner_version: RECOMMENDED_MINER_VERSION,
       epoch: { current: live.epoch, started: live.started, ends: live.ends, last_closed: closed?.epoch ?? null }, miners };
   })();
   boards.set(deps, { at: Date.now(), value });

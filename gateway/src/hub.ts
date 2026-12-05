@@ -1,4 +1,4 @@
-import { Challenges, verifyHello, type Hello, type Tier } from './identity';
+import { RECOMMENDED_MINER_VERSION, Challenges, verifyHello, type Hello, type Tier } from './identity';
 import type { Attestor, AttestationFrame, Verdict } from './attestation';
 import { adoptPrimary, awaitingFirstHost, usableAsReference, minerRequest, positionsFromChunks, probeBody, realisticMaxTokens, scoreAny, nearPrimary, referenceCount, MAX_SEEDED_PER_GPU, gpuType, seededThresholds, MAX_SEEDED_PER_MODEL, type Fingerprint, type Position, type Score } from './verify';
 
@@ -87,7 +87,7 @@ export class Hub {
   open(socket: Socket, ip = '') {
     const nonce = this.challenges.issue();
     this.sessions.set(socket, { socket, nonce, state: 'challenged', ip, tier: 'private', models: new Map() });
-    socket.send(JSON.stringify({ type: 'challenge', nonce, tee: this.o.attestor !== null, open_tier: !!this.o.openTier, protocol: 'kitani-subnet/v1', features: ['drain'], recommended_version: '0.2.0' }));
+    socket.send(JSON.stringify({ type: 'challenge', nonce, tee: this.o.attestor !== null, open_tier: !!this.o.openTier, protocol: 'kitani-subnet/v1', features: ['drain'], recommended_version: RECOMMENDED_MINER_VERSION }));
   }
 
   close(socket: Socket) {

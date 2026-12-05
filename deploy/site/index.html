@@ -37,6 +37,11 @@
   tr:last-child td { border-bottom:0; }
   td.num, th.num { text-align:right; font-variant-numeric:tabular-nums; }
   .dot { display:inline-block; width:8px; height:8px; border-radius:50%; background:var(--off); margin-right:6px; vertical-align:1px; }
+  .indicator { display:inline-flex; align-items:center; gap:.4em; }
+  .indicator::before { content:''; width:.55em; height:.55em; border-radius:50%; background:var(--off); }
+  .indicator.current::before { background:var(--ok); }
+  .indicator.upgrade::before { background:#ca8a04; }
+  .indicator.gated::before { background:#dc2626; }
   .dot.on { background:var(--ok); }
   .hk { font:13px ui-monospace,SFMono-Regular,Menlo,monospace; text-decoration:none; border-bottom:1px dotted var(--muted); }
   .pill { display:inline-block; font-size:12px; border:1px solid var(--line); border-radius:999px; padding:0 8px; margin-right:4px; color:var(--muted); }
@@ -101,10 +106,10 @@
     <div class="scroll">
       <table>
         <thead><tr>
-          <th scope="col">Rank</th><th scope="col">UID</th><th>Hotkey</th><th>Models</th><th>Tier</th>
+          <th scope="col">Rank</th><th scope="col">UID</th><th>Hotkey</th><th scope="col">Miner software</th><th>Models</th><th>Tier</th>
           <th class="num">Requests</th><th class="num">Uptime</th><th class="num">Weight</th>
         </tr></thead>
-        <tbody id="lb-rows"><tr><td colspan="8" class="empty">Loading…</td></tr></tbody>
+        <tbody id="lb-rows"><tr><td colspan="9" class="empty">Loading…</td></tr></tbody>
       </table>
     </div>
     <p class="note">Requests are for the current epoch (about 72 minutes). Uptime and Weight are from the last closed epoch, the signed result validators set on chain. Refreshes every 30 seconds.</p>
@@ -203,6 +208,17 @@
     for (const [model, ms] of [...byModel].sort((a, b) => b[1].length - a[1].length)) box.append(pool(model, ms));
   }
   let miners = null;
+  // Older gateways omit this field during the 0.2.0 rollout.
+  let recommended = '0.2.0';
+  function softwareBadge(version) {
+    const parse = v => /^\d{1,4}\.\d{1,4}\.\d{1,4}$/.test(v) ? v.split('.').map(Number) : null;
+    const actual = parse(version), target = parse(recommended);
+    if (!actual || !target) return el('span', { class: 'muted' }, 'Unknown');
+    const difference = actual.map((n, i) => n - target[i]).find(n => n !== 0) || 0;
+    const label = difference < 0 ? 'Update available' : difference > 0 ? 'Newer build' : 'Current';
+    return el('span', { class: 'indicator ' + (difference < 0 ? 'upgrade' : difference === 0 ? 'current' : ''),
+      title: 'Self-reported miner software. Recommended: ' + recommended }, version + ' · ' + label);
+  }
   function renderRows() {
     if (!miners) return;
     const body = $('lb-rows'); body.replaceChildren();
@@ -216,7 +232,8 @@
       tr.append(el('td', {}, m.uid ?? '–'));
       const who = el('td'); who.append(el('span', { class: 'dot' + (m.online ? ' on' : ''), title: m.online ? 'Online' : 'Offline' }));
       who.append(el('a', { class: 'hk', href: 'https://taostats.io/hotkey/' + encodeURIComponent(m.hotkey), title: m.hotkey, target: '_blank', rel: 'noopener' }, short(m.hotkey)));
-      tr.append(who);
+      const software = el('td'); software.append(softwareBadge(m.miner_version));
+      tr.append(who, software);
       const models = el('td'); if (m.models.length) m.models.forEach(x => models.append(el('span', { class: 'pill', title: x }, model(x)))); else models.append(el('span', { class: 'muted' }, '–'));
       tr.append(models);
       tr.append(el('td', { class: 'muted' }, m.tier || '–'));
@@ -224,12 +241,14 @@
       tr.append(el('td', { class: 'num' }, m.last_uptime === null ? '–' : Math.round(m.last_uptime * 100) + '%'));
       const w = el('td', { class: 'num' }); const wrap = el('span', { class: 'w' });
       const bar = el('i'); bar.style.width = Math.round(40 * m.last_weight / top) + 'px';
-      wrap.append(bar, el('span', {}, (m.last_weight * 100).toFixed(1) + '%')); w.append(wrap); tr.append(w);
+      wrap.append(bar, el('span', {}, (m.last_weight * 100).toFixed(1) + '%')); w.append(wrap);
+      if (m.last_gated === true) w.append(document.createTextNode(' '), el('span', { class: 'indicator gated', title: 'Excluded by the scorer in the last closed epoch' }, 'Gated'));
+      tr.append(w);
       body.append(tr);
     });
     if (!body.children.length) {
       const tr = el('tr');
-      tr.append(el('td', { colspan: 8, class: 'empty' }, query ? 'No miner on this leaderboard matches that UID.' : 'No miners yet. Be the first.'));
+      tr.append(el('td', { colspan: 9, class: 'empty' }, query ? 'No miner on this leaderboard matches that UID.' : 'No miners yet. Be the first.'));
       body.append(tr);
     }
   }
@@ -240,6 +259,7 @@
       if (!r.ok) throw new Error(r.status);
       const b = await r.json();
       ends = b.epoch.ends; countdown();
+      recommended = b.recommended_miner_version ?? '0.2.0';
       miners = b.miners;
       pools(miners);
       $('s-online').textContent = miners.filter(m => m.online).length;
