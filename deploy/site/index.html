@@ -379,8 +379,8 @@
     if (!byModel.size) { box.append(el('div', { class: 'empty' }, 'No miners online.')); return; }
     for (const [model, ms] of [...byModel].sort((a, b) => b[1].length - a[1].length)) box.append(pool(model, ms));
   }
-  // The miner repo's newest tag. The gateway reports its own recommendation separately, and may omit it.
-  const LATEST_PUBLISHED = '0.2.2';
+  let publishedVersion = null;
+  let releaseStatus = 'checking GitHub';
   const MINER_REPO = 'https://github.com/kitani-inc/kitani-subnet-miner';
   let miners = null, board = null, recommended = null;
   const expanded = new Set(), collapsed = new Set();
@@ -393,17 +393,19 @@
 
   // Where a miner's reported version stands. Never "outdated" without a reported version to compare.
   function software(m) {
-    const mine = parse(m.miner_version), latest = parse(LATEST_PUBLISHED), rec = parse(recommended);
-    const sources = [['Latest published', LATEST_PUBLISHED], ['Gateway recommends', rec ? recommended : 'not reported by this gateway']];
+    const mine = parse(m.miner_version), latest = parse(publishedVersion), rec = parse(recommended);
+    const sources = [['Latest published', publishedVersion ?? releaseStatus], ['Gateway recommends', rec ? recommended : 'not reported by this gateway']];
     if (!mine) return { kind: 'unknown', label: 'Not reported', title: 'No version reported', reported: 'none', sources,
       todo: m.online ? 'This miner is connected but did not report a valid version, which usually means a build from before version reporting. Nothing here shows a problem.'
         : 'This miner is offline, so there is no version to compare.' };
     const base = { reported: m.miner_version, sources };
+    if (!latest) return { ...base, kind: 'unknown', label: m.miner_version, title: 'Published release unconfirmed',
+      todo: 'Check the latest release in the miner repository.', link: true };
     if (cmp(mine, latest) > 0) return { ...base, kind: 'unknown', label: m.miner_version + ' · Newer build', title: 'Newer than the latest published release', todo: 'Nothing to do. This build is ahead of the newest published tag.' };
     if (cmp(mine, latest) === 0) return { ...base, kind: 'current', label: m.miner_version + ' · Current', title: 'Running the latest published release', todo: 'Nothing to do.' };
     const meets = rec && cmp(mine, rec) >= 0;
     return { ...base, kind: 'update', label: m.miner_version + ' · Update available', title: 'A newer miner release is published',
-      todo: (meets ? 'This version meets the gateway recommendation; ' + LATEST_PUBLISHED + ' is newer. ' : '') +
+      todo: (meets ? 'This version meets the gateway recommendation; ' + publishedVersion + ' is newer. ' : '') +
         'Update at a quiet moment using the release instructions in the miner README. An older version alone does not reduce weight or earnings.', link: true };
   }
   function tipContent(key) {
@@ -558,9 +560,9 @@
     const gated = miners.filter(m => m.last_gated === true).length;
     const p = $('lb-versions'); p.replaceChildren();
     const add = (text, strong) => p.append(strong ? el('b', {}, text) : document.createTextNode(text));
-    add('Latest published miner '); add(LATEST_PUBLISHED, true);
+    add('Latest published miner '); add(publishedVersion ?? releaseStatus, true);
     add(' · gateway recommends '); add(parse(recommended) ? recommended : 'not reported', true);
-    add(' · ' + counts.current + ' current, ' + counts.update + ' with an update available, ' + counts.unknown + ' not reported or newer');
+    if (publishedVersion) add(' · ' + counts.current + ' current, ' + counts.update + ' with an update available, ' + counts.unknown + ' not reported or newer');
     if (gated) add(' · ' + gated + ' gated last epoch');
   }
   function freshness(failedAt) {
@@ -569,6 +571,22 @@
     $('lb-meta').textContent = 'Epoch ' + board.epoch.current + (board.epoch.last_closed ? ' · last closed ' + board.epoch.last_closed : '') + ' · updated ' + clock(board.updated);
     note.hidden = !failedAt;
     if (failedAt) note.textContent = 'Could not refresh at ' + clock(failedAt) + '. Showing data from ' + clock(board.updated) + ' (' + ago(board.updated) + ' old). Retrying every 30 seconds.';
+  }
+  async function refreshRelease() {
+    try {
+      const response = await fetch('https://api.github.com/repos/kitani-inc/kitani-subnet-miner/releases/latest', {
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!response.ok) throw new Error('release lookup failed');
+      const release = await response.json();
+      const version = release.tag_name?.replace(/^v/, '');
+      if (!parse(version) || release.draft || release.prerelease) throw new Error('invalid release');
+      publishedVersion = version;
+    } catch {
+      publishedVersion = null;
+      releaseStatus = 'unavailable from GitHub';
+    }
+    if (miners) { summary(); renderRows(); }
   }
   async function load() {
     try {
@@ -588,6 +606,7 @@
       freshness(Date.now()); placeTip();
     }
   }
+  refreshRelease(); setInterval(refreshRelease, 10 * 60 * 1000);
   load(); setInterval(load, 30000); setInterval(countdown, 1000);
 })();
 </script>
