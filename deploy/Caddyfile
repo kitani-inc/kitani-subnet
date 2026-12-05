@@ -7,7 +7,7 @@
 		not remote_ip {$API_HOST_IP}
 	}
 	respond @internal_denied 404
-	@other not path /v1/registry-snapshot / /leaderboard /favicon.svg /services.json /health /v1/subnet/miner /v1/subnet/epochs/latest /v1/subnet/leaderboard /internal/*
+	@other not path /v1/registry-snapshot / /leaderboard /favicon.svg /fonts/*.woff2 /services.json /health /v1/subnet/miner /v1/subnet/epochs/latest /v1/subnet/leaderboard /internal/*
 	respond @other `{"error":{"message":"Not found. The Kitani API is at https://api.kitani.ai/v1","type":"not_found"}}` 404
 	# Minimal landing page; everything else is the gateway.
 	handle /v1/registry-snapshot {
@@ -21,6 +21,12 @@
 	handle @site {
 		root * /srv/site
 		rewrite * /index.html
+		file_server
+	}
+	# The page's self-hosted fonts, the same files the provider portal serves.
+	handle /fonts/*.woff2 {
+		root * /srv/site
+		header Cache-Control "public, max-age=31536000, immutable"
 		file_server
 	}
 	# Debot Store listing (registered on chain with set_service).
