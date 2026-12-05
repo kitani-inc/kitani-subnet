@@ -1,3 +1,4 @@
+import { OpenDevicePilot } from './open-device-pilot';
 import { deviceClaimer } from './device-claims';
 import {DatabaseZdrPolicy} from './zdr';
 import { join } from 'node:path';
@@ -64,7 +65,14 @@ if (missingTokenizers.length && config.production) throw new Error(`no tokenizer
 const deviceMode = process.env.KITANI_DEVICE_MODE || 'off';
 if (!['off', 'observe', 'enforce'].includes(deviceMode)) throw new Error('Invalid KITANI_DEVICE_MODE');
 if (deviceMode !== 'off') await sql`SELECT device FROM subnet_device_claims LIMIT 0`;
+const pilotKeys = new Set((process.env.KITANI_OPEN_GPU_PILOT_KEYS || '').split(',').map(k => k.trim()).filter(Boolean));
+const zdrPolicy = new DatabaseZdrPolicy(sql);
 const hub = new Hub({
+  openDevicePilot: pilotKeys.size ? new OpenDevicePilot(pilotKeys, () => zdrPolicy.approvedHotkeys(), async (nonce, evidence) => {
+    const r = await fetch(config.attestUrl + '/v1/open-gpu', { method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ nonce, evidence }), signal: AbortSignal.timeout(20_000) });
+    return r.ok ? (await r.json() as { device?: string }).device ?? null : null;
+  }) : undefined,
   enforceDeviceClaim: deviceMode === 'enforce',
   deviceClaim: deviceMode === 'off' ? undefined : deviceClaimer(sql),
   attestor: config.tee ? new Attestor(config.attestUrl) : null,
@@ -99,7 +107,7 @@ const minerUids = registryDisabled ? undefined : async () => {
   if (!response.ok) throw new Error(`Registry UID lookup returned ${response.status}`);
   return await response.json() as Record<string, number>;
 };
-const deps = { minerUids, zdrPolicy: new DatabaseZdrPolicy(sql), context, hub, epochs, spot, tokenizers, metrics, metricsToken: config.metricsToken, draining: false, trustProxy: config.trustProxy, defaultTier: config.defaultTier,
+const deps = { minerUids, zdrPolicy, context, hub, epochs, spot, tokenizers, metrics, metricsToken: config.metricsToken, draining: false, trustProxy: config.trustProxy, defaultTier: config.defaultTier,
   limits: { handshakes: new RateLimiter(30, 30) }, supportToken:process.env.KITANI_SUPPORT_GATEWAY_TOKEN, internalKey: config.internalKey };
 const server = serve(deps, config.port);
 

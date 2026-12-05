@@ -1,3 +1,4 @@
+import type { OpenDevicePilot } from './open-device-pilot';
 import { RECOMMENDED_MINER_VERSION, Challenges, verifyHello, type Hello, type Tier } from './identity';
 import type { Attestor, AttestationFrame, Verdict } from './attestation';
 import { adoptPrimary, awaitingFirstHost, usableAsReference, minerRequest, positionsFromChunks, probeBody, realisticMaxTokens, scoreAny, nearPrimary, referenceCount, MAX_SEEDED_PER_GPU, gpuType, seededThresholds, MAX_SEEDED_PER_MODEL, type Fingerprint, type Position, type Score } from './verify';
@@ -30,6 +31,7 @@ export interface HubOptions {
   events: Events;
   deviceClaim?: (device: string, model: string, hotkey: string, expires: Date) => Promise<boolean>;
   enforceDeviceClaim?: boolean;
+  openDevicePilot?: OpenDevicePilot;
   attestationTtlMs: number;
   /** Accept miners without a TEE ('open' tier). Their traffic is only sent to customers who opt in. */
   openTier?: boolean;
@@ -117,6 +119,10 @@ export class Hub {
           this.reportDrain(s);
         }
         return;
+      case 'open_gpu_evidence':
+        await this.o.openDevicePilot?.observe(socket, f.evidence, () => s.state === 'serving' && s.tier === 'open')
+          .catch(() => console.warn('Open GPU pilot observation unavailable'));
+        return;
       case 'pong': return;
       default: return this.deny(socket, 'unknown_frame');
     }
@@ -191,6 +197,10 @@ export class Hub {
     if (!admitted.length) return this.deny(s.socket, 'no_verified_models');
     s.state = 'serving'; s.servingSince = this.now();
     s.socket.send(JSON.stringify({ type: 'admit', models: admitted, results }));
+    if (s.tier === 'open' && admitted.length === 1 && s.hello?.open_gpu_pilot === true) {
+      void this.o.openDevicePilot?.challenge(s.socket, s.hello.hotkey, admitted[0], () => s.state === 'serving')
+        .catch(() => console.warn('Open GPU pilot challenge unavailable'));
+    }
   }
 
   /** A model shipped without a reference: the first miner whose probe answers are complete logprob streams

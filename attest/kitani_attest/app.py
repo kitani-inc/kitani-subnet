@@ -10,6 +10,11 @@ from .gpu import NrasGpuVerifier
 from .verifier import Allowlist, Verifier, pcs_collateral
 
 
+class OpenGpuRequest(BaseModel):
+    nonce: str = Field(pattern=r"^[0-9a-f]{64}$")
+    evidence: list[dict] = Field(min_length=1, max_length=1)
+
+
 class VerifyRequest(BaseModel):
     tdx_quote: str = Field(max_length=64_000)
     nonce: str = Field(min_length=32, max_length=128)
@@ -23,6 +28,17 @@ def create_app(verifier: Verifier) -> FastAPI:
     @app.post("/v1/verify")
     def verify(body: VerifyRequest):
         return verifier.verify(body.tdx_quote, body.nonce, body.expected_report_data, body.gpu_evidence).to_json()
+
+    @app.post("/v1/open-gpu")
+    def open_gpu(body: OpenGpuRequest):
+        # GPU-only evidence never yields a private-tier attestation verdict.
+        if verifier.gpu is None:
+            return {"device": None}
+        try:
+            result = verifier.gpu.verify(body.evidence, body.nonce)
+        except Exception:
+            return {"device": None}
+        return {"device": result[1] if isinstance(result, tuple) and result[0] == 1 else None}
 
     @app.get("/health")
     def health():

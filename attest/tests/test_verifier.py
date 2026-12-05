@@ -122,3 +122,17 @@ def test_authenticated_device_requires_matching_nonce_single_gpu_and_uuid():
     assert verified_device(token, "abc", b"one", 1) != verified_device(token, "abc", b"two", 1)
     assert verified_device(token, "other", b"one", 1) is None
     assert verified_device(token, "abc", b"one", 2) is None
+
+
+def test_open_pilot_only_returns_gpu_identity():
+    challenge = nonce()
+    evidence = [{"evidence":"test", "certificate":"test"}]
+    class Verified:
+        def verify(self, items, nonce_hex):
+            assert items == evidence and nonce_hex == challenge
+            return 1, "a"*64
+    c = TestClient(create_app(make(gpu=Verified())))
+    assert c.post("/v1/open-gpu", json=dict(nonce=challenge, evidence=evidence)).json() == {"device":"a"*64}
+    assert c.post("/v1/open-gpu", json=dict(nonce=challenge, evidence=evidence*2)).status_code == 422
+    c = TestClient(create_app(make(gpu=FakeGpu(ok=False))))
+    assert c.post("/v1/open-gpu", json=dict(nonce=challenge, evidence=evidence)).json() == {"device":None}

@@ -29,6 +29,7 @@ export const RECOMMENDED_MINER_VERSION = '0.2.0';
 
 export type Tier = 'private' | 'open';
 export interface Hello {
+  open_gpu_pilot?: boolean;
   type: 'hello'; hotkey: string; session_key: string;
   models: { id: string; max_concurrency: number }[];
   /** 'private' = TEE-attested (default). 'open' = any GPU, model-verified and spot-checked only. */
