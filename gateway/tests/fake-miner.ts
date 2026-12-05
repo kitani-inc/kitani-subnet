@@ -39,6 +39,7 @@ export interface MinerBehaviour {
   stall?: boolean;           // never answer serve requests
   forgeOtherStream?: boolean;// try to inject frames into a stream id it did not get
   openGpuEvidence?: unknown[];
+  gpuWorkDevices?: number;
   attestation?: (nonce: string, sessionKey: string) => object;
   tier?: 'private' | 'open';
   signedTier?: 'private' | 'open';   // sign one tier, claim another (tamper test)
@@ -63,10 +64,14 @@ export async function connectMiner(url: string, models: string[], b: MinerBehavi
     const f = JSON.parse(String(ev.data));
     events.push(f);
     if (f.type === 'challenge') {
-      const hello = { hotkey, session_key: sessionKey, models: models.map(id => ({ id, max_concurrency: b.slots ?? 4 })), tier: b.tier };
+      const work = b.gpuWorkDevices && f.features?.includes('gpu_work_v1')
+        ? {gpu_work_v1: true, gpu_work_devices: b.gpuWorkDevices} : {};
+      const hello = { hotkey, session_key: sessionKey, ...work, models: models.map(id => ({ id, max_concurrency: b.slots ?? 4 })), tier: b.tier };
       const signed = { ...hello, tier: b.signedTier ?? b.tier };
       ws.send(JSON.stringify({ type: 'hello', ...hello, version: 'test', open_gpu_pilot: !!b.openGpuEvidence, ...(b.gpu ? { gpu_class: b.gpu } : {}),
         signature: u8aToHex(sr25519Sign(helloMessage(f.nonce, signed), pair)) }));
+    } else if (f.type === 'gpu_work_challenge') {
+      ws.send(JSON.stringify({type:'gpu_work_unavailable', nonce:f.nonce}));
     } else if (f.type === 'open_gpu_challenge') {
       ws.send(JSON.stringify({type:'open_gpu_evidence', evidence:b.openGpuEvidence}));
     } else if (f.type === 'attest') {

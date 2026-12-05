@@ -4,6 +4,6 @@ RUN useradd --create-home --uid 10003 miner
 WORKDIR /app
 COPY pyproject.toml ./
 COPY kitani_miner ./kitani_miner
-RUN pip install --no-cache-dir .
+RUN pip install --no-cache-dir '.[gpu-work]'
 USER miner
 ENTRYPOINT ["kitani-miner"]

@@ -1,0 +1,157 @@
+import {expect, test} from 'bun:test';
+import {sr25519PairFromSeed, sr25519Sign, encodeAddress} from '@polkadot/util-crypto';
+import {u8aToHex} from '@polkadot/util';
+import {GpuWorkPilot, configureGpuWork, summarizeGpuWork, type GpuRoundReport} from '../src/gpu-work-pilot';
+import {GPU_WORK_BATCH, GPU_WORK_MAX_PRODUCTS} from '../src/gpu-work';
+import {ready, verifyHello, helloMessage, type Hello} from '../src/identity';
+import {Hub} from '../src/hub';
+
+function rig() {
+  const reports: GpuRoundReport[] = [];
+  const pilot = new GpuWorkPilot('m', r => reports.push(r));
+  const hub = new Hub({gpuWorkPilot: pilot, attestor: null, fingerprints: new Map(), attestationTtlMs: 1000,
+    isRegistered: () => true, events: {check() {}}});
+  function session(hotkey: string, opts = true, active = 0) {
+    const frames: Record<string, any>[] = [];
+    const socket = {send(data: string) {frames.push(JSON.parse(data));}, close() {}};
+    hub.open(socket);
+    const s = hub['sessions'].get(socket)!;
+    s.hello = {type:'hello', hotkey, session_key:'', models:[{id:'m',max_concurrency:4}], tier:'open',
+      signature:'', version:'test', gpu_work_v1: opts};
+    s.tier = 'open';
+    s.state = 'serving';
+    s.models.set('m', {max:4,active,verified:true});
+    hub['byHotkey'].set(hotkey, s);
+    return {socket, frames};
+  }
+  return {hub,pilot,reports,session};
+}
+
+test('pilot starts capable sessions together, records coverage and drops the comparison when a peer disconnects', () => {
+  const {hub, reports, session} = rig();
+  const a = session('a'), b = session('b'), old = session('old', false);
+  hub.sampleGpuWork();
+  hub.sampleGpuWork();
+  expect(a.frames.map(f => f.type)).toEqual(['challenge', 'gpu_work_challenge']);
+  expect(b.frames[1].nonce).not.toBe(a.frames[1].nonce);
+  expect(old.frames).toHaveLength(1);
+  hub.close(b.socket);
+  expect(a.frames.at(-1)).toMatchObject({type:'gpu_work_cancel', nonce:a.frames[1].nonce});
+  expect(reports).toHaveLength(1);
+  expect(reports[0]).toMatchObject({eligible:3, tested:2, reason:'serving_or_session_changed', status:'inconclusive'});
+  expect(reports[0].samples.every(s => s.share_of_tested_work === null && s.products === null)).toBe(true);
+});
+
+test('busy miners are left alone and missing proof never earns a share', async () => {
+  const {hub,reports,session} = rig();
+  hub.sampleGpuWork();
+  expect(reports.at(-1)?.reason).toBe('no_capable_sessions');
+  const busy = session('a', true, 1);
+  hub.sampleGpuWork();
+  expect(busy.frames).toHaveLength(1);
+  expect(reports.at(-1)?.reason).toBe('cohort_busy');
+  hub.close(busy.socket);
+  const solo = session('b');
+  hub.sampleGpuWork();
+  await hub.message(solo.socket, JSON.stringify({type:'gpu_work_unavailable',nonce:solo.frames[1].nonce}));
+  expect(reports.at(-1)?.reason).toBe('incomplete_proofs');
+});
+
+test('large networks get a bounded concurrent sample with explicit coverage', () => {
+  const {hub,reports,session} = rig();
+  const idle = Array.from({length:40}, (_, i) => session('idle'+i));
+  const busy = session('busy', true, 1), older = session('older', false);
+  hub.sampleGpuWork();
+  const selected = idle.filter(s => s.frames.some(f => f.type === 'gpu_work_challenge'));
+  expect(selected).toHaveLength(32);
+  expect(busy.frames).toHaveLength(1);
+  expect(older.frames).toHaveLength(1);
+  hub.close(selected[0].socket);
+  expect(reports.at(-1)).toMatchObject({eligible:42, capable:41, idle_capable:40, tested:32, status:'inconclusive'});
+});
+
+test('a real customer dispatch interrupts the trial before issuing work to the miner', async () => {
+  const {hub,reports,session} = rig();
+  const {socket,frames} = session('a');
+  hub.sampleGpuWork();
+  const stream = hub.serve('a',{model:'m'});
+  const first = stream.next();
+  expect(frames.slice(-2).map(f=>f.type)).toEqual(['gpu_work_cancel','serve']);
+  await hub.message(socket, JSON.stringify({type:'done',id:frames.at(-1)!.id}));
+  expect((await first).done).toBe(true);
+  expect(reports.at(-1)?.reason).toBe('serving_or_session_changed');
+});
+
+test('inference comparisons reserve a serving slot and use the priority marker only on capable clients', async () => {
+  const {hub,session} = rig();
+  const modern = session('modern'), legacy = session('legacy', false);
+  hub['sessions'].get(modern.socket)!.hello!.serving_probe_v1 = true;
+  const privateMiner = session('private');
+  hub['sessions'].get(privateMiner.socket)!.tier = 'private';
+  const loaded = session('loaded');
+  hub['sessions'].get(loaded.socket)!.models.set('other',{max:2, active:1, verified:true});
+  const single = session('single');
+  hub['sessions'].get(single.socket)!.models.get('m')!.max = 1;
+  expect(hub.idleCapacityRoutes('m').sort()).toEqual(['legacy','modern']);
+  const signal = new AbortController().signal;
+  for (const [key, peer] of [['modern',modern],['legacy',legacy]] as const) {
+    const stream = hub.serveCapacityProbe(key, {model:'m'}, signal), first = stream.next();
+    const frame = peer.frames.at(-1)!;
+    expect(frame.type).toBe('serve');
+    expect(frame.capacity_probe).toBe(key === 'modern' ? true : undefined);
+    expect(frame.body).toEqual({model:'m'});
+    await hub.message(peer.socket, JSON.stringify({type:'done',id:frame.id}));
+    await first;
+  }
+  await expect(hub.serveCapacityProbe('single',{model:'m'},signal).next()).rejects.toThrow('miner_busy');
+  const actual = hub.serve('modern',{model:'m'}), first = actual.next();
+  const paid = modern.frames.at(-1)!;
+  expect(paid.capacity_probe).toBeUndefined();
+  await hub.message(modern.socket,JSON.stringify({type:'done',id:paid.id}));
+  await first;
+});
+
+test('capability opt-in is signed and old transcripts remain compatible', async () => {
+  await ready;
+  const pair = sr25519PairFromSeed(new Uint8Array(32).fill(23)), nonce='c'.repeat(64);
+  const hello: Hello = {type:'hello',hotkey:encodeAddress(pair.publicKey),session_key:'d'.repeat(64),models:[{id:'m',max_concurrency:1}],
+    tier:'open',version:'test',signature:''};
+  hello.signature = u8aToHex(sr25519Sign(helloMessage(nonce,hello),pair));
+  expect(await verifyHello(nonce,hello)).toBe(true);
+  hello.serving_probe_v1 = true;
+  expect(await verifyHello(nonce,hello)).toBe(false);
+  hello.signature = u8aToHex(sr25519Sign(helloMessage(nonce,hello),pair));
+  expect(await verifyHello(nonce,hello)).toBe(true);
+  hello.gpu_work_v1 = true;
+  expect(await verifyHello(nonce,hello)).toBe(false);
+  hello.signature = u8aToHex(sr25519Sign(helloMessage(nonce,hello),pair));
+  expect(await verifyHello(nonce,hello)).toBe(true);
+  hello.gpu_work_devices = 2;
+  expect(await verifyHello(nonce,hello)).toBe(false);
+  hello.signature = u8aToHex(sr25519Sign(helloMessage(nonce,hello),pair));
+  expect(await verifyHello(nonce,hello)).toBe(true);
+  delete hello.gpu_work_v1;
+  expect(await verifyHello(nonce,hello)).toBe(false);
+});
+
+test('pilot configuration cannot enable automatic penalties', () => {
+  expect(configureGpuWork({})).toBeUndefined();
+  expect(() => configureGpuWork({KITANI_GPU_WORK_MODE:'enforce'})).toThrow();
+  expect(() => configureGpuWork({KITANI_GPU_WORK_MODE:'observe'})).toThrow();
+  expect(configureGpuWork({KITANI_GPU_WORK_MODE:'observe',KITANI_GPU_WORK_MODEL:'m'})).toBe('m');
+});
+
+test('dividing fixed completed work over ten keys or signing a larger device count adds no measured share', () => {
+  const sample = (hotkey:string, products:number, declaredDevices:number) => ({
+    hotkey, declaredDevices, result:{nonce:'a'.repeat(64), status:'verified' as const, elapsedMs:3000, batch:GPU_WORK_BATCH, products},
+  });
+  const split = Array.from({length:10}, (_, i) => sample(String(i), 3, 8));
+  const report = summarizeGpuWork([...split, sample('one', 30, 1), sample('dual', 60, 2)]);
+  expect(report.reason).toBe('completed');
+  expect(report.samples.slice(0, 10).reduce((sum, row) => sum + row.share_of_tested_work!, 0)).toBeCloseTo(0.25);
+  expect(report.samples[10].share_of_tested_work).toBe(0.25);
+  expect(report.samples[11].share_of_tested_work).toBe(0.5);
+  const clipped = summarizeGpuWork([sample('one', 30, 1), sample('fast', GPU_WORK_MAX_PRODUCTS, 1)]);
+  expect(clipped.reason).toBe('measurement_ceiling');
+  expect(clipped.samples.every(s => s.share_of_tested_work === null)).toBe(true);
+});

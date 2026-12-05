@@ -4,6 +4,9 @@ import { join } from 'node:path';
 import { testDatabase, initializeTestDatabase } from './db';
 import { ContextLimits } from '../src/context';
 import { Attestor } from '../src/attestation';
+import { GpuWorkPilot, type GpuRoundReport } from '../src/gpu-work-pilot';
+import { compareCapacity } from '../src/capacity-canary';
+import { PairChecks, sampleInferencePair } from '../src/pair-checks';
 import { OpenDevicePilot } from '../src/open-device-pilot';
 import { Hub, OPEN } from '../src/hub';
 import { Epochs } from '../src/scoring';
@@ -68,12 +71,67 @@ const chat = (body: object, key = INTERNAL, tier?: string, job = 'job_' + ++jobS
 const settle = (job: string, usd: number) => sql`INSERT INTO jobs(id,status,charged_cost_usd) VALUES(${job},'completed',${usd})`;
 const msg = { model: MODEL, messages: [{ role: 'user', content: 'hello there' }], max_tokens: 6 };
 
+test('a sampled inference comparison measures two legacy routes across addresses without credit or integrity checks', async () => {
+  const registration = hub['o'].isRegistered;
+  try {
+    hub['o'].isRegistered = h => ({owner:'owner-' + h});
+    const a = await join_({seed:'qwen-real',tier:'open', slots:2});
+    const b = await join_({seed:'qwen-real',tier:'open', slots:2});
+    hub['byHotkey'].get(a.m.hotkey)!.ip = '192.0.2.1';
+    hub['byHotkey'].get(b.m.hotkey)!.ip = '192.0.2.2';
+    expect(hub.ownerOf(a.m.hotkey)).not.toBe(hub.ownerOf(b.m.hotkey));
+    expect(hub.idlePairCandidates()).toBeEmpty();
+    const selection = new PairChecks().next(() => hub.idlePairCandidates(),
+      () => sampleInferencePair(MODEL, hub.idleCapacityRoutes(MODEL)))!;
+    expect(selection).toMatchObject({mode:'sampled_inference_pair', reason:'no_due_nomination', eligibleRoutes:2});
+    const before = await sql`SELECT COUNT(*)::int AS checks FROM subnet_checks`;
+    const prompt = 'Return a synthetic test completion.', expected = toyGenerate('qwen-real', prompt, 6).map(p => p.token).join('');
+    const result = await compareCapacity(selection.keys, 1, () => hub.idleCapacityRoutes(MODEL).length === 2, async hotkey => {
+      const start = performance.now();
+      let text = '';
+      const body = { model:MODEL, messages:[{role:'user',content:prompt}], max_tokens:6, stream:true };
+      for await (const chunk of hub.serveCapacityProbe(hotkey, body, AbortSignal.timeout(2_000))) {
+        text += (chunk as {choices:{delta:{content?:string}}[]}).choices[0].delta.content ?? '';
+      }
+      return {completed:text === expected, tokens:6, first_content_ms:null, elapsed_ms:performance.now() - start};
+    }, false);
+    expect(result.status).toBe('measured');
+    expect(result.runs.map(run => run.samples.length)).toEqual([1, 1, 2]);
+    expect(await sql`SELECT COUNT(*)::int AS checks FROM subnet_checks`).toEqual(before);
+    expect((await sql`SELECT (SELECT COUNT(*) FROM subnet_served)::int AS paid,
+      (SELECT COUNT(*) FROM jobs)::int AS jobs, (SELECT COUNT(*) FROM subnet_verifications)::int AS verifications`)[0])
+      .toEqual({paid:0, jobs:0, verifications:0});
+    for (const hotkey of selection.keys) expect(hub.supportState(hotkey)?.models[0].customerStarts).toBe(0);
+  } finally { hub['o'].isRegistered = registration; }
+});
+
 test('honest attested miner is admitted after the token-spread test', async () => {
   const { verdict } = await join_(honest);
   expect(verdict).toMatchObject({ type: 'admit', models: [MODEL] });
   expect(verdict.results[MODEL].pass).toBe(true);
   expect((await (await fetch(base + '/internal/v1/models', { headers: { authorization: `Bearer ${INTERNAL}` } })).json()).data.map((m: any) => m.id)).toEqual([MODEL]);
 });
+test('an unavailable GPU benchmark on a signed WebSocket preserves admission, traffic and paid credit', async () => {
+  let notify!: (result: GpuRoundReport) => void;
+  const completed = new Promise<GpuRoundReport>(resolve => { notify = resolve; });
+  hub['o'].gpuWorkPilot = new GpuWorkPilot(MODEL, notify);
+  try {
+    const {m,verdict} = await join_({...honest, tier:'open', gpuWorkDevices:2});
+    expect(verdict.type).toBe('admit');
+    const old = await join_({...honest, tier:'open'});
+    expect(old.verdict.type).toBe('admit');
+    hub.sampleGpuWork();
+    expect(await completed).toMatchObject({status:'inconclusive',eligible:2,tested:1,
+      samples:[{hotkey:m.hotkey, declared_cuda_devices:2, status:'unavailable', share_of_tested_work:null}]});
+    expect(old.m.events.some((frame: {type: string}) => frame.type === 'gpu_work_challenge')).toBe(false);
+    const paid = await chat(msg, INTERNAL, 'open', 'gpu-shadow-test');
+    expect(paid.status).toBe(200);
+    await paid.text();
+    expect(await sql`SELECT count(*)::int AS jobs FROM subnet_served`).toMatchObject([{jobs:1}]);
+    expect(await sql`SELECT count(*)::int AS failures FROM subnet_checks WHERE NOT ok`).toMatchObject([{failures:0}]);
+  } finally { delete hub['o'].gpuWorkPilot; }
+});
+
 test('a model shipped without a reference: the first host becomes it, later hosts must match', async () => {
   const first = await join_({ ...honest, seed: 'ergo-real', gpu: 'b300' }, [FIRST_HOST]);
   expect(first.verdict.type).toBe('admit');

@@ -25,10 +25,13 @@ export class Challenges {
   private sweep() { const t = this.now(); for (const [n, e] of this.open) if (e < t) this.open.delete(n); }
 }
 
-export const RECOMMENDED_MINER_VERSION = '0.2.4';
+export const RECOMMENDED_MINER_VERSION = '0.2.5';
 
 export type Tier = 'private' | 'open';
 export interface Hello {
+  serving_probe_v1?: boolean;
+  gpu_work_v1?: boolean;
+  gpu_work_devices?: number;
   open_gpu_pilot?: boolean;
   open_gpu_refresh?: boolean;
   type: 'hello'; hotkey: string; session_key: string;
@@ -41,8 +44,8 @@ export interface Hello {
 }
 
 /** The tier is signed too, so nobody between miner and gateway can downgrade or upgrade it. */
-export const helloMessage = (nonce: string, h: Pick<Hello, 'hotkey' | 'session_key' | 'models' | 'tier'>) =>
-  `kitani-subnet/v1/hello|${nonce}|${h.hotkey}|${h.session_key}|${sha256hex(JSON.stringify(h.models))}|${h.tier ?? 'private'}`;
+export const helloMessage = (nonce: string, h: Pick<Hello, 'hotkey' | 'session_key' | 'models' | 'tier' | 'gpu_work_v1' | 'gpu_work_devices' | 'serving_probe_v1'>) =>
+  `kitani-subnet/v1/hello|${nonce}|${h.hotkey}|${h.session_key}|${sha256hex(JSON.stringify(h.models))}|${h.tier ?? 'private'}${h.gpu_work_v1 === true ? '|gpu_work_v1' : ''}${h.gpu_work_devices === undefined ? '' : '|' + h.gpu_work_devices}${h.serving_probe_v1 === true ? '|serving_probe_v1' : ''}`;
 
 /** Expected TDX report_data: binds the quote to this challenge and this session key. */
 export const reportData = (nonce: string, sessionKey: string) =>
@@ -55,6 +58,10 @@ export function validHotkey(address: string) {
 /** Verify a hello frame's sr25519 signature by the hotkey over the challenge. */
 export async function verifyHello(nonce: string, hello: Hello) {
   await ready;
+  if (hello.gpu_work_devices !== undefined && (hello.gpu_work_v1 !== true || !Number.isInteger(hello.gpu_work_devices) ||
+      hello.gpu_work_devices < 1 || hello.gpu_work_devices > 16)) return false;
+  if (hello.gpu_work_v1 !== undefined && typeof hello.gpu_work_v1 !== 'boolean') return false;
+  if (hello.serving_probe_v1 !== undefined && typeof hello.serving_probe_v1 !== 'boolean') return false;
   if (!validHotkey(hello.hotkey) || !/^[0-9a-f]{64}$/.test(hello.session_key)) return false;
   if (!/^(0x)?[0-9a-f]{128}$/.test(hello.signature)) return false;
   if (hello.tier !== undefined && hello.tier !== 'private' && hello.tier !== 'open') return false;

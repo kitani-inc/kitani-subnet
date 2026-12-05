@@ -49,7 +49,7 @@ prompts are billed at the cheaper cached rate; leave prefix caching on (vLLM's d
 ### Open tier
 
 ```bash
-pip install kitani-miner        # or: docker run kitani-subnet-miner
+python -m pip install './miner[gpu-work]'    # from the full v0.2.5 source checkout
 kitani-miner --tier open --wallet miner --hotkey default \
   --upstream http://127.0.0.1:8000 --model <model id>=<max concurrent requests>
 ```
@@ -57,6 +57,8 @@ kitani-miner --tier open --wallet miner --hotkey default \
 If your server already serves the model under another name, or over HTTPS with a private CA, add
 `--upstream-model <model id>=<served name>` and `--upstream-ca <ca.pem>` (an upstream API key goes in
 `KITANI_MINER_UPSTREAM_KEY`). One hotkey = one connection: use a separate hotkey per miner process.
+
+The Linux open-tier connector discovers the CUDA devices assigned by its container or `CUDA_VISIBLE_DEVICES`, or a single visible device on a bare-metal host. For multiple GPUs on a bare-metal host, set the miner service's visibility mask or supply `--gpu-work-devices 0,1` with the assigned logical ordinals. The gateway can request a short numerical trial after those devices warm successfully. Missing CUDA support or insufficient resources leaves ordinary serving available. The GPU extra supplies PyTorch, NumPy and NVRTC. For Docker, build the default open image from `miner/` and pass the assigned devices using Docker's `--gpus` option. [Miner deployment instructions](https://github.com/kitani-inc/kitani-subnet-miner#4-install-and-run-the-miner)
 
 ### Private tier
 

@@ -1,3 +1,4 @@
+import type { GpuWorkPilot } from './gpu-work-pilot';
 import { candidatePairs } from './pair-checks';
 import { RouteHealth, generatedDelta, decodeRate, median } from './route-health';
 import type { OpenDevicePilot } from './open-device-pilot';
@@ -34,6 +35,7 @@ export interface HubOptions {
   deviceClaim?: (device: string, model: string, hotkey: string, expires: Date) => Promise<boolean>;
   enforceDeviceClaim?: boolean;
   openDevicePilot?: OpenDevicePilot;
+  gpuWorkPilot?: GpuWorkPilot;
   attestationTtlMs: number;
   /** Accept miners without a TEE ('open' tier). Their traffic is only sent to customers who opt in. */
   openTier?: boolean;
@@ -93,12 +95,15 @@ export class Hub {
   open(socket: Socket, ip = '') {
     const nonce = this.challenges.issue();
     this.sessions.set(socket, { socket, nonce, state: 'challenged', ip, tier: 'private', models: new Map() });
-    socket.send(JSON.stringify({ type: 'challenge', nonce, tee: this.o.attestor !== null, open_tier: !!this.o.openTier, protocol: 'kitani-subnet/v1', features: ['drain'], recommended_version: RECOMMENDED_MINER_VERSION }));
+    const features = ['drain', 'serving_probe_v1'];
+    if (this.o.gpuWorkPilot) features.push('gpu_work_v1');
+    socket.send(JSON.stringify({ type: 'challenge', nonce, tee: this.o.attestor !== null, open_tier: !!this.o.openTier, protocol: 'kitani-subnet/v1', features, recommended_version: RECOMMENDED_MINER_VERSION }));
   }
 
   close(socket: Socket) {
     const s = this.sessions.get(socket);
     if (!s) return;
+    this.o.gpuWorkPilot?.interrupt(socket);
     s.state = 'closed';
     this.sessions.delete(socket);
     if (s.hello && this.byHotkey.get(s.hello.hotkey) === s) this.byHotkey.delete(s.hello.hotkey);
@@ -113,12 +118,14 @@ export class Hub {
     let f: Frame;
     try { f = JSON.parse(raw); } catch { return this.deny(socket, 'bad_frame'); }
     if (!f || typeof f !== 'object') return this.deny(socket, 'bad_frame');
+    if (this.o.gpuWorkPilot?.receive(socket, f)) return;
     switch (f.type) {
       case 'hello': return this.hello(s, f as Hello);
       case 'attestation': return this.attestation(s, f as AttestationFrame);
       case 'chunk': case 'done': case 'error': return this.streamFrame(s, f, raw.length);
       case 'drain':
         if (s.state === 'serving') {
+          this.o.gpuWorkPilot?.interrupt(socket);
           s.draining = true;
           this.reportDrain(s);
         }
@@ -466,7 +473,19 @@ export class Hub {
     const s=this.byHotkey.get(hotkey);
     if (!s) return null;
     return {serving:s.state==='serving',draining:!!s.draining,tier:s.tier,tee:this.teeVerified(hotkey),
+      supportsGpuWork:s.hello?.gpu_work_v1 === true, supportsServingProbe:s.hello?.serving_probe_v1 === true,
       models:[...s.models].map(([id,m])=>({id,verified:m.verified,holding:!!m.holding,max:m.max,active:m.active,customerStarts:m.customerStarts??0,recent_dispatch:this.routeHealth.summary(hotkey+"|"+id),normalized_ttft_ms:this.ttftOf(hotkey,id)??null}))};
+  }
+
+  sampleGpuWork() {
+    const pilot = this.o.gpuWorkPilot;
+    if (!pilot) return;
+    const candidates = [...this.byHotkey.values()].filter(s => s.tier === 'open' && s.state === 'serving' &&
+      !s.draining && s.models.get(pilot.model)?.verified).map(s => ({
+        hotkey: s.hello!.hotkey, socket: s.socket, supportsWork: s.hello!.gpu_work_v1 === true, declaredDevices: s.hello!.gpu_work_devices,
+        idle: [...s.models.values()].every(slot => !slot.holding && !slot.active),
+      }));
+    pilot.start(candidates);
   }
 
   idlePairCandidates() {
@@ -479,6 +498,16 @@ export class Hub {
       }
     }
     return candidatePairs(slots);
+  }
+
+  idleCapacityRoutes(model: string): string[] {
+    const keys: string[] = [];
+    for (const [key, session] of this.byHotkey) {
+      const slot = session.models.get(model);
+      if (session.state === 'serving' && session.tier === 'open' && !session.draining &&
+          slot?.verified && slot.max >= 2 && [...session.models.values()].every(m => !m.holding && !m.active)) keys.push(key);
+    }
+    return keys;
   }
 
   miners() {
@@ -528,11 +557,19 @@ export class Hub {
     return this.run(s, body, signal, timing);
   }
 
-  private async *run(s: Session, body: Frame, signal?: AbortSignal, timing?: DispatchTiming): AsyncGenerator<unknown> {
+  serveCapacityProbe(hotkey: string, body: Frame, signal: AbortSignal) {
+    const session = this.byHotkey.get(hotkey);
+    if (session?.state !== 'serving' || session.tier !== 'open' || !session.models.get(body.model)?.verified)
+      throw new Error('miner_unavailable');
+    return this.run(session, body, signal, undefined, true);
+  }
+
+  private async *run(s: Session, body: Frame, signal?: AbortSignal, timing?: DispatchTiming, capacityProbe = false): AsyncGenerator<unknown> {
     if (s.draining) throw new Error('miner_draining');
     const slot = s.models.get(body.model);
     if (!slot) throw new Error('model_not_offered');
-    if (slot.active >= slot.max) throw new Error('miner_busy');
+    if (slot.active >= slot.max - (capacityProbe ? 1 : 0)) throw new Error('miner_busy');
+    this.o.gpuWorkPilot?.interrupt(s.socket);
     const id = `srv_${++this.seq}_${Math.random().toString(36).slice(2, 10)}`;
     // A chunk carries at least one token; allow some extra (role, finish, empty keep-alive chunks).
     const maxChunks = Number(body.max_tokens ?? 4096) * 2 + 64;
@@ -556,7 +593,8 @@ export class Hub {
     };
     let dispatched = false;
     try {
-      s.socket.send(JSON.stringify({ type: 'serve', id, body }));
+      const mark = capacityProbe && s.hello?.serving_probe_v1 ? {capacity_probe:true} : {};
+      s.socket.send(JSON.stringify({ type: 'serve', id, body, ...mark }));
       dispatched = true;
       while (true) {
         if (st.chunks.length) { st.queued -= st.sizes.shift() ?? 0; yield st.chunks.shift(); continue; }

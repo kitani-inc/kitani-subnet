@@ -1,5 +1,18 @@
+import { randomInt } from 'node:crypto';
+
 // Pair hints stay inside the gateway; the network address is never logged.
 export interface PairCandidate {model:string; keys:[string,string]}
+type SampledPair = PairCandidate & {eligibleRoutes: number};
+type Selection = (PairCandidate & {mode: 'automatic_pair'; reason: 'address_model_nomination'})
+  | (SampledPair & {mode: 'sampled_inference_pair'; reason: 'uniform_idle_routes' | 'no_due_nomination'});
+
+/** Sample two different model routes with equal probability, irrespective of owner, address or client version. */
+export function sampleInferencePair(model: string, keys: string[], draw = (n: number) => randomInt(n)): SampledPair | undefined {
+  const routes = [...new Set(keys)];
+  if (routes.length < 2) return;
+  const first = draw(routes.length), second = draw(routes.length - 1);
+  return { model, keys: [routes[first], routes[second < first ? second : second + 1]], eligibleRoutes: routes.length };
+}
 export function candidatePairs(slots: {peer:string; model:string; hotkey:string; ready?:boolean}[]): PairCandidate[] {
   const groups = new Map<string, Map<string,Map<string,boolean>>>();
   for (const {peer,model,hotkey,ready} of slots) {
@@ -21,6 +34,7 @@ export function candidatePairs(slots: {peer:string; model:string; hotkey:string;
 
 export class PairChecks {
   private history = new Map<string,{at:number; streak:number}>();
+  private sampleNext = false;
   constructor(private now=Date.now) {}
   private id(p:PairCandidate) {return JSON.stringify([p.model,...p.keys]);}
   select(pairs:PairCandidate[]) {
@@ -33,6 +47,24 @@ export class PairChecks {
     const p=candidates[0];
     if(p){const id=this.id(p);this.history.set(id,{at:now,streak:this.history.get(id)?.streak??0});}
     return p;
+  }
+
+  /** A sampled observation has no nomination or repeat-evidence history. */
+  next(nominations: () => PairCandidate[], sample?: () => SampledPair | undefined): Selection | undefined {
+    const samplingFirst = this.sampleNext && !!sample;
+    if (samplingFirst) {
+      const pair = sample();
+      if (pair) { this.sampleNext = false; return { ...pair, mode: 'sampled_inference_pair', reason: 'uniform_idle_routes' }; }
+    }
+    const nominated = this.select(nominations());
+    if (nominated) {
+      this.sampleNext = true;
+      return { ...nominated, mode: 'automatic_pair', reason: 'address_model_nomination' };
+    }
+    if (!samplingFirst) {
+      const pair = sample?.();
+      if (pair) return { ...pair, mode: 'sampled_inference_pair', reason: 'no_due_nomination' };
+    }
   }
   record(p: PairCandidate, ratio: number | null, retained: number[] | null) {
     const h = this.history.get(this.id(p));

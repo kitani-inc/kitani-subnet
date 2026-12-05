@@ -1,5 +1,7 @@
 import { randomBytes, randomInt } from 'node:crypto';
-import { PairChecks } from './pair-checks';
+import { configureGpuWork, GpuWorkPilot } from './gpu-work-pilot';
+import { gpuShadowReporter } from './gpu-work-shadow';
+import { PairChecks, sampleInferencePair } from './pair-checks';
 import { compareCapacity } from './capacity-canary';
 import { OpenDevicePilot } from './open-device-pilot';
 import { deviceClaimer } from './device-claims';
@@ -77,7 +79,11 @@ if (deviceMode !== 'off') await sql`SELECT device FROM subnet_device_claims LIMI
 const pilotSetting = process.env.KITANI_OPEN_GPU_PILOT_KEYS || '';
 const pilotKeys = pilotSetting === 'all-approved' ? null : new Set(pilotSetting.split(',').map(k => k.trim()).filter(Boolean));
 const zdrPolicy = new DatabaseZdrPolicy(sql);
+const gpuWorkModel = configureGpuWork(process.env);
+if (gpuWorkModel && (!fingerprints.has(gpuWorkModel) || !config.openTier)) throw Error('GPU work pilot needs a supported open-tier model');
 const hub = new Hub({
+  gpuWorkPilot: gpuWorkModel ? new GpuWorkPilot(gpuWorkModel,
+    gpuShadowReporter(sql, config.netuid, epochs.publicKey, () => epochs.current())) : undefined,
   openDevicePilot: (pilotKeys === null || pilotKeys.size > 0) ? new OpenDevicePilot(pilotKeys, () => zdrPolicy.approvedHotkeys(), async (nonce, evidence) => {
     const r = await fetch(config.attestUrl + '/v1/open-gpu', { method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ nonce, evidence }), signal: AbortSignal.timeout(20_000) });
@@ -132,6 +138,16 @@ for (const signal of ['SIGTERM', 'SIGINT'] as const) process.on(signal, async ()
   hub.drain(); server.stop(true); await sql.close(); process.exit(0);
 });
 
+// Independent randomized intervals make benchmark bursts infrequent. Any normal serve/probe interrupts a trial.
+if (gpuWorkModel) {
+  const sample = () => {
+    if (stopping) return;
+    hub.sampleGpuWork();
+    setTimeout(sample, randomInt(10 * 60_000, 20 * 60_000)).unref();
+  };
+  setTimeout(sample, 60_000).unref();
+}
+
 // Named volunteer checks and automatic same-model candidate pairs.
 // skip busy models and discard content. No probe creates a paid job or a failed check.
 const probeKeys = (process.env.KITANI_CAPACITY_CANARY_KEYS || '').split(',').filter(Boolean);
@@ -152,25 +168,38 @@ if (probeKeys.length || automaticPairs) {
   const probeRound = async () => {
     if (stopping || probing) return;
     useVolunteers = !useVolunteers;
-    const pair = automaticPairs && (!probeKeys.length || !useVolunteers) ? pairChecks.select(hub.idlePairCandidates()) : undefined;
+    const pair = automaticPairs && (!probeKeys.length || !useVolunteers) ? pairChecks.next(
+      () => hub.idlePairCandidates(),
+      gpuWorkModel ? () => sampleInferencePair(gpuWorkModel, hub.idleCapacityRoutes(gpuWorkModel)) : undefined,
+    ) : undefined;
     const keys = pair?.keys ?? probeKeys;
     const model = pair?.model ?? volunteerModel;
     if (!keys.length || !model) {
-      if (automaticPairs) console.info(JSON.stringify({event:'pair_check_idle',reason:'no_due_eligible_pair'}));
+      if (automaticPairs) console.info(JSON.stringify({event:'pair_check_idle',
+        reason:gpuWorkModel ? 'no_due_nomination_or_two_idle_routes' : 'no_due_eligible_pair', model:gpuWorkModel}));
       return;
     }
     const slotFor = (key: string) => {
       const state = hub.supportState(key);
       return state?.serving && !state.draining ? state.models.find(m => m.id === model) : undefined;
     };
-    const starts = keys.map(key => slotFor(key)?.customerStarts);
-    const uncontended = () => !pair || keys.every((key,i)=>slotFor(key)?.customerStarts === starts[i]);
-    const depth = pair ? 2 : Math.min(1 + randomInt(2), ...keys.map(k => slotFor(k)?.max ?? 0));
+    const sampled = pair?.mode === 'sampled_inference_pair';
+    const customerStarts = (key: string) => sampled ? hub.supportState(key)?.models.reduce((n,m) => n + m.customerStarts, 0)
+      : slotFor(key)?.customerStarts;
+    const starts = keys.map(customerStarts);
+    const uncontended = () => !pair || keys.every((key,i)=>customerStarts(key) === starts[i]);
+    const depth = pair ? Math.min(2, ...keys.map(k => (slotFor(k)?.max ?? 0) - 1))
+      : Math.min(1 + randomInt(2), ...keys.map(k => slotFor(k)?.max ?? 0));
+    const sampledSessions = sampled ? keys.map(k => hub.supportState(k)) : [];
     const ready = () => !stopping && uncontended() && depth > 0 && keys.every(k => {
       const slot = slotFor(k);
-      return slot?.verified && !slot.holding && slot.active === 0 && slot.max >= depth + (pair ? 1 : 0);
+      return slot?.verified && !slot.holding && slot.active === 0 && slot.max >= depth + (pair ? 1 : 0) &&
+        (!sampled || hub.supportState(k)?.models.every(m => m.active === 0 && !m.holding));
     });
-    if (!ready()) return;
+    if (!ready()) {
+      if (sampled) console.info(JSON.stringify({event:'pair_check_idle', model, mode:pair.mode, reason:'routes_no_longer_idle'}));
+      return;
+    }
     probing = true;
     try {
       const comparison = await compareCapacity(keys, depth, ready, async hotkey => {
@@ -180,7 +209,9 @@ if (probeKeys.length || automaticPairs) {
         let first: number | null = null, last = 0, firstChunk = '', text = '', finished = false;
         try {
           const body = {model, stream: true, messages: [{role:'user',content:padding+'Reply with exactly this string: '+phrase}], max_tokens:pair ? 192 : 96};
-          for await (const chunk of hub.serve(hotkey, body, AbortSignal.timeout(pair ? 20000 : 12000))) {
+          const stream = pair ? hub.serveCapacityProbe(hotkey, body, AbortSignal.timeout(20_000))
+            : hub.serve(hotkey, body, AbortSignal.timeout(12_000));
+          for await (const chunk of stream) {
             const choice = (chunk as {choices?: {delta?: {content?: string}; finish_reason?: string}[]}).choices?.[0];
             const part = choice?.delta?.content;
             if (typeof part === 'string' && part) {
@@ -200,8 +231,14 @@ if (probeKeys.length || automaticPairs) {
           first_content_ms:first, elapsed_ms:performance.now()-start};
       }, randomInt(2) === 0, performance.now.bind(performance), targets);
       if (!uncontended()) { comparison.ratio=null; comparison.retained_rates=null; comparison.status='interrupted'; }
-      console.info(JSON.stringify({event:'capacity_canary', model, targets, ...comparison, mode:pair ? 'automatic_pair' : 'volunteer',
-        ...(pair ? {pair:pair.keys, outcome:pairChecks.record(pair,comparison.ratio,comparison.retained_rates)} : {})}));
+      console.info(JSON.stringify({event:'capacity_canary', model, targets, ...comparison, mode:pair?.mode ?? 'volunteer',
+        ...(pair ? {pair:pair.keys, selection_reason:pair.reason} : {}),
+        ...(pair?.mode === 'automatic_pair' ? {outcome:pairChecks.record(pair,comparison.ratio,comparison.retained_rates)} : {}),
+        ...(pair?.mode === 'sampled_inference_pair' ? {outcome:comparison.status, scope:'selected_routes_this_gateway_model',
+          idle_eligible_routes:pair.eligibleRoutes, tested:keys.length,
+          tested_gpu_work_capable:sampledSessions.filter(s => s?.supportsGpuWork).length,
+          tested_without_gpu_work_capability:sampledSessions.filter(s => s && !s.supportsGpuWork).length,
+          tested_client_preemptible:sampledSessions.filter(s => s?.supportsServingProbe).length, credited:false} : {})}));
     } catch { console.warn('Capacity canary unavailable'); }
     finally { probing = false; }
   };
