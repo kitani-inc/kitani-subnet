@@ -65,13 +65,15 @@ if (missingTokenizers.length && config.production) throw new Error(`no tokenizer
 const deviceMode = process.env.KITANI_DEVICE_MODE || 'off';
 if (!['off', 'observe', 'enforce'].includes(deviceMode)) throw new Error('Invalid KITANI_DEVICE_MODE');
 if (deviceMode !== 'off') await sql`SELECT device FROM subnet_device_claims LIMIT 0`;
-const pilotKeys = new Set((process.env.KITANI_OPEN_GPU_PILOT_KEYS || '').split(',').map(k => k.trim()).filter(Boolean));
+const pilotSetting = process.env.KITANI_OPEN_GPU_PILOT_KEYS || '';
+const pilotKeys = pilotSetting === 'all-approved' ? null : new Set(pilotSetting.split(',').map(k => k.trim()).filter(Boolean));
 const zdrPolicy = new DatabaseZdrPolicy(sql);
 const hub = new Hub({
-  openDevicePilot: pilotKeys.size ? new OpenDevicePilot(pilotKeys, () => zdrPolicy.approvedHotkeys(), async (nonce, evidence) => {
+  openDevicePilot: (pilotKeys === null || pilotKeys.size > 0) ? new OpenDevicePilot(pilotKeys, () => zdrPolicy.approvedHotkeys(), async (nonce, evidence) => {
     const r = await fetch(config.attestUrl + '/v1/open-gpu', { method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ nonce, evidence }), signal: AbortSignal.timeout(20_000) });
-    return r.ok ? (await r.json() as { device?: string }).device ?? null : null;
+    if (!r.ok) throw new Error('GPU verifier unavailable');
+    return (await r.json() as { device?: string }).device ?? null;
   }) : undefined,
   enforceDeviceClaim: deviceMode === 'enforce',
   deviceClaim: deviceMode === 'off' ? undefined : deviceClaimer(sql),
