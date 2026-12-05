@@ -39,3 +39,12 @@ test('within-target throughput excludes late responses and leaves unmeasured tim
   expect((await measure(8)).runs[0].within_target_tokens_per_wall_second).toBe(0);
   expect((await measure(null)).runs[0].within_target_tokens_per_wall_second).toBeNull();
 });
+
+test('a fast endpoint keeps its own throughput when its peer slows down',async()=>{
+ let calls=0;
+ const result=await compareCapacity(['a','b'],2,()=>true,async key=>{
+   const overlapping=++calls>4;
+   return {completed:true,tokens:10,first_content_ms:1,elapsed_ms:overlapping && key==='a'?200:100};
+ },false);
+ expect(result.retained_rates).toEqual([0.5,1]);
+});

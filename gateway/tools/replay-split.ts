@@ -5,17 +5,27 @@ const response = await Bun.file(process.argv[2]).json();
 const epoch: EpochResult = JSON.parse(response.payload);
 if (epoch.netuid !== 132) throw Error('Expected SN132');
 const entries = Object.entries(epoch.stats).filter(([, s]) => !s.gated);
-if (entries.some(([, s]) => s.uptime !== 1)) throw Error('This replay requires full uptime for eligible keys');
+// Published epochs expose the liveness fraction. Reproduce it with the smallest
+// matching denominator; raw check counts are not needed by computeWeights.
+function checks(hotkey: string, uptime: number) {
+  for (let count = 1; count <= 1000; count++) {
+    const passed = Math.round(uptime * count);
+    if (passed / count === uptime) return Array.from({length:count}, (_, i) => ({
+      hotkey, kind:'liveness', ok:i < passed,
+    }));
+  }
+  throw Error('Cannot reproduce this published liveness fraction');
+}
 const paid = entries.filter(([, s]) => s.usd > 0).sort((a,b) => a[1].usd - b[1].usd);
 if (!paid.length) throw Error('No settled work to replay');
 const target = paid[Math.floor(paid.length / 2)][0];
 
 function replay(parts: number, workBased: boolean) {
   const rows = entries.flatMap(([key, s]) => key === target
-    ? Array.from({length:parts}, (_, i) => ({hotkey:'replay/'+i, usd:s.usd/parts}))
-    : [{hotkey:key, usd:s.usd}]);
+    ? Array.from({length:parts}, (_, i) => ({hotkey:'replay/'+i, usd:s.usd/parts, uptime:s.uptime}))
+    : [{hotkey:key, usd:s.usd, uptime:s.uptime}]);
   // Epoch stats already contain customer-capped USD. No second customer cap.
-  return computeWeights(rows.map(r=>({...r,kind:'liveness',ok:true})), rows, '', [], workBased).weights;
+  return computeWeights(rows.flatMap(r=>checks(r.hotkey,r.uptime)), rows, '', [], workBased).weights;
 }
 
 for (const workBased of [false,true]) {

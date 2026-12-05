@@ -5,16 +5,31 @@ import argparse
 import json
 import threading
 import time
+from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+@dataclass(frozen=True)
+class RegistryView:
+    uids: dict[str, int] = field(default_factory=dict)
+    owners: dict[str, str] = field(default_factory=dict)
+    wallet_miners: dict[str, list[dict]] = field(default_factory=dict)
+    block: int | None = None
+    synced_at: float = 0.0
+
+    def fresh(self):
+        return self.synced_at > 0 and time.time() - self.synced_at < 600
+
+    def registration(self, hotkey: str):
+        if self.fresh() and hotkey in self.owners:
+            return {"registered": True, "owner": self.owners[hotkey]}
+        return {"registered": False}
 
 
 class Registry:
     def __init__(self, subtensor, netuid: int):
         self.subtensor, self.netuid = subtensor, netuid
-        self.uids: dict[str, int] = {}
-        self.wallet_miners: dict[str, list[dict]] = {}
-        self.snapshot = None
-        self.synced_at = 0.0
+        self.view = RegistryView()
 
     def sync(self):
         meta = self.subtensor.subnets.metagraph(self.netuid)
@@ -23,41 +38,37 @@ class Registry:
             miners = zip(meta.hotkeys, meta.coldkeys, meta.uids, strict=True)
         else:
             miners = ((n.hotkey, n.coldkey, n.uid) for n in meta.neurons)
-        uids = {}
+        uids, owners = {}, {}
         for hot, cold, uid in miners:
+            if not isinstance(cold, str) or not cold:
+                raise ValueError("missing chain coldkey")
+            owners[hot] = cold
             uids[hot] = int(uid)
             for address in (hot, cold):
                 wallets.setdefault(address, {})[hot] = int(uid)
-        self.wallet_miners = {address: [{"hotkey": h, "uid": u} for h, u in miners.items()]
-                              for address, miners in wallets.items()}
-        self.uids = uids
-        self.synced_at = time.time()
+        wallet_miners = {address: [{"hotkey": h, "uid": u} for h, u in miners.items()]
+                         for address, miners in wallets.items()}
         block = getattr(meta, "block", None)
-        self.snapshot = {"uids": uids, "block": int(block) if block is not None else None, "synced_at": self.synced_at}
-
-    def current_uids(self) -> dict[str, int]:
-        return self.uids if time.time() - self.synced_at < 600 else {}
-
-    def registered(self, hotkey: str) -> bool:
-        # Fail closed if the view is more than 10 minutes old.
-        return hotkey in self.current_uids()
+        # Publish only after all fields have been built from the same metagraph.
+        self.view = RegistryView(uids, owners, wallet_miners, int(block) if block is not None else None, time.time())
 
 
 def handler(registry: Registry):
     class H(BaseHTTPRequestHandler):
         def do_GET(self):
+            view = registry.view
             if self.path.startswith("/v1/registered/"):
-                body = {"registered": registry.registered(self.path.rsplit("/", 1)[1])}
+                body = view.registration(self.path.rsplit("/", 1)[1])
             elif self.path.startswith("/v1/wallet/"):
-                if time.time() - registry.synced_at >= 600:
+                if not view.fresh():
                     self.send_error(503); return
-                body = {"miners": registry.wallet_miners.get(self.path.rsplit("/", 1)[1], [])}
+                body = {"miners": view.wallet_miners.get(self.path.rsplit("/", 1)[1], [])}
             elif self.path == "/v1/registry-snapshot":
-                body = registry.snapshot
+                body = {"uids": view.uids, "block": view.block, "synced_at": view.synced_at} if view.synced_at else None
             elif self.path == "/v1/uids":
-                body = registry.current_uids()
+                body = view.uids if view.fresh() else {}
             elif self.path == "/health":
-                body = {"ok": True, "hotkeys": len(registry.uids), "synced_at": registry.synced_at}
+                body = {"ok": True, "hotkeys": len(view.uids), "synced_at": view.synced_at}
             else:
                 self.send_response(404); self.end_headers(); return
             data = json.dumps(body).encode()

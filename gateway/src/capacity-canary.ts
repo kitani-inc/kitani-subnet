@@ -23,15 +23,34 @@ export async function compareCapacity(keys: string[], depth: number, ready: () =
   }
   const groups = keys.map(k=>[k]);
   if (overlapFirst) groups.unshift(keys); else groups.push(keys);
-  const runs = [];
+  type Run = NonNullable<Awaited<ReturnType<typeof measure>>> & {phase:'solo'|'overlap'};
+  const runs: Run[] = [];
   for (const group of groups) {
     const run = await measure(group);
-    if (!run) return {status:'interrupted', streams_per_key:depth, runs, ratio:null};
+    if (!run) return {status:'interrupted', streams_per_key:depth, runs, ratio:null, retained_rates:null};
     runs.push({phase:group === keys ? 'overlap' : 'solo', ...run});
   }
   const overlap = runs.find(r=>r.phase === 'overlap')!.output_tokens_per_wall_second;
   const solo = runs.filter(r=>r.phase === 'solo').map(r=>r.output_tokens_per_wall_second);
   const sum = solo.reduce<number>((n,x)=> n + (x ?? 0),0);
   const ratio = overlap !== null && sum > 0 && solo.every(x=>x !== null) ? overlap/sum : null;
-  return {status:ratio === null ? 'inconclusive' : 'measured', streams_per_key:depth, runs, ratio};
+  // Each endpoint gets its own finish time. A slow peer must not make the
+  // faster peer look slow just because Promise.all waited for both.
+  function keyRate(run: Run, key: string) {
+    const samples = run.samples.filter(s => s.hotkey === key);
+    const elapsed = Math.max(...samples.map(s => s.elapsed_ms));
+    if (!(elapsed > 0) || !samples.length ||
+        samples.some(s => !s.completed || !(s.tokens && s.tokens > 0))) return null;
+    return samples.reduce((n, s) => n + s.tokens!, 0) / elapsed;
+  }
+  const joint = runs.find(r => r.phase === 'overlap')!;
+  const retained = keys.map(key => {
+    const single = runs.find(r => r.phase === 'solo' && r.samples[0]?.hotkey === key);
+    const alone = single && keyRate(single, key);
+    const together = keyRate(joint, key);
+    return alone && together ? together / alone : null;
+  });
+  const retained_rates = ratio !== null && retained.every((r): r is number => r !== null && Number.isFinite(r))
+    ? retained : null;
+  return {retained_rates, status:ratio === null ? 'inconclusive' : 'measured', streams_per_key:depth, runs, ratio};
 }

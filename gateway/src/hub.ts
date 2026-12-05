@@ -2,7 +2,7 @@ import { candidatePairs } from './pair-checks';
 import { RouteHealth, generatedDelta, decodeRate, median } from './route-health';
 import type { OpenDevicePilot } from './open-device-pilot';
 import { RECOMMENDED_MINER_VERSION, Challenges, verifyHello, type Hello, type Tier } from './identity';
-import type { Attestor, AttestationFrame, Verdict } from './attestation';
+import { confirmedAttestationFailure, type Attestor, type AttestationFrame, type Verdict } from './attestation';
 import { adoptPrimary, awaitingFirstHost, usableAsReference, minerRequest, positionsFromChunks, probeBody, realisticMaxTokens, scoreAny, nearPrimary, referenceCount, MAX_SEEDED_PER_GPU, gpuType, seededThresholds, MAX_SEEDED_PER_MODEL, type Fingerprint, type Position, type Score } from './verify';
 
 /** One log line per model test, so a failed admission can be diagnosed from the gateway side. */
@@ -29,7 +29,7 @@ export interface Events {
 export interface HubOptions {
   attestor: Attestor | null;              // null only when TEE is off (development)
   fingerprints: Map<string, Fingerprint>;
-  isRegistered: (hotkey: string) => boolean | Promise<boolean>;
+  isRegistered: (hotkey: string) => boolean | {owner: string} | Promise<boolean | {owner: string}>;
   events: Events;
   deviceClaim?: (device: string, model: string, hotkey: string, expires: Date) => Promise<boolean>;
   enforceDeviceClaim?: boolean;
@@ -71,10 +71,10 @@ export const MAX_FRAME = 256 * 1024;
 const MAX_QUEUED = 4 * 1024 * 1024, MAX_STREAM_BYTES = 32 * 1024 * 1024, STREAM_DEADLINE_MS = 30 * 60_000;
 interface Session {
   socket: Socket; nonce: string; state: 'challenged' | 'attesting' | 'verifying' | 'serving' | 'closed';
-  ip: string; tier: Tier;
+  ip: string; tier: Tier; owner?: string;
   draining?: boolean;
   hello?: Hello; attestedAt?: number; verdict?: Verdict; servingSince?: number;
-  models: Map<string, { max: number; active: number; verified: boolean; holding?: boolean; customerStarts?: number }>;
+  models: Map<string, { max: number; active: number; verified: boolean; holding?: boolean; starts?: number; customerStarts?: number }>;
 }
 
 /**
@@ -146,7 +146,9 @@ export class Hub {
     // Consume first: a nonce never gets a second try, even after a bad signature.
     if (!this.challenges.consume(s.nonce)) return this.deny(s.socket, 'challenge_expired');
     if (!(await verifyHello(s.nonce, hello))) return this.deny(s.socket, 'bad_signature');
-    if (!(await this.o.isRegistered(hello.hotkey))) return this.deny(s.socket, 'not_registered');
+    const registration = await this.o.isRegistered(hello.hotkey);
+    if (!registration) return this.deny(s.socket, 'not_registered');
+    if (typeof registration === 'object') s.owner = registration.owner;
     s.tier = hello.tier ?? 'private';
     if (s.tier === 'open' && !this.o.openTier) return this.deny(s.socket, 'open_tier_disabled');
     s.hello = hello;
@@ -161,7 +163,8 @@ export class Hub {
   private async attestation(s: Session, frame: AttestationFrame) {
     if (s.state !== 'attesting' || !s.hello || !this.o.attestor) return this.deny(s.socket, 'unexpected_attestation');
     const verdict = await this.o.attestor.verify(s.nonce, s.hello.session_key, frame);
-    await this.o.events.check(s.hello.hotkey, 'attest', verdict.ok, undefined, verdict.reason);
+    if (verdict.ok || confirmedAttestationFailure(verdict))
+      await this.o.events.check(s.hello.hotkey, 'attest', verdict.ok, undefined, verdict.reason);
     if (!verdict.ok) return this.deny(s.socket, 'attestation_failed:' + (verdict.reason ?? 'rejected'));
     s.verdict = verdict; s.attestedAt = this.now();
     await this.verifyModels(s);
@@ -285,14 +288,23 @@ export class Hub {
         try {
           const until = this.now() + (this.o.recheckIdleWaitMs ?? 120_000);
           while (slot.active > 0 && this.now() < until && (s.state as Session['state']) === 'serving') await Bun.sleep(250);
-          if ((s.state as Session['state']) !== 'serving') return;
+          if (s.draining || (s.state as Session['state']) !== 'serving') return;
+          if (slot.active > 0) continue;
+          const starts = slot.starts ?? 0;
           score = await this.verify(s, fp);
+          // Spot/liveness checks can run during a hold. A completed fingerprint
+          // uses exactly one stream per probe; extra starts invalidate an idle comparison.
+          if (!score.pass && score.observed && (slot.starts ?? 0) - starts !== fp.probes.length) continue;
         } finally { slot.holding = false; }
       }
       // The session closed or was replaced during the probe: its failure is not a verdict on the miner.
       if (s.draining || this.byHotkey.get(hotkey) !== s || (s.state as Session['state']) !== 'serving') return;
+      if (!score.pass) {
+        slot.verified = false;
+        logScore('recheck', hotkey, model, score);
+        if (score.reason !== 'spread_mismatch' || !score.observed || !usableAsReference(fp, score.observed)) continue;
+      }
       await this.o.events.check(hotkey, 'verify', score.pass, model, score.reason);
-      if (!score.pass) { slot.verified = false; logScore('recheck', hotkey, model, score); }
     }
     const admitted = [...s.models].filter(([, slot]) => slot.verified).map(([id]) => id);
     if (!admitted.length) this.deny(s.socket, 'verification_failed');
@@ -388,14 +400,40 @@ export class Hub {
       if (best) return key ? this.remember(key, best) : best;
     }
     r = fastest ? (this.o.random ?? Math.random)() : r;
-    const reference = median(free.flatMap(([h]) => costs.has(h) ? [costs.get(h)!] : []));
+    // The ordinary pick (including exploration) allocates by registered owner for open
+    // hardware. Ten replicas of one endpoint must not buy ten minimum shares.
+    const groups = new Map<string, [string, number][]>();
+    for (const slot of free) {
+      const session = this.byHotkey.get(slot[0])!;
+      const group = session.tier === 'open' && session.owner ? 'owner/' + session.owner : 'key/' + slot[0];
+      const members = groups.get(group);
+      if (members) members.push(slot);
+      else groups.set(group, [slot]);
+    }
+    const pools = [...groups.values()];
+    const groupCosts = pools.map(members => median(members.flatMap(([h]) => costs.has(h) ? [costs.get(h)!] : [])));
+    const reference = median(groupCosts.filter((c): c is number => c !== null));
     if (reference !== null) for (const slot of free) {
       const cost = costs.get(slot[0]);
       if (cost) slot[1] *= Math.max(0.5, Math.min(2, reference / cost));
     }
-    const total = free.reduce((a, [, f]) => a + f, 0), floor = Math.min(MIN_SHARE, 0.2 / free.length);
-    let chosen: string | null = free.at(-1)?.[0] ?? null;
-    for (const [hotkey, f] of free) if ((r -= floor + (1 - floor * free.length) * f / total) < 0) { chosen = hotkey; break; }
+    const weights = pools.map(members => Math.max(...members.map(([, weight]) => weight)));
+    const total = weights.reduce((a, b) => a + b, 0);
+    const floor = Math.min(MIN_SHARE, 0.2 / pools.length);
+    let chosen: string | null = null;
+    for (const [i, members] of pools.entries()) {
+      r -= floor + (1 - floor * pools.length) * weights[i] / total;
+      if (r >= 0 && i < pools.length - 1) continue;
+      chosen = members[0][0];
+      if (members.length > 1) {
+        let draw = (this.o.random ?? Math.random)() * members.reduce((n, [, weight]) => n + weight, 0);
+        for (const [hotkey, weight] of members) {
+          chosen = hotkey;
+          if ((draw -= weight) < 0) break;
+        }
+      }
+      break;
+    }
     return key && chosen ? this.remember(key, chosen) : chosen;
   }
 
@@ -460,11 +498,14 @@ export class Hub {
 
   tierOf(hotkey: string): Tier | undefined { return this.byHotkey.get(hotkey)?.tier; }
 
+  ownerOf(hotkey: string) { return this.byHotkey.get(hotkey)?.owner ?? hotkey; }
+
   /** Other serving miners that could re-run a request for `model`: never the miner itself or anyone
    *  on the same IP. A private-tier request is only ever re-run inside another TEE. */
   peers(model: string, exclude: string, requestTier: Tier): string[] {
     const self = this.byHotkey.get(exclude);
-    return [...this.byHotkey.values()].filter(s => s.state === 'serving' && !s.draining && s.hello!.hotkey !== exclude
+    if (!self) return [];
+    return [...this.byHotkey.values()].filter(s => s.state === 'serving' && !s.draining && this.ownerOf(s.hello!.hotkey) !== this.ownerOf(exclude)
       && s.models.get(model)?.verified && (this.o.allowSameIpPeers || !self?.ip || s.ip !== self.ip)
       && (requestTier === 'open' || s.tier === 'private')).map(s => s.hello!.hotkey);
   }
@@ -497,7 +538,7 @@ export class Hub {
     const maxChunks = Number(body.max_tokens ?? 4096) * 2 + 64;
     const st: Stream = { hotkey: s.hello!.hotkey, chunks: [], done: false, queued: 0, bytes: 0, count: 0, maxChunks, sizes: [] };
     const deadline = setTimeout(() => { if (!st.done) { st.done = true; st.error = 'stream_deadline'; cancel(); st.wake?.(); } }, STREAM_DEADLINE_MS);
-    this.streams.set(id, st); slot.active++;
+    this.streams.set(id, st); slot.active++; slot.starts = (slot.starts ?? 0) + 1;
     if (timing) slot.customerStarts = (slot.customerStarts ?? 0) + 1;
     const cancel = () => { try { s.socket.send(JSON.stringify({ type: 'cancel', id })); } catch {} };
     signal?.addEventListener('abort', () => { cancel(); st.done = true; st.error ??= 'cancelled'; st.wake?.(); }, { once: true });

@@ -56,10 +56,32 @@ export class SpotChecker {
 
 
   private async candidates(model: string, miner: string, tier: Tier) {
-    const peers = this.o.hub.peers(model, miner, tier);
-    for (let i = peers.length - 1; i > 0; i--) { const j = Math.floor(this.random() * (i + 1)); [peers[i], peers[j]] = [peers[j], peers[i]]; }
+    // Draw owners first so extra keys cannot multiply verifier assignments
+    // or supply both votes against another miner.
+    const groups = new Map<string, string[]>();
+    for (const peer of this.o.hub.peers(model, miner, tier)) {
+      const owner = this.o.hub.ownerOf(peer);
+      const keys = groups.get(owner);
+      if (keys) keys.push(peer);
+      else groups.set(owner, [peer]);
+    }
+    const shuffle = <T>(items: T[]) => {
+      for (let i = items.length - 1; i > 0; i--) {
+        const j = Math.floor(this.random() * (i + 1));
+        [items[i], items[j]] = [items[j], items[i]];
+      }
+      return items;
+    };
     const out: string[] = [];
-    for (const p of peers) if (await this.o.store.eligible(p)) out.push(p);
+    for (const keys of shuffle([...groups.values()])) {
+      for (const peer of shuffle(keys)) {
+        if (await this.o.store.eligible(peer)) {
+          out.push(peer);
+          break;
+        }
+      }
+      if (out.length === 2) break;
+    }
     return out;
   }
 
@@ -70,7 +92,10 @@ export class SpotChecker {
   /** The reference only needs the compared positions: ask it for just those. */
   private async referee(body: Record<string, unknown>, tokens: number) {
     if (!this.o.reference) return null;
-    try { return positionsFromChunks(await this.o.reference(minerRequest(body, tokens))); }
+    try {
+      const positions = positionsFromChunks(await this.o.reference(minerRequest(body, tokens)));
+      return positions.length ? positions : null;
+    }
     catch (e) { this.o.log?.({ spot: 'reference_error', error: String(e) }); return null; }
   }
 
@@ -82,7 +107,10 @@ export class SpotChecker {
     if (verifiers.length && fp && this.random() < this.o.knownAnswerRate) {
       const v = verifiers[0], probe = fp.probes[Math.floor(this.random() * fp.probes.length)];
       const got = await this.run(v, probeBody(fp, probe), fp.max_tokens);
-      const ok = !!got && scoreAny(fp, new Map([[probe.id, got]]), [probe.id]).pass;
+      if (!got || got.length < probe.positions.length) return 'unconfirmed';
+      const score = scoreAny(fp, new Map([[probe.id, got]]), [probe.id]);
+      if (!score.pass && score.reason !== 'spread_mismatch') return 'unconfirmed';
+      const ok = score.pass;
       await this.o.store.record(v, 'verifier', ok, model, ok ? 'known_answer' : 'known_answer_failed');
       if (ok) await this.o.store.credit(v, model);
       return ok ? 'known_answer_passed' : 'known_answer_failed';

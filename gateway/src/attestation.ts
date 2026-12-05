@@ -3,6 +3,18 @@ import { reportData } from './identity';
 export interface AttestationFrame { type: 'attestation'; tdx_quote?: string; gpu_evidence?: unknown; event_log?: unknown }
 export interface Verdict { ok: boolean; reason?: string; measurements?: Record<string, string>; gpus?: number; device?: string }
 
+// These failures can be attributed to the submitted evidence. The attestor's
+// quote_invalid and gpu_invalid catch-alls can also wrap PCS/NRAS outages.
+const evidenceFailures = new Set([
+  'missing_or_malformed_quote', 'malformed_hex', 'unparseable_quote', 'not_tdx',
+  'not_td_report', 'debug_td', 'report_data_mismatch', 'unknown_image', 'no_gpus',
+  'gpu_invalid:missing GPU evidence', 'gpu_invalid:malformed GPU evidence',
+]);
+
+export function confirmedAttestationFailure(verdict: Verdict): boolean {
+  return verdict.ok === false && typeof verdict.reason === 'string' && evidenceFailures.has(verdict.reason);
+}
+
 /**
  * Client for the attestation service (attest/, Python). That service verifies the TDX quote
  * with Intel DCAP collateral via dcap-qvl, checks MRTD/RTMRs against the released-image

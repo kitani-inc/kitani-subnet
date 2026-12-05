@@ -53,7 +53,13 @@ const registry = registryDisabled
   // kitani-registry (validator package) keeps a synced metagraph; a miner must hold a UID on our netuid.
   : async (hotkey: string) => {
       try { const r = await fetch(`${registryUrl}/v1/registered/${hotkey}`, { signal: AbortSignal.timeout(5000) });
-        return r.ok && (await r.json() as any).registered === true; } catch { return false; }
+        if (!r.ok) return false;
+        const registration = await r.json() as {registered?: boolean; owner?: string};
+        if (registration.registered !== true) return false;
+        // Roll the registry out first. A missing owner must never mint a new routing allocation.
+        return typeof registration.owner === 'string' && registration.owner.length > 0
+          ? {owner: registration.owner} : false;
+      } catch { return false; }
     };
 const fingerprints = loadFingerprints(process.env.KITANI_SUBNET_FINGERPRINTS ?? join(import.meta.dir, '../fingerprints'));
 let references: References | null = new References(sql);
@@ -193,9 +199,9 @@ if (probeKeys.length || automaticPairs) {
         return {completed, tokens, decode_ms_per_token:afterFirst > 0 && first !== null && last > first ? (last-first)/afterFirst : null,
           first_content_ms:first, elapsed_ms:performance.now()-start};
       }, randomInt(2) === 0, performance.now.bind(performance), targets);
-      if (!uncontended()) { comparison.ratio=null; comparison.status='interrupted'; }
+      if (!uncontended()) { comparison.ratio=null; comparison.retained_rates=null; comparison.status='interrupted'; }
       console.info(JSON.stringify({event:'capacity_canary', model, targets, ...comparison, mode:pair ? 'automatic_pair' : 'volunteer',
-        ...(pair ? {pair:pair.keys, outcome:pairChecks.record(pair,comparison.ratio)} : {})}));
+        ...(pair ? {pair:pair.keys, outcome:pairChecks.record(pair,comparison.ratio,comparison.retained_rates)} : {})}));
     } catch { console.warn('Capacity canary unavailable'); }
     finally { probing = false; }
   };

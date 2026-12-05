@@ -20,7 +20,7 @@ export function candidatePairs(slots: {peer:string; model:string; hotkey:string;
 }
 
 export class PairChecks {
-  private history = new Map<string,{at:number; ratios:number[]}>();
+  private history = new Map<string,{at:number; streak:number}>();
   constructor(private now=Date.now) {}
   private id(p:PairCandidate) {return JSON.stringify([p.model,...p.keys]);}
   select(pairs:PairCandidate[]) {
@@ -28,16 +28,23 @@ export class PairChecks {
     for(const [id,h] of this.history) if(now-h.at>=86_400_000) this.history.delete(id);
     const candidates = pairs.filter(p=>now-(this.history.get(this.id(p))?.at??-Infinity)>=1800_000);
     // Prefer a second/third measurement before moving to new pairs, then rotate.
-    const rank=(p:PairCandidate)=>{const h=this.history.get(this.id(p));return h && h.ratios.length>0 && h.ratios.length<3 ? 0 : h?2:1;};
+    const rank=(p:PairCandidate)=>{const h=this.history.get(this.id(p));return h && h.streak>0 && h.streak<3 ? 0 : h?2:1;};
     candidates.sort((a,b)=>rank(a)-rank(b)||(this.history.get(this.id(a))?.at??0)-(this.history.get(this.id(b))?.at??0)||this.id(a).localeCompare(this.id(b)));
     const p=candidates[0];
-    if(p){const id=this.id(p);this.history.set(id,{at:now,ratios:this.history.get(id)?.ratios??[]});}
+    if(p){const id=this.id(p);this.history.set(id,{at:now,streak:this.history.get(id)?.streak??0});}
     return p;
   }
-  record(p:PairCandidate,ratio:number|null){
-    const h=this.history.get(this.id(p));
-    if(!h || ratio===null || !Number.isFinite(ratio)) return 'inconclusive';
-    h.ratios=[...h.ratios.slice(-2),ratio];
-    return h.ratios.length===3 && h.ratios.every(n=>n<0.70) ? 'capacity_review' : 'measured';
+  record(p: PairCandidate, ratio: number | null, retained: number[] | null) {
+    const h = this.history.get(this.id(p));
+    if (!h) return 'inconclusive';
+    if (ratio === null || !Number.isFinite(ratio) || ratio <= 0 || retained?.length !== 2 ||
+        retained.some(r => !Number.isFinite(r) || r <= 0)) {
+      h.streak = 0;
+      return 'inconclusive';
+    }
+    const bothSlower = retained.every(r => r < 0.8);
+    h.streak = ratio < 0.70 && bothSlower ? Math.min(3, h.streak + 1) : 0;
+    if (h.streak === 3) return 'capacity_review';
+    return ratio < 0.70 && !bothSlower ? 'unconfirmed_pair_contention' : 'measured';
   }
 }

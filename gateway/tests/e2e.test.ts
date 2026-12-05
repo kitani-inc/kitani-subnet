@@ -22,6 +22,9 @@ const epochs = new Epochs(sql, '22'.repeat(32), 129, 360, 'OWNER', () => clock);
 // Stand-in for the Python attestation service: accepts only a quote whose report_data matches.
 const attestor = new Attestor('http://attest', (async (_: string, init: any) => {
   const b = JSON.parse(init.body);
+  if (b.tdx_quote === '5030') return new Response(null, {status:503});
+  if (b.tdx_quote === 'ee01') return Response.json({ok:false,reason:'quote_invalid:failed to fetch collateral'});
+  if (b.tdx_quote === 'ee02') return Response.json({ok:false,reason:'gpu_invalid:NRAS rejected the evidence'});
   const ok = b.tdx_quote.includes(b.expected_report_data);
   return Response.json(ok ? { ok: true, gpus: 1 } : { ok: false, reason: 'report_data_mismatch' });
 }) as any);
@@ -86,6 +89,18 @@ test('miner running different weights is refused', async () => {
   expect(verdict).toMatchObject({ type: 'deny', reason: 'no_verified_models' });
   const [c] = await sql`SELECT ok,detail FROM subnet_checks WHERE kind='verify'`;
   expect(c).toMatchObject({ ok: false, detail: 'admission:spread_mismatch' });
+});
+test('unavailable attestation denies admission while preserving existing epoch work', async () => {
+  for (const quote of ['5030', 'ee01', 'ee02']) {
+    const {m, verdict} = await join_({ ...honest, attestation: () => ({ tdx_quote: quote }) });
+    expect(verdict.type).toBe('deny');
+    const [row] = await sql`SELECT count(*)::int AS failures FROM subnet_checks WHERE hotkey=${m.hotkey} AND NOT ok`;
+    expect(row.failures).toBe(0);
+  }
+  const {m, verdict} = await join_({ ...honest, attestation: () => ({ tdx_quote: 'abcd' }) });
+  expect(verdict.type).toBe('deny');
+  const [row] = await sql`SELECT detail FROM subnet_checks WHERE hotkey=${m.hotkey} AND kind='attest' AND NOT ok`;
+  expect(row.detail).toBe('report_data_mismatch');
 });
 test('bad or replayed attestation is refused', async () => {
   expect((await join_({ ...honest, attestation: () => ({ tdx_quote: 'ab'.repeat(40) }) })).verdict.reason).toStartWith('attestation_failed');
@@ -208,6 +223,38 @@ test('reverification removes a miner that swaps weights after admission', async 
   expect(hub.models()).toEqual([]);
   await Bun.sleep(50);
   expect(m.events.some((e: any) => e.type === 'deny' && e.reason === 'verification_failed')).toBe(true);
+  expect(await sql`SELECT id FROM subnet_checks WHERE kind='verify' AND NOT ok AND detail='spread_mismatch'`).toHaveLength(1);
+});
+
+test('an idle recheck timeout removes the route without recording failed integrity', async () => {
+  const b = { ...honest, stall: false };
+  const { m } = await join_(b);
+  b.stall = true;
+  const timeout = hub['o'].requestTimeoutMs;
+  hub['o'].requestTimeoutMs = 30;
+  try { await hub.reverify(m.hotkey); } finally { hub['o'].requestTimeoutMs = timeout; }
+  expect(hub.models()).toEqual([]);
+  expect(await sql`SELECT id FROM subnet_checks WHERE kind='verify' AND NOT ok`).toHaveLength(0);
+});
+
+test('a busy miner is deferred if the idle wait expires', async () => {
+  const b = { ...honest, slots: 1, stall: false };
+  const { m } = await join_(b);
+  b.stall = true;
+  const abort = new AbortController();
+  const running = (async () => {
+    try { for await (const _ of hub.serve(m.hotkey, msg, abort.signal)) {} } catch {}
+  })();
+  const wait = hub['o'].recheckIdleWaitMs;
+  hub['o'].recheckIdleWaitMs = 0;
+  try {
+    await hub.reverify(m.hotkey);
+    expect(hub.models()).toContain(MODEL);
+    expect(await sql`SELECT id FROM subnet_checks WHERE kind='verify' AND NOT ok`).toHaveLength(0);
+  } finally {
+    abort.abort(); await running;
+    hub['o'].recheckIdleWaitMs = wait;
+  }
 });
 
 test('a re-check interrupted by the miner disconnecting records no failed verification', async () => {
@@ -591,4 +638,22 @@ test('open miner without device evidence keeps admission, routing and epoch weig
     const result=JSON.parse((await end.close(epoch)).payload);
     expect(result.weights).toEqual([{hotkey:m.hotkey,weight:1}]);
   } finally { hub['o'].openDevicePilot=undefined; }
+});
+
+test('signed miners use registry ownership for routing and verifier independence',async()=>{
+  const original = hub['o'].isRegistered;
+  try {
+    hub['o'].isRegistered = () => ({owner:'chain-owner'});
+    const a = await join_({seed:'qwen-real',tier:'open'});
+    const sibling = await join_({seed:'qwen-real',tier:'open'});
+    hub['o'].isRegistered = () => ({owner:'independent-owner'});
+    const peer = await join_({seed:'qwen-real',tier:'open'});
+    hub['o'].allowSameIpPeers = true;
+    expect(hub.ownerOf(a.m.hotkey)).toBe('chain-owner');
+    expect(hub.ownerOf(sibling.m.hotkey)).toBe('chain-owner');
+    expect(hub.peers(MODEL,a.m.hotkey,'open')).toEqual([peer.m.hotkey]);
+  } finally {
+    hub['o'].isRegistered = original;
+    hub['o'].allowSameIpPeers = false;
+  }
 });

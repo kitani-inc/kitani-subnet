@@ -28,7 +28,7 @@ test('agreement: no logprobs fails', () => {
 // A hub stand-in: each hotkey "runs" a seed; collect returns OpenAI chunks with logprobs.
 function fakeHub(seeds: Record<string, string | null>, peers: string[]) {
   const calls: string[] = [];
-  return { calls, peers: () => [...peers], collect: async (h: string, body: any, positions: number) => {
+  return { calls, ownerOf: (h:string) => h, peers: () => [...peers], collect: async (h: string, body: any, positions: number) => {
     calls.push(h);
     const seed = seeds[h];
     if (seed === null) throw new Error('down');
@@ -112,7 +112,7 @@ test('a verifier that is down is skipped, not punished', async () => {
 });
 test('the verifier gets exactly the request the miner got, and is read only for the compared tokens', async () => {
   let seen: any, limit = 0;
-  const hub = { peers: () => ['V1'], collect: async (_: string, b: any, n: number) => { seen = b; limit = n; return asChunks(gen('real')); } } as any;
+  const hub = { ownerOf: (h:string) => h, peers: () => ['V1'], collect: async (_: string, b: any, n: number) => { seen = b; limit = n; return asChunks(gen('real')); } } as any;
   const minerGot = minerRequest({ ...req, model: 'm', user: 'cust-123', metadata: { x: 1 } }, 4096);
   await make(hub, fakeStore().store).check('m', minerGot, 'M', 'open', gen('real'));
   expect(seen).toEqual(minerGot);
@@ -144,4 +144,32 @@ test('miners only ever get a reasoning_effort their vLLM accepts', () => {
   expect('reasoning_effort' in body(null)).toBe(false);
   expect('reasoning_effort' in minerRequest({ model: 'm', messages: [] }, 4096)).toBe(false);
   expect(minerEffort(['high'])).toBe('high');
+});
+
+test('an unavailable or truncated known-answer response records neither a gate nor credit', async () => {
+  for (const response of [null, [], asChunks(gen('real', 2))]) {
+    const hub = fakeHub({ V1: null }, ['V1']);
+    if (response) hub.collect = async () => response;
+    const s = fakeStore();
+    expect(await make(hub, s.store, undefined, 1).check('m', req, 'M', 'open', gen('real'))).toBe('unconfirmed');
+    expect(s.records).toEqual([]);
+    expect(s.credits).toEqual([]);
+  }
+});
+
+test('an empty reference response cannot convict a miner', async () => {
+  const s = fakeStore();
+  const checker = new SpotChecker({hub: fakeHub({}, []), store: s.store, fingerprints: new Map(),
+    rate: 1, knownAnswerRate: 0, reference: async () => []});
+  expect(await checker.check('m', req, 'M', 'open', gen('real'))).toBe('no_verifier');
+  expect(s.records).toEqual([]);
+});
+
+test('two hotkeys with one chain owner cannot supply a two-verifier mismatch',async()=>{
+  const hub = fakeHub({A:'other', B:'other'}, ['A','B']);
+  hub.ownerOf = () => 'one-owner';
+  const s = fakeStore();
+  expect(await make(hub,s.store).check('m',req,'M','open',gen('real'))).toBe('unconfirmed');
+  expect(hub.calls).toHaveLength(1);
+  expect(s.records).toEqual([]);
 });
