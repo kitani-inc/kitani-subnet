@@ -93,6 +93,18 @@ export class Epochs {
       VALUES(${jobId},${hotkey},${model},${this.current()},0) ON CONFLICT(job_id) DO NOTHING`;
   }
 
+  /** Completed UTC hours only. The site also combines them into complete UTC days. */
+  async modelDemand() {
+    const hour = 3_600_000, day = 24 * hour;
+    const end = Math.floor(this.now() / hour) * hour;
+    const start = Math.floor(end / day) * day - 30 * day;
+    const rows = await this.sql`SELECT floor(extract(epoch FROM created_at) / 3600)::int AS hour,
+        model, count(*)::int AS requests
+      FROM subnet_served WHERE created_at >= ${new Date(start)} AND created_at < ${new Date(end)}
+      GROUP BY 1, 2 ORDER BY 1, 2`;
+    return { end, rows: rows.map((r: {hour: number; model: string; requests: number}) => ({ at: Number(r.hour) * hour, model: String(r.model), requests: Number(r.requests) })) };
+  }
+
   // SpotStore: spot-check verifiers must be long-running with a clean record.
   async eligible(hotkey: string, minAgeMs = 7 * 86_400_000, lookbackMs = 30 * 86_400_000) {
     const [row] = await this.sql`SELECT MIN(created_at) AS first_seen,

@@ -554,3 +554,17 @@ test('repeated dispatch timeouts prefer another eligible route and preserve the 
   expect(hub.pick(MODEL)).toBe(b.m.hotkey);
   expect(hub.pick(MODEL,undefined,undefined,new Set([a.m.hotkey]))).toBe(a.m.hotkey);
 }, 15_000);
+
+test('public demand counts distinct served jobs in completed UTC hours and excludes the open hour', async () => {
+  const hour = 3600000, end = Math.floor(clock / hour) * hour;
+  const at = new Date(end - hour);
+  await sql`INSERT INTO subnet_served(job_id,hotkey,model,epoch,usd,created_at) VALUES
+    ('a','private-key-a','m/a',1,0,${at}),('b','private-key-b','m/a',1,0,${at}),
+    ('c','private-key-a','m/b',1,0,${at}),('d','private-key-b','m/b',1,0,${new Date(end)}),
+    ('old','private-key-b','m/b',1,0,${new Date(end - 32*24*hour)})`;
+  const response = await fetch(base + '/v1/subnet/leaderboard?view=demand');
+  expect(response.status).toBe(200);
+  expect(await response.json()).toEqual({end, rows:[
+    {at:end-hour,model:'m/a',requests:2},{at:end-hour,model:'m/b',requests:1},
+  ]});
+});

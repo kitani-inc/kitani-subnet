@@ -188,6 +188,22 @@
   @keyframes rise { from { opacity:0; transform:translateY(6px); } }
   @keyframes menu-in { from { opacity:0; transform:scale(.97); } }
 
+  .demand-toggle { display:flex; padding:3px; border:1px solid var(--line); border-radius:8px; }
+  .demand-toggle button { background:none; color:var(--muted); padding:5px 12px; border:0; border-radius:5px; font:inherit; font-size:13px; cursor:pointer; }
+  .demand-toggle button[aria-pressed=true] { background:var(--raised); color:var(--ink); }
+  .demand-card { background:var(--surface); border:1px solid var(--line); border-radius:12px; padding:clamp(14px,3vw,28px); }
+  .demand-caption,#demand-detail { font-size:14px; color:var(--ink-2); }
+  .demand-chart { display:flex; gap:8px; margin-top:22px; height:150px; }
+  .demand-scale,.demand-axis { display:flex; justify-content:space-between; font:11px var(--mono); color:var(--muted); }
+  .demand-scale { flex-direction:column; text-align:right; width:34px; }
+  .demand-bars { flex:1; display:flex; align-items:stretch; gap:clamp(1px,.35vw,5px); border-block:1px solid var(--line); background:linear-gradient(to bottom,transparent 49.5%,var(--line) 50%,transparent 50.5%); }
+  .demand-bars button { flex:1; min-width:0; padding:0; border:0; background:transparent; display:flex; flex-direction:column-reverse; cursor:pointer; border-radius:3px; overflow:hidden; }
+  .demand-bars button[aria-pressed=true] { outline:2px solid var(--ink-2); outline-offset:1px; }
+  .demand-axis { margin:8px 0 22px 42px; }
+  #demand-legend { display:flex; flex-wrap:wrap; gap:8px 22px; margin-top:10px; }
+  .demand-key { display:inline-flex; align-items:center; gap:7px; font-size:12px; color:var(--muted); overflow-wrap:anywhere; }
+  .demand-key i { width:8px; height:8px; border-radius:2px; flex:none; }
+  .demand-key b { font-variant-numeric:tabular-nums; }
   @media (max-width:1140px) { .pill { max-width:92px; } th, td { padding-inline:10px; } }
   @media (max-width:760px) {
     .frame { width:calc(100% - 40px); }
@@ -229,6 +245,7 @@
   <a class="brand" href="https://kitani.ai" aria-label="Kitani home"><svg viewBox="390 399 473 455" aria-hidden="true"><path d="M390 399H863V488L670 589H583L390 488Z"/><path d="M390 767 586 665H667L863 767V854H390Z"/></svg><span>kitani</span></a>
   <span class="crumb">Subnet 132</span>
   <nav class="site-nav" aria-label="Sections">
+    <a href="#demand">Demand</a>
     <a href="#leaderboard">Leaderboard</a>
     <a href="#capacity">Capacity</a>
     <a href="https://provider.kitani.ai">Providers</a>
@@ -245,6 +262,24 @@
     </nav>
     <p class="epoch-key"><span>Epochs <a href="/v1/subnet/epochs/latest"><code>/v1/subnet/epochs/latest</code></a></span><span>Epoch key <code>81dce40251c3505738716aabcf4b711e5fd47fa13630408427684d8dab794d8f</code></span></p>
   </div>
+
+  <section id="demand" aria-labelledby="demand-title">
+    <div class="head"><h2 id="demand-title">Model demand</h2>
+      <div class="demand-toggle" role="group" aria-label="Time interval">
+        <button type="button" id="demand-hour" aria-pressed="true">Hourly</button>
+        <button type="button" id="demand-day" aria-pressed="false">Daily</button>
+      </div>
+    </div>
+    <div class="demand-card">
+      <div class="demand-caption" id="demand-caption" role="status">Loading served requests…</div>
+      <div class="demand-chart"><div class="demand-scale" aria-hidden="true"><span>100%</span><span>50%</span><span>0%</span></div>
+        <div class="demand-bars" id="demand-bars" role="group" aria-label="Share of served requests by model"></div>
+      </div>
+      <div class="demand-axis" id="demand-axis"></div>
+      <div id="demand-detail"></div><div id="demand-legend"></div>
+    </div>
+    <p class="note">Share of requests served by SN132 miners in each complete UTC period. Select a bar for its breakdown. Empty periods have no recorded requests.</p>
+  </section>
 
   <section id="leaderboard" aria-labelledby="lb-title">
     <div class="head">
@@ -606,6 +641,80 @@
       freshness(Date.now()); placeTip();
     }
   }
+  const HOUR = 3600000, DAY = HOUR * 24;
+  let demandData, interval = HOUR, selected = null;
+  const count = n => n.toLocaleString();
+  const share = (n, total) => total ? (100 * n / total).toFixed(1) + '%' : '—';
+  function demandTime(ms) {
+    return new Date(ms).toLocaleString('en-US', { timeZone:'UTC', month:'short', day:'numeric',
+      ...(interval === HOUR ? { hour:'2-digit', minute:'2-digit', hourCycle:'h23' } : {}) });
+  }
+  function drawDemand() {
+    $('demand-hour').setAttribute('aria-pressed', String(interval === HOUR));
+    $('demand-day').setAttribute('aria-pressed', String(interval === DAY));
+    if (!demandData) return;
+    const length = interval === HOUR ? 24 : 30;
+    const end = Math.floor(demandData.end / interval) * interval, start = end - length * interval;
+    const buckets = Array.from({length}, () => new Map()), totals = new Map();
+    for (const {at, model, requests} of demandData.rows) {
+      const bucket = buckets[Math.floor((at-start)/interval)];
+      if (!bucket) continue;
+      bucket.set(model,(bucket.get(model) || 0)+requests);
+      totals.set(model,(totals.get(model) || 0)+requests);
+    }
+    const models = [...totals.keys()].sort((a,b) => totals.get(b)-totals.get(a) || a.localeCompare(b));
+    const colorIds = [...new Set(demandData.rows.map(r => r.model))].sort();
+    const color = id => PALETTE[colorIds.indexOf(id) % PALETTE.length];
+    const sum = map => [...map.values()].reduce((a,b)=>a+b,0);
+    const caption = 'Last '+length+' complete '+(interval === HOUR ? 'hours' : 'days');
+    $('demand-caption').textContent = caption+' · '+count(sum(totals))+' served requests';
+    const bars = $('demand-bars'), buttons = [];
+    bars.replaceChildren();
+    function detail(index) {
+      const data = index === null ? totals : buckets[index], total = sum(data);
+      $('demand-detail').textContent = index === null ? 'Period total' : demandTime(start+interval*index)+' UTC · '+count(total)+' requests';
+      $('demand-legend').replaceChildren(...models.map(id => {
+        const n = data.get(id) || 0, item = el('span',{class:'demand-key',title:id}), dot = el('i');
+        dot.style.background = color(id);
+        item.append(dot,document.createTextNode(model(id)),el('b',{},share(n,total)),document.createTextNode('('+count(n)+')'));
+        return item;
+      }));
+      buttons.forEach((b,i)=>b.setAttribute('aria-pressed',String(i===index)));
+    }
+    buckets.forEach((values,i) => {
+      const total = sum(values), at = start+i*interval;
+      const label = demandTime(at)+' UTC · '+count(total)+' requests';
+      const b = el('button',{type:'button','aria-label':label,title:label});
+      for (const id of models) {
+        const n = values.get(id); if (!n) continue;
+        const segment = el('span',{'aria-hidden':'true'});
+        segment.style.cssText = 'height:'+100*n/total+'%;background:'+color(id);
+        b.append(segment);
+      }
+      b.onmouseenter = b.onfocus = () => detail(i);
+      b.onmouseleave = b.onblur = () => detail(selected);
+      b.onclick = () => { selected = selected === i ? null : i; detail(selected); };
+      buttons.push(b); bars.append(b);
+    });
+    $('demand-axis').replaceChildren(el('span',{},demandTime(start)),el('span',{},demandTime(end-interval)+' UTC'));
+    detail(selected);
+  }
+  for (const [id,step] of [['demand-hour',HOUR],['demand-day',DAY]]) $(id).onclick = () => {
+    interval = step; selected = null; drawDemand();
+  };
+  async function loadDemand() {
+    try {
+      const r = await fetch('/v1/subnet/leaderboard?view=demand',{signal:AbortSignal.timeout(10000)});
+      if (!r.ok) throw new Error('demand unavailable');
+      const next = await r.json();
+      if (!Number.isFinite(next.end) || !Array.isArray(next.rows)) throw new Error('invalid demand');
+      if (next.end !== demandData?.end) selected = null;
+      demandData = next; drawDemand();
+    } catch {
+      $('demand-caption').textContent = demandData ? 'Refresh unavailable · showing data through '+new Date(demandData.end).toISOString().slice(0,16).replace('T',' ')+' UTC' : 'Request history unavailable. Retrying automatically.';
+    }
+  }
+  loadDemand(); setInterval(loadDemand, 300000);
   refreshRelease(); setInterval(refreshRelease, 10 * 60 * 1000);
   load(); setInterval(load, 30000); setInterval(countdown, 1000);
 })();

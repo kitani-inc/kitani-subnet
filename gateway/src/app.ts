@@ -357,6 +357,7 @@ export function serve(deps: AppDeps, port: number) {
     if (!s) { s = { send: d => ws.send(d), close: (c, r) => ws.close(c, r) }; sockets.set(ws, s); }
     return s;
   };
+  let demandCache: { until: number; result: ReturnType<Epochs["modelDemand"]> } | undefined;
   const respond = async (request: Request, server: Server<{ ip: string }>): Promise<Response> => {
       const url = new URL(request.url);
       try {
@@ -384,6 +385,18 @@ export function serve(deps: AppDeps, port: number) {
           return new Response(deps.metrics.render(), { headers: { 'content-type': 'text/plain; version=0.0.4' } });
         }
         if (url.pathname === '/v1/subnet/epochs/latest' && request.method === 'GET') return Response.json(await deps.epochs.latest());
+        if (url.pathname === '/v1/subnet/leaderboard' && request.method === 'GET' && url.searchParams.get('view') === 'demand') {
+          const now = Date.now();
+          if (!demandCache || now >= demandCache.until) {
+            demandCache = { until: (Math.floor(now / 3_600_000) + 1) * 3_600_000, result: deps.epochs.modelDemand() };
+          }
+          try {
+            return Response.json(await demandCache.result, { headers: { 'cache-control': 'public, max-age=60' } });
+          } catch {
+            demandCache.until = Math.min(demandCache.until, now + 10_000);
+            return Response.json({ error: 'Demand unavailable' }, { status: 503, headers: { 'cache-control': 'no-store' } });
+          }
+        }
         if (url.pathname === '/v1/subnet/leaderboard' && request.method === 'GET')
           return Response.json(await leaderboard(deps), { headers: { 'cache-control': 'public, max-age=30' } });
         // Customers use api.kitani.ai; only api2 calls this, with the internal key.
