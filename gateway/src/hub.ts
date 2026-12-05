@@ -1,3 +1,4 @@
+import { candidatePairs } from './pair-checks';
 import { RouteHealth, generatedDelta, decodeRate, median } from './route-health';
 import type { OpenDevicePilot } from './open-device-pilot';
 import { RECOMMENDED_MINER_VERSION, Challenges, verifyHello, type Hello, type Tier } from './identity';
@@ -73,7 +74,7 @@ interface Session {
   ip: string; tier: Tier;
   draining?: boolean;
   hello?: Hello; attestedAt?: number; verdict?: Verdict; servingSince?: number;
-  models: Map<string, { max: number; active: number; verified: boolean; holding?: boolean }>;
+  models: Map<string, { max: number; active: number; verified: boolean; holding?: boolean; customerStarts?: number }>;
 }
 
 /**
@@ -427,7 +428,19 @@ export class Hub {
     const s=this.byHotkey.get(hotkey);
     if (!s) return null;
     return {serving:s.state==='serving',draining:!!s.draining,tier:s.tier,tee:this.teeVerified(hotkey),
-      models:[...s.models].map(([id,m])=>({id,verified:m.verified,holding:!!m.holding,max:m.max,active:m.active,recent_dispatch:this.routeHealth.summary(hotkey+"|"+id),normalized_ttft_ms:this.ttftOf(hotkey,id)??null}))};
+      models:[...s.models].map(([id,m])=>({id,verified:m.verified,holding:!!m.holding,max:m.max,active:m.active,customerStarts:m.customerStarts??0,recent_dispatch:this.routeHealth.summary(hotkey+"|"+id),normalized_ttft_ms:this.ttftOf(hotkey,id)??null}))};
+  }
+
+  idlePairCandidates() {
+    const slots=[];
+    for (const s of this.byHotkey.values()) {
+      if (s.tier !== 'open' || s.state !== 'serving' || s.draining || !s.hello || !s.ip) continue;
+      for (const [model,m] of s.models) {
+        if (m.verified) slots.push({peer:s.ip, model, hotkey:s.hello.hotkey,
+          ready:!m.holding && m.active === 0 && m.max >= 3});
+      }
+    }
+    return candidatePairs(slots);
   }
 
   miners() {
@@ -485,6 +498,7 @@ export class Hub {
     const st: Stream = { hotkey: s.hello!.hotkey, chunks: [], done: false, queued: 0, bytes: 0, count: 0, maxChunks, sizes: [] };
     const deadline = setTimeout(() => { if (!st.done) { st.done = true; st.error = 'stream_deadline'; cancel(); st.wake?.(); } }, STREAM_DEADLINE_MS);
     this.streams.set(id, st); slot.active++;
+    if (timing) slot.customerStarts = (slot.customerStarts ?? 0) + 1;
     const cancel = () => { try { s.socket.send(JSON.stringify({ type: 'cancel', id })); } catch {} };
     signal?.addEventListener('abort', () => { cancel(); st.done = true; st.error ??= 'cancelled'; st.wake?.(); }, { once: true });
     const timeout = this.o.requestTimeoutMs ?? 120_000;

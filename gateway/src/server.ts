@@ -1,4 +1,5 @@
 import { randomBytes, randomInt } from 'node:crypto';
+import { PairChecks } from './pair-checks';
 import { compareCapacity } from './capacity-canary';
 import { OpenDevicePilot } from './open-device-pilot';
 import { deviceClaimer } from './device-claims';
@@ -125,13 +126,16 @@ for (const signal of ['SIGTERM', 'SIGINT'] as const) process.on(signal, async ()
   hub.drain(); server.stop(true); await sql.close(); process.exit(0);
 });
 
-// Opt-in canary on named volunteers only. Measure concurrent synthetic completions;
+// Named volunteer checks and automatic same-model candidate pairs.
 // skip busy models and discard content. No probe creates a paid job or a failed check.
 const probeKeys = (process.env.KITANI_CAPACITY_CANARY_KEYS || '').split(',').filter(Boolean);
-if (probeKeys.length) {
-  const model = process.env.KITANI_CAPACITY_CANARY_MODEL;
-  if (!model || !fingerprints.has(model) || probeKeys.length > 5 || new Set(probeKeys).size !== probeKeys.length)
-    throw new Error('Expected a configured model and at most five distinct canary hotkeys');
+const automaticPairs = process.env.KITANI_AUTO_PAIR_CHECKS === '1';
+if (probeKeys.length || automaticPairs) {
+  const volunteerModel = process.env.KITANI_CAPACITY_CANARY_MODEL;
+  if (probeKeys.length && (!volunteerModel || !fingerprints.has(volunteerModel) || probeKeys.length > 5 ||
+      new Set(probeKeys).size !== probeKeys.length)) throw new Error('Invalid volunteer capacity canary configuration');
+  const pairChecks = new PairChecks();
+  let useVolunteers = false;
   const firstMs = Number(process.env.KITANI_CAPACITY_CANARY_MAX_TTFT_MS);
   const perTokenMs = Number(process.env.KITANI_CAPACITY_CANARY_MAX_TPOT_MS);
   const hasTargets = !!(process.env.KITANI_CAPACITY_CANARY_MAX_TTFT_MS || process.env.KITANI_CAPACITY_CANARY_MAX_TPOT_MS);
@@ -139,27 +143,38 @@ if (probeKeys.length) {
     throw new Error('Capacity canary requires both positive latency targets');
   const targets = hasTargets ? {firstMs,perTokenMs} : undefined;
   let probing = false;
-  setInterval(async () => {
+  const probeRound = async () => {
     if (stopping || probing) return;
+    useVolunteers = !useVolunteers;
+    const pair = automaticPairs && (!probeKeys.length || !useVolunteers) ? pairChecks.select(hub.idlePairCandidates()) : undefined;
+    const keys = pair?.keys ?? probeKeys;
+    const model = pair?.model ?? volunteerModel;
+    if (!keys.length || !model) {
+      if (automaticPairs) console.info(JSON.stringify({event:'pair_check_idle',reason:'no_due_eligible_pair'}));
+      return;
+    }
     const slotFor = (key: string) => {
       const state = hub.supportState(key);
       return state?.serving && !state.draining ? state.models.find(m => m.id === model) : undefined;
     };
-    const depth = Math.min(1 + randomInt(2), ...probeKeys.map(k => slotFor(k)?.max ?? 0));
-    const ready = () => !stopping && depth > 0 && probeKeys.every(k => {
+    const starts = keys.map(key => slotFor(key)?.customerStarts);
+    const uncontended = () => !pair || keys.every((key,i)=>slotFor(key)?.customerStarts === starts[i]);
+    const depth = pair ? 2 : Math.min(1 + randomInt(2), ...keys.map(k => slotFor(k)?.max ?? 0));
+    const ready = () => !stopping && uncontended() && depth > 0 && keys.every(k => {
       const slot = slotFor(k);
-      return slot?.verified && !slot.holding && slot.active === 0 && slot.max >= depth;
+      return slot?.verified && !slot.holding && slot.active === 0 && slot.max >= depth + (pair ? 1 : 0);
     });
     if (!ready()) return;
     probing = true;
     try {
-      const comparison = await compareCapacity(probeKeys, depth, ready, async hotkey => {
-        const phrase = randomBytes(16).toString('hex');
+      const comparison = await compareCapacity(keys, depth, ready, async hotkey => {
+        const phrase = randomBytes(pair ? 48 : 16).toString('hex');
+        const padding = pair ? 'Read this context before the instruction. '+randomBytes(768).toString('hex')+'\n' : '';
         const start = performance.now();
         let first: number | null = null, last = 0, firstChunk = '', text = '', finished = false;
         try {
-          const body = {model, stream: true, messages: [{role:'user',content:'Reply with exactly this string: '+phrase}], max_tokens:96};
-          for await (const chunk of hub.serve(hotkey, body, AbortSignal.timeout(12000))) {
+          const body = {model, stream: true, messages: [{role:'user',content:padding+'Reply with exactly this string: '+phrase}], max_tokens:pair ? 192 : 96};
+          for await (const chunk of hub.serve(hotkey, body, AbortSignal.timeout(pair ? 20000 : 12000))) {
             const choice = (chunk as {choices?: {delta?: {content?: string}; finish_reason?: string}[]}).choices?.[0];
             const part = choice?.delta?.content;
             if (typeof part === 'string' && part) {
@@ -178,10 +193,14 @@ if (probeKeys.length) {
         return {completed, tokens, decode_ms_per_token:afterFirst > 0 && first !== null && last > first ? (last-first)/afterFirst : null,
           first_content_ms:first, elapsed_ms:performance.now()-start};
       }, randomInt(2) === 0, performance.now.bind(performance), targets);
-      console.info(JSON.stringify({event:'capacity_canary', model, targets, ...comparison}));
+      if (!uncontended()) { comparison.ratio=null; comparison.status='interrupted'; }
+      console.info(JSON.stringify({event:'capacity_canary', model, targets, ...comparison, mode:pair ? 'automatic_pair' : 'volunteer',
+        ...(pair ? {pair:pair.keys, outcome:pairChecks.record(pair,comparison.ratio)} : {})}));
     } catch { console.warn('Capacity canary unavailable'); }
     finally { probing = false; }
-  }, 900_000);
+  };
+  if (automaticPairs) setTimeout(probeRound, 75_000);
+  setInterval(probeRound, 900_000);
 }
 
 // Jitter so probes do not line up into a recognisable pattern.
