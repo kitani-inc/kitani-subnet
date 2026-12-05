@@ -380,7 +380,7 @@
     for (const [model, ms] of [...byModel].sort((a, b) => b[1].length - a[1].length)) box.append(pool(model, ms));
   }
   // The miner repo's newest tag. The gateway reports its own recommendation separately, and may omit it.
-  const LATEST_PUBLISHED = '0.2.1';
+  const LATEST_PUBLISHED = '0.2.2';
   const MINER_REPO = 'https://github.com/kitani-inc/kitani-subnet-miner';
   let miners = null, board = null, recommended = null;
   const expanded = new Set(), collapsed = new Set();
