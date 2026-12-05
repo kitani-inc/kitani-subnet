@@ -1,4 +1,4 @@
-import { RouteHealth, generatedDelta } from './route-health';
+import { RouteHealth, generatedDelta, decodeRate, median } from './route-health';
 import type { OpenDevicePilot } from './open-device-pilot';
 import { RECOMMENDED_MINER_VERSION, Challenges, verifyHello, type Hello, type Tier } from './identity';
 import type { Attestor, AttestationFrame, Verdict } from './attestation';
@@ -55,9 +55,9 @@ const LIVENESS_PROMPTS = ['What is the capital of Portugal?', 'Write a haiku abo
 export const PRIVATE: ReadonlySet<Tier> = new Set(['private']);
 export const OPEN: ReadonlySet<Tier> = new Set(['open']);
 export const ALL: ReadonlySet<Tier> = new Set(['private', 'open']);
-interface DispatchTiming { promptTokens: number; first: () => void; draining: () => boolean }
+interface DispatchTiming { promptTokens: number; first: () => void; draining: () => boolean; firstTokens?: (chunk: unknown) => number; delivered?: () => number }
 interface Stream {
-  firstGenerated?: () => void;
+  generated?: (chunk: unknown) => void;
   hotkey: string; chunks: unknown[]; done: boolean; error?: string;
   wake?: () => void; idle?: ReturnType<typeof setTimeout>;
   /** Bytes queued and not yet read, bytes and chunks received in total, and the most chunks allowed. */
@@ -346,11 +346,15 @@ export class Hub {
   }
 
   pick(model: string, tiers: ReadonlySet<Tier> = PRIVATE, exclude?: ReadonlySet<string>, allowed?: ReadonlySet<string>, key?: string, fastest = false, onEligible?: (hotkey:string)=>void): string | null {
+    const costs = new Map<string,number>();
     const healthy: [string, number][] = [], degraded: [string, number][] = [];
     for (const s of this.byHotkey.values()) {
       const m = s.models.get(model);
       if (s.state !== 'serving' || s.draining || !m?.verified || m.holding || !tiers.has(s.tier) || exclude?.has(s.hello!.hotkey) || (allowed && !allowed.has(s.hello!.hotkey))) continue;
-      if (m.max > m.active) { const pool = this.routeHealth.summary(s.hello!.hotkey + '|' + model).deprioritized ? degraded : healthy;
+      if (m.max > m.active) {
+        const quality = this.routeHealth.summary(s.hello!.hotkey + '|' + model);
+        if (quality.service_ms !== null) costs.set(s.hello!.hotkey, quality.service_ms);
+        const pool = quality.deprioritized ? degraded : healthy;
         pool.push([s.hello!.hotkey, m.max - m.active]); }
     }
     const free = healthy.length ? healthy : degraded;
@@ -369,7 +373,12 @@ export class Hub {
       if (best) return key ? this.remember(key, best) : best;
     }
     r = fastest ? (this.o.random ?? Math.random)() : r;
-    const total = free.reduce((a, [, f]) => a + f, 0), floor = Math.min(MIN_SHARE, 1 / free.length);
+    const reference = median(free.flatMap(([h]) => costs.has(h) ? [costs.get(h)!] : []));
+    if (reference !== null) for (const slot of free) {
+      const cost = costs.get(slot[0]);
+      if (cost) slot[1] *= Math.max(0.5, Math.min(2, reference / cost));
+    }
+    const total = free.reduce((a, [, f]) => a + f, 0), floor = Math.min(MIN_SHARE, 0.2 / free.length);
     let chosen: string | null = free.at(-1)?.[0] ?? null;
     for (const [hotkey, f] of free) if ((r -= floor + (1 - floor * free.length) * f / total) < 0) { chosen = hotkey; break; }
     return key && chosen ? this.remember(key, chosen) : chosen;
@@ -466,9 +475,15 @@ export class Hub {
     signal?.addEventListener('abort', () => { cancel(); st.done = true; st.error ??= 'cancelled'; st.wake?.(); }, { once: true });
     const timeout = this.o.requestTimeoutMs ?? 120_000;
     const sent = performance.now();
-    if (timing) st.firstGenerated = () => {
-      this.recordTtft(st.hotkey, body.model, performance.now() - sent, timing.promptTokens);
+    let firstAt = 0, lastAt = 0, firstTokens = 0, finished = false;
+    if (timing) st.generated = chunk => {
+      lastAt = performance.now();
+      if (firstAt) return;
+      firstAt = lastAt;
+      this.recordTtft(st.hotkey, body.model, firstAt - sent, timing.promptTokens);
       timing.first();
+      firstTokens = timing.firstTokens?.(chunk) ?? 0;
+      if (!timing.delivered) st.generated = undefined;
     };
     let dispatched = false;
     try {
@@ -476,7 +491,7 @@ export class Hub {
       dispatched = true;
       while (true) {
         if (st.chunks.length) { st.queued -= st.sizes.shift() ?? 0; yield st.chunks.shift(); continue; }
-        if (st.done) { if (st.error) throw new Error(st.error); return; }
+        if (st.done) { if (st.error) throw new Error(st.error); finished = true; return; }
         await new Promise<void>(resolve => {
           st.wake = resolve;
           st.idle = setTimeout(() => { st.done = true; st.error = 'miner_timeout'; cancel(); resolve(); }, timeout);
@@ -485,7 +500,11 @@ export class Hub {
       }
     } finally {
       if (timing && dispatched && st.done && !signal?.aborted && !timing.draining()) {
-        this.routeHealth.record(st.hotkey + '|' + body.model, st.error === 'miner_timeout');
+        const timeout = st.error === 'miner_timeout' || st.error === 'stream_deadline';
+        const error = st.error === 'miner_disconnected' || st.error?.startsWith('miner_error:') || st.error === 'bad_chunk' || st.error === 'stream_limit';
+        const tps = finished && firstAt && lastAt > firstAt && timing.delivered ? decodeRate(timing.delivered() - firstTokens, lastAt-firstAt) : undefined;
+        const normalized = (firstAt-sent) / (1 + Math.max(0,timing.promptTokens-1000)/4000);
+        this.routeHealth.record(st.hotkey + '|' + body.model, timeout, !!error, tps, normalized);
       }
       clearTimeout(st.idle); clearTimeout(deadline);
       if (!st.done) cancel();  // consumer stopped early
@@ -512,10 +531,7 @@ export class Hub {
         try { s.socket.send(JSON.stringify({ type: 'cancel', id: f.id })); } catch {}
       }
       else {
-        if (st.firstGenerated && generatedDelta(f.data)) {
-          st.firstGenerated();
-          st.firstGenerated = undefined;
-        }
+        if (st.generated && generatedDelta(f.data)) st.generated(f.data);
         st.chunks.push(f.data); st.sizes.push(size); st.queued += size; }
     } else if (f.type === 'done') st.done = true;
     else { st.done = true; st.error = 'miner_error:' + String(f.message ?? '').slice(0, 200); }

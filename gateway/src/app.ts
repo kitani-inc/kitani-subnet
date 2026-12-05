@@ -199,7 +199,11 @@ export async function chat(deps: AppDeps, request: Request, zdr=false): Promise<
   const observe = (raw: unknown) => { if (positions.length < SPOT_POSITIONS) positions.push(...positionsFromChunks([raw]).slice(0, SPOT_POSITIONS - positions.length)); };
   const abort = new AbortController();
   request.signal.addEventListener('abort', () => abort.abort(), { once: true });
-  const counter = new TokenCounter(deps.tokenizers?.get(body.model));
+  const counter = new TokenCounter(tk);
+  const sampleDecode = tk && Math.random() < 0.25 ? {
+    firstTokens: (chunk: unknown) => { const first = new TokenCounter(tk); first.add(chunk); return first.delivered(); },
+    delivered: () => counter.delivered(),
+  } : {};
 
   // Wait for the first chunk: a dead miner is then a clean 429 and api2 serves the request elsewhere.
   // The picked miner can fail before its first token: try up to two others.
@@ -208,7 +212,7 @@ export async function chat(deps: AppDeps, request: Request, zdr=false): Promise<
   for (let attempt = 0; attempt < 3 && hotkey && !abort.signal.aborted; attempt++) {
     tried.add(hotkey); tier = deps.hub.tierOf(hotkey) ?? tier;
     try {
-      iterator = deps.hub.serve(hotkey, upstream, abort.signal, {promptTokens:inputTokens,
+      iterator = deps.hub.serve(hotkey, upstream, abort.signal, {...sampleDecode, promptTokens:inputTokens,
         draining:()=>!!deps.draining, first:()=>deps.metrics?.observe('kitani_subnet_ttft_seconds', (performance.now()-started)/1000,{tier})})[Symbol.asyncIterator]();
       first = await iterator.next(); served = true;
       break;
