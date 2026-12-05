@@ -141,16 +141,24 @@ if (probeKeys.length) {
     try {
       const results = await Promise.all(probeKeys.map(async hotkey => {
         const start = performance.now();
-        let first = null, completed = false;
+        let first: number | null = null, last = 0, firstText = '', text = '', completed = false;
         try {
           const body = {model, stream: true, messages: [{role: 'user', content: 'List four colors.'}], max_tokens: 16};
           for await (const chunk of hub.serve(hotkey, body, AbortSignal.timeout(12000))) {
             const choice = (chunk as {choices?: {delta?: {content?: string}; finish_reason?: string}[]}).choices?.[0];
-            if (choice?.delta?.content && first === null) first = performance.now() - start;
+            if (typeof choice?.delta?.content === 'string' && choice.delta.content.length) {
+              last = performance.now() - start;
+              if (first === null) { first = last; firstText = choice.delta.content; }
+              if (text.length + choice.delta.content.length > 8192) break;
+              text += choice.delta.content;
+            }
             if (choice?.finish_reason) completed = true;
           }
         } catch { completed = false; }
-        return {hotkey, first_content_ms: first, elapsed_ms: performance.now() - start, completed: completed && first !== null};
+        const tk = tokenizers.get(model);
+        const tokensAfterFirst = tk ? tk.count(text) - tk.count(firstText) : 0;
+        const tps = completed && first !== null && last > first && tokensAfterFirst > 0 ? 1000 * tokensAfterFirst / (last - first) : null;
+        return {hotkey, visible_decode_tokens_per_second: tps, first_content_ms: first, elapsed_ms: performance.now() - start, completed: completed && first !== null};
       }));
       console.info(JSON.stringify({event: 'capacity_canary', model, results}));
     } finally { probing = false; }

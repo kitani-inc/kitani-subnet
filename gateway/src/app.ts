@@ -208,10 +208,9 @@ export async function chat(deps: AppDeps, request: Request, zdr=false): Promise<
   for (let attempt = 0; attempt < 3 && hotkey && !abort.signal.aborted; attempt++) {
     tried.add(hotkey); tier = deps.hub.tierOf(hotkey) ?? tier;
     try {
-      const sent = performance.now();
-      iterator = deps.hub.serve(hotkey, upstream, abort.signal)[Symbol.asyncIterator]();
+      iterator = deps.hub.serve(hotkey, upstream, abort.signal, {promptTokens:inputTokens,
+        draining:()=>!!deps.draining, first:()=>deps.metrics?.observe('kitani_subnet_ttft_seconds', (performance.now()-started)/1000,{tier})})[Symbol.asyncIterator]();
       first = await iterator.next(); served = true;
-      deps.hub.recordTtft(hotkey, body.model, performance.now() - sent, inputTokens);
       break;
     } catch {
       deps.metrics?.inc('kitani_subnet_miner_failures_total', { tier: deps.hub.tierOf(hotkey) ?? 'gone' });
@@ -221,7 +220,6 @@ export async function chat(deps: AppDeps, request: Request, zdr=false): Promise<
   if (!served || !hotkey) throw unavailable('Subnet miners did not respond.');
   count(hotkey,'served');
   const minerHotkey = hotkey;
-  deps.metrics?.observe('kitani_subnet_ttft_seconds', (performance.now() - started) / 1000, { tier });
 
   // The miner's prefix-cache hits: trusted only downward, since reporting more lowers the miner's own paid credit.
   // Never for ZDR, so cache timing cannot reveal whether another customer sent the same prefix.

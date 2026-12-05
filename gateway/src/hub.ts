@@ -1,3 +1,4 @@
+import { RouteHealth, generatedDelta } from './route-health';
 import type { OpenDevicePilot } from './open-device-pilot';
 import { RECOMMENDED_MINER_VERSION, Challenges, verifyHello, type Hello, type Tier } from './identity';
 import type { Attestor, AttestationFrame, Verdict } from './attestation';
@@ -54,7 +55,9 @@ const LIVENESS_PROMPTS = ['What is the capital of Portugal?', 'Write a haiku abo
 export const PRIVATE: ReadonlySet<Tier> = new Set(['private']);
 export const OPEN: ReadonlySet<Tier> = new Set(['open']);
 export const ALL: ReadonlySet<Tier> = new Set(['private', 'open']);
+interface DispatchTiming { promptTokens: number; first: () => void; draining: () => boolean }
 interface Stream {
+  firstGenerated?: () => void;
   hotkey: string; chunks: unknown[]; done: boolean; error?: string;
   wake?: () => void; idle?: ReturnType<typeof setTimeout>;
   /** Bytes queued and not yet read, bytes and chunks received in total, and the most chunks allowed. */
@@ -326,6 +329,7 @@ export class Hub {
 
   /** hotkey|model -> smoothed time to first token, scaled to a 1,000-token prompt so miners given long and
    *  short prompts compare fairly. Learned from live traffic; in memory only. */
+  private routeHealth = new RouteHealth(() => this.now());
   private ttft = new Map<string, { ms: number; at: number }>();
 
   recordTtft(hotkey: string, model: string, ms: number, promptTokens: number) {
@@ -342,12 +346,15 @@ export class Hub {
   }
 
   pick(model: string, tiers: ReadonlySet<Tier> = PRIVATE, exclude?: ReadonlySet<string>, allowed?: ReadonlySet<string>, key?: string, fastest = false, onEligible?: (hotkey:string)=>void): string | null {
-    const free: [string, number][] = [];
+    const healthy: [string, number][] = [], degraded: [string, number][] = [];
     for (const s of this.byHotkey.values()) {
       const m = s.models.get(model);
       if (s.state !== 'serving' || s.draining || !m?.verified || m.holding || !tiers.has(s.tier) || exclude?.has(s.hello!.hotkey) || (allowed && !allowed.has(s.hello!.hotkey))) continue;
-      if (m.max > m.active) { free.push([s.hello!.hotkey, m.max - m.active]); onEligible?.(s.hello!.hotkey); }
+      if (m.max > m.active) { const pool = this.routeHealth.summary(s.hello!.hotkey + '|' + model).deprioritized ? degraded : healthy;
+        pool.push([s.hello!.hotkey, m.max - m.active]); }
     }
+    const free = healthy.length ? healthy : degraded;
+    for (const [hotkey] of free) onEligible?.(hotkey);
     if (key) {
       // Same conversation, same miner, while it is eligible and has a free slot; otherwise re-pick below.
       const hit = this.affinity.get(key);
@@ -397,7 +404,7 @@ export class Hub {
     const s=this.byHotkey.get(hotkey);
     if (!s) return null;
     return {serving:s.state==='serving',draining:!!s.draining,tier:s.tier,tee:this.teeVerified(hotkey),
-      models:[...s.models].map(([id,m])=>({id,verified:m.verified,holding:!!m.holding,max:m.max,active:m.active,normalized_ttft_ms:this.ttftOf(hotkey,id)??null}))};
+      models:[...s.models].map(([id,m])=>({id,verified:m.verified,holding:!!m.holding,max:m.max,active:m.active,recent_dispatch:this.routeHealth.summary(hotkey+"|"+id),normalized_ttft_ms:this.ttftOf(hotkey,id)??null}))};
   }
 
   miners() {
@@ -438,13 +445,13 @@ export class Hub {
   }
 
   /** Customer traffic: stream chunks from a specific miner. Throws if it fails before the first chunk. */
-  serve(hotkey: string, body: Frame, signal?: AbortSignal) {
+  serve(hotkey: string, body: Frame, signal?: AbortSignal, timing?: DispatchTiming) {
     const s = this.byHotkey.get(hotkey);
     if (!s || s.state !== 'serving' || !s.models.get(body.model)?.verified) throw new Error('miner_unavailable');
-    return this.run(s, body, signal);
+    return this.run(s, body, signal, timing);
   }
 
-  private async *run(s: Session, body: Frame, signal?: AbortSignal): AsyncGenerator<unknown> {
+  private async *run(s: Session, body: Frame, signal?: AbortSignal, timing?: DispatchTiming): AsyncGenerator<unknown> {
     if (s.draining) throw new Error('miner_draining');
     const slot = s.models.get(body.model);
     if (!slot) throw new Error('model_not_offered');
@@ -458,8 +465,15 @@ export class Hub {
     const cancel = () => { try { s.socket.send(JSON.stringify({ type: 'cancel', id })); } catch {} };
     signal?.addEventListener('abort', () => { cancel(); st.done = true; st.error ??= 'cancelled'; st.wake?.(); }, { once: true });
     const timeout = this.o.requestTimeoutMs ?? 120_000;
+    const sent = performance.now();
+    if (timing) st.firstGenerated = () => {
+      this.recordTtft(st.hotkey, body.model, performance.now() - sent, timing.promptTokens);
+      timing.first();
+    };
+    let dispatched = false;
     try {
       s.socket.send(JSON.stringify({ type: 'serve', id, body }));
+      dispatched = true;
       while (true) {
         if (st.chunks.length) { st.queued -= st.sizes.shift() ?? 0; yield st.chunks.shift(); continue; }
         if (st.done) { if (st.error) throw new Error(st.error); return; }
@@ -470,6 +484,9 @@ export class Hub {
         clearTimeout(st.idle); st.wake = undefined;
       }
     } finally {
+      if (timing && dispatched && st.done && !signal?.aborted && !timing.draining()) {
+        this.routeHealth.record(st.hotkey + '|' + body.model, st.error === 'miner_timeout');
+      }
       clearTimeout(st.idle); clearTimeout(deadline);
       if (!st.done) cancel();  // consumer stopped early
       this.streams.delete(id); slot.active--; this.reportDrain(s);
@@ -494,7 +511,12 @@ export class Hub {
         st.done = true; st.error = 'stream_limit'; st.chunks.length = 0; st.sizes.length = 0; st.queued = 0;
         try { s.socket.send(JSON.stringify({ type: 'cancel', id: f.id })); } catch {}
       }
-      else { st.chunks.push(f.data); st.sizes.push(size); st.queued += size; }
+      else {
+        if (st.firstGenerated && generatedDelta(f.data)) {
+          st.firstGenerated();
+          st.firstGenerated = undefined;
+        }
+        st.chunks.push(f.data); st.sizes.push(size); st.queued += size; }
     } else if (f.type === 'done') st.done = true;
     else { st.done = true; st.error = 'miner_error:' + String(f.message ?? '').slice(0, 200); }
     st.wake?.();

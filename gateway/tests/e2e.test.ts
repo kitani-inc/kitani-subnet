@@ -542,3 +542,15 @@ test('a drained miner remains connected but cannot receive new customer or verif
   expect(hub.pick(MODEL)).toBeNull();
   expect(hub.models()).not.toContain(MODEL);
 });
+
+test('repeated dispatch timeouts prefer another eligible route and preserve the approved fallback', async () => {
+  const behavior = {...honest, stall:false};
+  const a = await join_(behavior);
+  for (let i=0; i<2; i++) expect((await chat(msg)).status).toBe(200);
+  behavior.stall = true;
+  for (let i=0; i<3; i++) expect((await chat(msg)).status).toBe(429);
+  expect(hub.supportState(a.m.hotkey)?.models[0].recent_dispatch).toMatchObject({attempts:5,timeouts:3,deprioritized:true});
+  const b = await join_(honest);
+  expect(hub.pick(MODEL)).toBe(b.m.hotkey);
+  expect(hub.pick(MODEL,undefined,undefined,new Set([a.m.hotkey]))).toBe(a.m.hotkey);
+}, 15_000);
