@@ -1,0 +1,19 @@
+# SN132 miner rollout
+
+Deploy the updated gateway and provider portal first. With default settings the gateway accepts legacy clients and signs the existing weights. The signed epoch also includes `scoring` and `preview_weights`. Compare both for several full epochs, by hotkey and by model coverage. Validators continue reading `weights`. Stored closed epochs are immutable.
+
+Under work_v2 each eligible hotkey receives uptime multiplied by its 95% capped settled usage share plus its 5% verifier-work share, then weights normalize across eligible keys. Failed integrity checks still gate a miner. When nobody qualifies with positive work, the existing owner fallback applies. Splitting the same work and reliability across more keys creates no extra uptime allocation. Use the same future `KITANI_FAIR_FROM_EPOCH` on all gateways when ready. Roll back to legacy for subsequent unclosed epochs by unsetting it on all gateways.
+
+## Volunteer canary
+
+Start with an open-tier operator, an attested single-GPU operator and a multi-GPU operator. Set `KITANI_CAPACITY_CANARY_KEYS` to up to four consenting comma-separated hotkeys and `KITANI_CAPACITY_CANARY_MODEL` to their shared model ID on one gateway. Every 15 minutes it checks that all are admitted, idle for that model and accepting work, then sends one short synthetic stream to each concurrently. Inspect capacity_canary events for first content time, elapsed milliseconds and completed responses. Skip busy groups. Timing alone cannot identify hardware. Remove these environment variables to stop probes. These comparisons do not set payouts or establish a miner’s maximum throughput.
+
+## Hardware claims
+
+Apply `gateway/schema/103-device-claims.sql` on the primary. Grant SELECT, INSERT, UPDATE on that table to the gateway role. Set the same secret random 32-byte hex `KITANI_DEVICE_HMAC_KEY` in each attestor's secret environment. Set `KITANI_DEVICE_MODE=observe` on gateway instances. Device claims apply to verified single-GPU identities with a recognized UUID and matching fresh nonce. Existing open miners and ambiguous multi-GPU evidence do not get classified as duplicates. Keys persist only as keyed fingerprints in the private table. Expired rows may be removed by maintenance.
+
+Test reconnects, reboots and hotkey changes with real hardware before enforcement. Confirm a stable fingerprint, same GPU/different model acceptance and concurrent same GPU/same model conflicts on two gateways sharing Postgres. Absence of results is not proof of uniqueness. Look for duplicate_device_model events before deciding to switch to enforce. In enforce mode a conflicting *verified* claim or failed claim-store write excludes that model from the new session. Missing identity is still unknown. A claim stays reserved until attestation expiry, allowing reconnects with the original hotkey. Roll back to observe or off. Coordinate secret rotation across all attestors and wait out old leases before enforcing again.
+
+## Operator upgrade
+
+Publish a UTC window and allow at least 168 hours after gateway rollout and a successful canary. Watch admitted capacity per model, failures and reconnects throughout. Pause if any model loses required capacity. No automatic version penalty is configured. Use the pinned miner release instructions in its README. Check the provider portal for the reported version, drain state, active requests while draining and admitted models. Old clients cannot process a drain signal. For the first upgrade schedule a quiet maintenance window. Test rollback on one volunteer before broad rollout.

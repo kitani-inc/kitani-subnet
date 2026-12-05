@@ -192,3 +192,15 @@ test('a model can loosen the bounds for seeding a new GPU reference, but a diffe
   expect(nearPrimary(loose, drifted)).toBe(true);
   expect(nearPrimary(loose, run('cheap-substitute'))).toBe(false);
 });
+
+test('work-based scoring is invariant to splitting equal-reliability work and idle identities', () => {
+  const weight = (count: number, usd: number) => {
+    const keys = Array.from({length: count}, (_, i) => 'M' + i);
+    const checks = [...keys, 'peer'].map(hotkey => ({hotkey, kind: 'liveness', ok: true}));
+    const served = [...keys.map(hotkey => ({hotkey, usd: usd / count})), {hotkey: 'peer', usd}];
+    return computeWeights(checks, served, 'OWNER', [], true).weights;
+  };
+  expect(weight(1, 10).find(w => w.hotkey === 'peer')!.weight).toBeCloseTo(0.5);
+  expect(weight(5, 10).find(w => w.hotkey === 'peer')!.weight).toBeCloseTo(0.5);
+  expect(weight(5, 0)).toEqual([{hotkey: 'OWNER', weight: 1}]);
+});

@@ -1,3 +1,4 @@
+import { deviceClaimer } from './device-claims';
 import {DatabaseZdrPolicy} from './zdr';
 import { join } from 'node:path';
 import { database } from './lib/database';
@@ -38,7 +39,9 @@ catch(e:any){
   await sql`SELECT hotkey FROM subnet_zdr_providers LIMIT 0`;
 }
 
-const epochs = new Epochs(sql, config.epochSigningKey, config.netuid, config.epochBlocks, config.ownerHotkey);
+const activation = process.env.KITANI_FAIR_FROM_EPOCH;
+if (activation && !/^[1-9]\d{0,8}$/.test(activation)) throw new Error('Invalid KITANI_FAIR_FROM_EPOCH');
+const epochs = new Epochs(sql, config.epochSigningKey, config.netuid, config.epochBlocks, config.ownerHotkey, Date.now, activation ? Number(activation) : Infinity);
 const registryUrl = process.env.KITANI_SUBNET_REGISTRY_URL ?? 'http://127.0.0.1:8092';
 const registryDisabled = process.env.KITANI_SUBNET_REGISTRY === 'off' && !config.production;
 const registry = registryDisabled
@@ -58,7 +61,12 @@ catch (e) { console.error('subnet_references unavailable (apply schema/102-subne
 const tokenizers = loadTokenizers(process.env.KITANI_SUBNET_TOKENIZERS ?? join(import.meta.dir, '../tokenizers'), fingerprints.keys());
 const missingTokenizers = [...fingerprints.keys()].filter(m => !tokenizers.has(m));
 if (missingTokenizers.length && config.production) throw new Error(`no tokenizer for ${missingTokenizers.join(', ')}: add <model>.json to the tokenizers directory`);
+const deviceMode = process.env.KITANI_DEVICE_MODE || 'off';
+if (!['off', 'observe', 'enforce'].includes(deviceMode)) throw new Error('Invalid KITANI_DEVICE_MODE');
+if (deviceMode !== 'off') await sql`SELECT device FROM subnet_device_claims LIMIT 0`;
 const hub = new Hub({
+  enforceDeviceClaim: deviceMode === 'enforce',
+  deviceClaim: deviceMode === 'off' ? undefined : deviceClaimer(sql),
   attestor: config.tee ? new Attestor(config.attestUrl) : null,
   fingerprints,
   seedReference: references ? (m, h, k, fp) => references!.add(m, h, k, fp) : undefined,
@@ -104,6 +112,42 @@ for (const signal of ['SIGTERM', 'SIGINT'] as const) process.on(signal, async ()
   while (hub.stats().streams > 0 && Date.now() < deadline) await Bun.sleep(250);
   hub.drain(); server.stop(true); await sql.close(); process.exit(0);
 });
+
+// Opt-in canary on named volunteers only. Measure concurrent synthetic completions;
+// skip busy models and discard content. No probe creates a paid job or a failed check.
+const probeKeys = (process.env.KITANI_CAPACITY_CANARY_KEYS || '').split(',').filter(Boolean);
+if (probeKeys.length) {
+  const model = process.env.KITANI_CAPACITY_CANARY_MODEL;
+  if (!model || !fingerprints.has(model) || probeKeys.length > 4 || new Set(probeKeys).size !== probeKeys.length)
+    throw new Error('Expected a configured model and at most four distinct canary hotkeys');
+  let probing = false;
+  setInterval(async () => {
+    if (stopping || probing) return;
+    const ready = probeKeys.every(key => {
+      const state = hub.supportState(key);
+      const slot = state?.models.find(m => m.id === model);
+      return state?.serving && !state.draining && slot?.verified && !slot.holding && slot.active === 0;
+    });
+    if (!ready) return;
+    probing = true;
+    try {
+      const results = await Promise.all(probeKeys.map(async hotkey => {
+        const start = performance.now();
+        let first = null, completed = false;
+        try {
+          const body = {model, stream: true, messages: [{role: 'user', content: 'List four colors.'}], max_tokens: 16};
+          for await (const chunk of hub.serve(hotkey, body, AbortSignal.timeout(12000))) {
+            const choice = (chunk as {choices?: {delta?: {content?: string}; finish_reason?: string}[]}).choices?.[0];
+            if (choice?.delta?.content && first === null) first = performance.now() - start;
+            if (choice?.finish_reason) completed = true;
+          }
+        } catch { completed = false; }
+        return {hotkey, first_content_ms: first, elapsed_ms: performance.now() - start, completed: completed && first !== null};
+      }));
+      console.info(JSON.stringify({event: 'capacity_canary', model, results}));
+    } finally { probing = false; }
+  }, 900_000);
+}
 
 // Jitter so probes do not line up into a recognisable pattern.
 const every = (seconds: number, fn: (hotkey: string) => Promise<void>) => setInterval(() => {

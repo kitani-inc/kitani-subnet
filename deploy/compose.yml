@@ -6,6 +6,10 @@ services:
     image: kitani-subnet-gateway:${TAG:-latest}
     restart: unless-stopped
     environment:
+      KITANI_CAPACITY_CANARY_KEYS: ${KITANI_CAPACITY_CANARY_KEYS:-}
+      KITANI_CAPACITY_CANARY_MODEL: ${KITANI_CAPACITY_CANARY_MODEL:-}
+      KITANI_DEVICE_MODE: ${KITANI_DEVICE_MODE:-off}
+      KITANI_FAIR_FROM_EPOCH: ${KITANI_FAIR_FROM_EPOCH:-}
       KITANI_SUPPORT_GATEWAY_TOKEN: ${KITANI_SUPPORT_GATEWAY_TOKEN:-}
       KITANI_SUBNET_PRODUCTION: "1"
       KITANI_SUBNET_NETUID: ${NETUID:?set NETUID}
@@ -28,6 +32,7 @@ services:
     image: kitani-subnet-attest:${TAG:-latest}
     restart: unless-stopped
     environment:
+      KITANI_DEVICE_HMAC_KEY: ${KITANI_DEVICE_HMAC_KEY:-}
       KITANI_ATTEST_REQUIRE_GPU: "1"
       KITANI_ATTEST_PCCS_URL: ${PCCS_URL:-}
     volumes: [./allowlist.json:/etc/kitani/allowlist.json:ro]

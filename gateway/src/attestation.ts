@@ -1,7 +1,7 @@
 import { reportData } from './identity';
 
 export interface AttestationFrame { type: 'attestation'; tdx_quote?: string; gpu_evidence?: unknown; event_log?: unknown }
-export interface Verdict { ok: boolean; reason?: string; measurements?: Record<string, string>; gpus?: number }
+export interface Verdict { ok: boolean; reason?: string; measurements?: Record<string, string>; gpus?: number; device?: string }
 
 /**
  * Client for the attestation service (attest/, Python). That service verifies the TDX quote

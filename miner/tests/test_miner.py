@@ -112,3 +112,35 @@ def test_gpu_class_is_normalised():
     from kitani_miner.main import gpu_class_of
     assert gpu_class_of("NVIDIA GeForce RTX 5090") == "rtx5090"
     assert gpu_class_of("NVIDIA B200") == "b200"
+def test_release_version_and_update_notice(caplog):
+    import asyncio
+    import logging
+    import pathlib
+    import tomllib
+    import websockets
+    from kitani_miner.main import Miner, VERSION
+    assert tomllib.loads((pathlib.Path(__file__).parents[1] / 'pyproject.toml').read_text())['project']['version'] == VERSION
+
+    class Wallet:
+        ss58_address = 'fixture'
+        def sign(self, _):
+            return bytes(64)
+
+    async def run():
+        async def gateway(ws):
+            await ws.send(json.dumps(dict(type='challenge', nonce='test', open_tier=True,
+                                          recommended_version='9.0.0', features=['drain'])))
+            assert json.loads(await ws.recv())['version'] == VERSION
+            await ws.send(json.dumps(dict(type='admit', models=['fixture'])))
+            assert json.loads(await ws.recv()) == {'type': 'drain'}
+            await ws.send(json.dumps(dict(type='draining', active=0)))
+
+        async with websockets.serve(gateway, '127.0.0.1', 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            miner = Miner(Wallet(), f'ws://127.0.0.1:{port}', 'http://localhost', {'fixture': 1}, tier='open')
+            miner.drain_requested.set()
+            await asyncio.wait_for(miner.run_once(), 5)
+    with caplog.at_level(logging.INFO):
+        asyncio.run(run())
+    assert 'Miner update available: 9.0.0' in caplog.text
+    assert 'draining: 0 active' in caplog.text

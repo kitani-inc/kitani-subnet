@@ -111,7 +111,7 @@ export function createApp(deps: Deps) {
     return {
       hotkey, registered,
       epoch: board?.epoch ?? null,
-      miner: m && { online: m.online, tier: m.tier, models: m.models, online_since: m.online_since, epoch_requests: m.epoch_requests,
+      miner: m && { online: m.online, version: m.miner_version, draining: m.draining, active_requests: Object.values(m.slots ?? {}).reduce<number>((sum, slot: any) => sum + Number(slot.active ?? 0), 0), tier: m.tier, models: m.models, online_since: m.online_since, epoch_requests: m.epoch_requests,
         last_weight: m.last_weight, last_uptime: m.last_uptime, last_gated: m.last_gated },
       liveness_24h: { ok: Number(liveness[0]?.ok ?? 0), total: Number(liveness[0]?.n ?? 0) },
       // Pass/fail and a reason only: never scores, which would help tune a cheaper model to the limits.

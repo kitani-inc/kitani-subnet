@@ -279,6 +279,7 @@ kitani-miner --tier open --wallet miner --hotkey default \
           ${stat('Connected to gateway', m ? yes(m.online, 'Online', 'Offline') : '<span class="muted">Never seen</span>')}
           ${stat('ZDR', zdr)}
           ${stat('Requests this epoch', m ? m.epoch_requests.toLocaleString() : 0)}
+          ${stat('Miner software', m?.online ? (m.draining ? 'Draining · ' + m.active_requests + ' active' : 'Serving') + (m.version ? ' · ' + esc(m.version) : '') + (m.version === '0.1.0' ? ' · Update available' : '') : 'Offline')}
           ${stat('Weight, last epoch' + (a.epoch?.last_closed ? ' (' + a.epoch.last_closed + ')' : ''), m ? (m.last_weight * 100).toFixed(1) + '%' : '–')}
           ${stat('Uptime, last epoch', m && m.last_uptime !== null ? Math.round(m.last_uptime * 100) + '%' : '–')}
         </dl>`;

@@ -109,3 +109,16 @@ def test_http_endpoint():
     r = c.post("/v1/verify", json={"tdx_quote": QUOTE.hex(), "nonce": "x", "expected_report_data": RD})
     assert r.status_code == 422
     assert c.get("/health").json()["images"] == 1
+
+
+def test_authenticated_device_requires_matching_nonce_single_gpu_and_uuid():
+    from kitani_attest.gpu import verified_device
+    import base64
+    import json
+    claims = {"eat_nonce": "abc", "x-nvidia-gpu-uuid": "00112233-4455-6677-8899-aabbccddeeff"}
+    payload = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode()
+    token = json.dumps([{}, {"REMOTE_GPU_CLAIMS": [[], {"gpu": "header." + payload + ".sig"}]}])
+    assert len(verified_device(token, "abc", b"one", 1)) == 64
+    assert verified_device(token, "abc", b"one", 1) != verified_device(token, "abc", b"two", 1)
+    assert verified_device(token, "other", b"one", 1) is None
+    assert verified_device(token, "abc", b"one", 2) is None

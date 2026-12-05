@@ -29,15 +29,19 @@ class Verdict:
     measurements: dict = field(default_factory=dict)
     gpus: int = 0
 
+    device: Optional[str] = None
+
     def to_json(self) -> dict:
         out = {"ok": self.ok, "measurements": self.measurements, "gpus": self.gpus}
+        if self.device:
+            out["device"] = self.device
         if self.reason:
             out["reason"] = self.reason
         return out
 
 
 class GpuVerifier(Protocol):
-    def verify(self, evidence: object, nonce_hex: str) -> int:
+    def verify(self, evidence: object, nonce_hex: str) -> int | tuple[int, Optional[str]]:
         """Return the number of verified GPUs, or raise ValueError."""
 
 
@@ -136,6 +140,7 @@ class Verifier:
         image = self.allowlist.match(measured)
         if image is None:
             return Verdict(False, "unknown_image", measured)
+        device = None
         gpus = 0
         if self.require_gpu:
             # GPU evidence is bound to the same challenge: its nonce is the first 32 bytes of report_data.
@@ -143,6 +148,8 @@ class Verifier:
                 gpus = self.gpu.verify(gpu_evidence, expected[:32].hex())  # type: ignore[union-attr]
             except Exception as e:
                 return Verdict(False, "gpu_invalid:" + str(e)[:120], measured)
+            if isinstance(gpus, tuple):
+                gpus, device = gpus
             if gpus < 1:
                 return Verdict(False, "no_gpus", measured)
-        return Verdict(True, None, measured | {"image": image, "tcb": verified.status}, gpus)
+        return Verdict(True, None, measured | {"image": image, "tcb": verified.status}, gpus, device)

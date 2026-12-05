@@ -14,6 +14,8 @@ export function signingKey(seedHex: string) {
 
 export interface EpochResult {
   protocol: 'kitani-subnet/v1/epoch'; netuid: number; epoch: number;
+  scoring?: 'legacy' | 'work_v2';
+  preview_weights?: { hotkey: string; weight: number }[];
   weights: { hotkey: string; weight: number }[];   // sums to 1 (or burns to owner)
   stats: Record<string, { uptime: number; usd: number; gated: boolean }>;
 }
@@ -32,6 +34,7 @@ export function computeWeights(
   served: { hotkey: string; usd: number; customer?: string }[],
   ownerHotkey: string,
   verifications: { hotkey: string; n: number }[] = [],
+  workBased = false,
 ) {
   const stats: EpochResult['stats'] = {};
   const live = new Map<string, [number, number]>();
@@ -54,9 +57,15 @@ export function computeWeights(
   const eligible = Object.entries(stats).filter(([, s]) => !s.gated);
   const upTotal = eligible.reduce((a, [, s]) => a + s.uptime, 0), usdTotal = eligible.reduce((a, [, s]) => a + s.usd, 0);
   const workTotal = eligible.reduce((a, [h]) => a + (work.get(h) ?? 0), 0);
-  const raw = eligible.map(([hotkey, s]) => ({ hotkey,
-    weight: 0.3 * (upTotal ? s.uptime / upTotal : 0) + 0.65 * (usdTotal ? s.usd / usdTotal : 0)
-      + 0.05 * (workTotal ? (work.get(hotkey) ?? 0) / workTotal : 0) }));
+  const raw = eligible.map(([hotkey, s]) => {
+    const usageShare = usdTotal ? s.usd / usdTotal : 0;
+    const verifierShare = workTotal ? (work.get(hotkey) ?? 0) / workTotal : 0;
+    const uptimeShare = upTotal ? s.uptime / upTotal : 0;
+    const weight = workBased
+      ? s.uptime * (0.95 * usageShare + 0.05 * verifierShare)
+      : 0.3 * uptimeShare + 0.65 * usageShare + 0.05 * verifierShare;
+    return { hotkey, weight };
+  });
   const total = raw.reduce((a, r) => a + r.weight, 0);
   const weights = total > 0
     ? raw.filter(r => r.weight > 0).map(r => ({ hotkey: r.hotkey, weight: r.weight / total })).sort((a, b) => a.hotkey.localeCompare(b.hotkey))
@@ -67,7 +76,7 @@ export function computeWeights(
 export class Epochs {
   private signer;
   constructor(private sql: SQL, seedHex: string, private netuid: number, private epochBlocks: number, private ownerHotkey: string,
-    private now = () => Date.now()) { this.signer = signingKey(seedHex); }
+    private now = () => Date.now(), private workFromEpoch = Infinity) { this.signer = signingKey(seedHex); }
 
   get publicKey() { return this.signer.publicHex; }
   current() { return epochOf(this.now(), this.epochBlocks); }
@@ -112,7 +121,9 @@ export class Epochs {
     const work = (await this.sql`SELECT hotkey,COUNT(*)::int AS n FROM subnet_verifications WHERE epoch=${epoch} GROUP BY hotkey`)
       .map((r: any) => ({ hotkey: r.hotkey, n: Number(r.n) }));
     const { weights, stats } = computeWeights(checks as any, served, this.ownerHotkey, work);
-    const result: EpochResult = { protocol: 'kitani-subnet/v1/epoch', netuid: this.netuid, epoch, weights, stats };
+    const fair = computeWeights(checks as any, served, this.ownerHotkey, work, true);
+    const active = epoch >= this.workFromEpoch;
+    const result: EpochResult = { protocol: 'kitani-subnet/v1/epoch', netuid: this.netuid, epoch, weights: active ? fair.weights : weights, stats, scoring: active ? 'work_v2' : 'legacy', preview_weights: fair.weights };
     const payload = JSON.stringify(result);
     const signature = sign(null, Buffer.from(payload), this.signer.key).toString('hex');
     await this.sql`INSERT INTO subnet_epochs(epoch,payload,signature) VALUES(${epoch},${payload},${signature}) ON CONFLICT(epoch) DO NOTHING`;

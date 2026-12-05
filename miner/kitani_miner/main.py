@@ -10,6 +10,8 @@ import os
 import random
 import re
 import secrets
+import signal
+from contextlib import suppress
 import subprocess
 
 import httpx
@@ -18,7 +20,7 @@ import websockets
 from .tee import attestation_frame
 
 log = logging.getLogger("kitani-miner")
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 
 
 def detect_gpu_class() -> str:
@@ -66,6 +68,7 @@ class Miner:
         self.upstream_models = upstream_models or {}
         self.upstream_verify = upstream_ca or True
         self.tasks: dict[str, asyncio.Task] = {}
+        self.drain_requested = asyncio.Event()
         self.admitted: asyncio.Future | None = None
 
     async def run_once(self):
@@ -80,37 +83,64 @@ class Miner:
                 async with send_lock:
                     await ws.send(json.dumps(frame, separators=(",", ":")))
 
-            async for raw in ws:
-                f = json.loads(raw)
-                t = f.get("type")
-                if t == "challenge":
-                    if f.get("tee") and not self.tee and self.tier == "private":
-                        raise RuntimeError("gateway requires TEE attestation for the private tier; use --tier open")
-                    if self.tier == "open" and not f.get("open_tier"):
-                        raise RuntimeError("this gateway does not accept open-tier miners")
-                    hk = self.keypair.ss58_address
-                    sig = self.keypair.sign(hello_message(f["nonce"], hk, session_key, self.models, self.tier).encode())
-                    await send({"type": "hello", "hotkey": hk, "session_key": session_key, "models": self.models, "tier": self.tier,
-                                "version": VERSION, "signature": sig.hex(), "gpu_class": self.gpu_class})
-                elif t == "attest":
-                    await send(await asyncio.to_thread(self.attest, f["nonce"], session_key, self.gpu))
-                elif t == "admit":
-                    log.info("admitted for %s", f.get("models"))
-                    if not self.admitted.done():
-                        self.admitted.set_result(f)
-                elif t == "deny":
-                    log.error("denied: %s", f.get("reason"))
-                    if not self.admitted.done():
-                        self.admitted.set_result(f)
-                    return f
-                elif t == "serve":
-                    self.tasks[f["id"]] = asyncio.create_task(self.serve(http, send, f["id"], f["body"]))
-                elif t == "cancel":
-                    task = self.tasks.pop(f.get("id"), None)
-                    if task:
-                        task.cancel()
-                elif t == "ping":
-                    await send({"type": "pong"})
+            supports_drain = False
+
+            async def drain_when_requested():
+                admission = await self.admitted
+                await self.drain_requested.wait()
+                if admission.get("type") == "admit" and supports_drain:
+                    await send({"type": "drain"})
+                else:
+                    log.warning("%s does not support draining; wait for a maintenance window", self.url)
+
+            watcher = asyncio.create_task(drain_when_requested())
+            try:
+                async for raw in ws:
+                    f = json.loads(raw)
+                    t = f.get("type")
+                    if t == "challenge":
+                        supports_drain = "drain" in f.get("features", [])
+                        recommended = f.get("recommended_version", "")
+                        if isinstance(recommended, str) and re.fullmatch(r"\d{1,4}\.\d{1,4}\.\d{1,4}", recommended) and tuple(map(int, recommended.split("."))) > tuple(map(int, VERSION.split("."))):
+                            log.info("Miner update available: %s (installed %s)", recommended, VERSION)
+                        if f.get("tee") and not self.tee and self.tier == "private":
+                            raise RuntimeError("gateway requires TEE attestation for the private tier; use --tier open")
+                        if self.tier == "open" and not f.get("open_tier"):
+                            raise RuntimeError("this gateway does not accept open-tier miners")
+                        hk = self.keypair.ss58_address
+                        sig = self.keypair.sign(hello_message(f["nonce"], hk, session_key, self.models, self.tier).encode())
+                        await send({"type": "hello", "hotkey": hk, "session_key": session_key, "models": self.models, "tier": self.tier,
+                                    "version": VERSION, "signature": sig.hex(), "gpu_class": self.gpu_class})
+                    elif t == "attest":
+                        await send(await asyncio.to_thread(self.attest, f["nonce"], session_key, self.gpu))
+                    elif t == "admit":
+                        log.info("admitted for %s", f.get("models"))
+                        if not self.admitted.done():
+                            self.admitted.set_result(f)
+                    elif t == "draining":
+                        log.info("%s draining: %s active", self.url, f.get("active"))
+                    elif t == "deny":
+                        log.error("denied: %s", f.get("reason"))
+                        if not self.admitted.done():
+                            self.admitted.set_result(f)
+                        return f
+                    elif t == "serve":
+                        self.tasks[f["id"]] = asyncio.create_task(self.serve(http, send, f["id"], f["body"]))
+                    elif t == "cancel":
+                        task = self.tasks.pop(f.get("id"), None)
+                        if task:
+                            task.cancel()
+                    elif t == "ping":
+                        await send({"type": "pong"})
+            finally:
+                watcher.cancel()
+                with suppress(asyncio.CancelledError, OSError, websockets.ConnectionClosed):
+                    await watcher
+                tasks = list(self.tasks.values())
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                self.tasks.clear()
 
     async def serve(self, http: httpx.AsyncClient, send, sid: str, body: dict):
         try:
@@ -154,8 +184,8 @@ class Miner:
 
 
 def main():
-    from bittensor_wallet import Wallet
     a = argparse.ArgumentParser()
+    a.add_argument("--version", action="version", version=VERSION)
     a.add_argument("--wallet", default="default")
     a.add_argument("--hotkey", default="default")
     a.add_argument("--gateway", action="append",
@@ -176,6 +206,7 @@ def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     models = {m.split("=")[0]: int(m.split("=")[1]) if "=" in m else 8 for m in args.model}
     gateways = args.gateway or ["wss://subnet.kitani.ai/v1/subnet/miner"]
+    from bittensor_wallet import Wallet
     kp = Wallet(name=args.wallet, hotkey=args.hotkey).hotkey
     miners = [Miner(kp, url, args.upstream, share, tee=not (args.no_tee or args.tier == "open"),
                     gpu=not args.no_gpu_evidence, tier=args.tier, gpu_class=args.gpu_class or detect_gpu_class(), ca_file=args.ca_file,
@@ -184,6 +215,11 @@ def main():
               for url, share in zip(gateways, split_concurrency(models, len(gateways)))]
 
     async def run_all():
+        if hasattr(signal, "SIGUSR1"):
+            def drain():
+                for miner in miners:
+                    miner.drain_requested.set()
+            asyncio.get_running_loop().add_signal_handler(signal.SIGUSR1, drain)
         await asyncio.gather(*(m.run_forever() for m in miners))
     asyncio.run(run_all())
 

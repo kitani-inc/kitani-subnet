@@ -332,7 +332,7 @@ export function leaderboard(deps: AppDeps) {
     const hotkeys = new Set([...online.keys(), ...served.keys(), ...Object.keys(closed?.stats ?? {})]);
     const miners = [...hotkeys].map(hotkey => {
       const o = online.get(hotkey), s = served.get(hotkey), st = closed?.stats[hotkey];
-      return { hotkey, uid: uids?.[hotkey] ?? null, online: !!o, tier: o?.tier ?? null, models: o?.models ?? [], online_since: o?.since ?? null,
+      return { hotkey, uid: uids?.[hotkey] ?? null, online: !!o, miner_version: o?.version ?? null, draining: o?.draining ?? false, tier: o?.tier ?? null, models: o?.models ?? [], online_since: o?.since ?? null,
         epoch_requests: s?.requests ?? 0, gpu: o?.gpu ?? null, slots: o?.slots ?? {},
         last_weight: weight.get(hotkey) ?? 0, last_uptime: st?.uptime ?? null, last_gated: st?.gated ?? null };
     }).sort((a, b) => b.last_weight - a.last_weight || b.epoch_requests - a.epoch_requests || a.hotkey.localeCompare(b.hotkey));

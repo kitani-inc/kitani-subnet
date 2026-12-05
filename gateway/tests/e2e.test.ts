@@ -529,3 +529,16 @@ test('requests are spread over miners in proportion to free capacity', async () 
   for (let i = 0; i < 400; i++) { const h = hub.pick(MODEL, OPEN)!; counts.set(h, (counts.get(h) ?? 0) + 1); }
   for (const m of [a.m, b.m]) expect(counts.get(m.hotkey) ?? 0).toBeGreaterThan(20);
 });
+
+test('a drained miner remains connected but cannot receive new customer or verifier work', async () => {
+  const {m} = await join_(honest);
+  const drained = new Promise<void>(resolve => m.ws.addEventListener('message', event => {
+    const f = JSON.parse(String(event.data));
+    if (f.type === 'draining' && f.active === 0) resolve();
+  }));
+  m.ws.send(JSON.stringify({type: 'drain'}));
+  await drained;
+  expect(hub.supportState(m.hotkey)?.draining).toBe(true);
+  expect(hub.pick(MODEL)).toBeNull();
+  expect(hub.models()).not.toContain(MODEL);
+});

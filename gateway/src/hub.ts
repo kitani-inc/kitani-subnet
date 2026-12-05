@@ -28,6 +28,8 @@ export interface HubOptions {
   fingerprints: Map<string, Fingerprint>;
   isRegistered: (hotkey: string) => boolean | Promise<boolean>;
   events: Events;
+  deviceClaim?: (device: string, model: string, hotkey: string, expires: Date) => Promise<boolean>;
+  enforceDeviceClaim?: boolean;
   attestationTtlMs: number;
   /** Accept miners without a TEE ('open' tier). Their traffic is only sent to customers who opt in. */
   openTier?: boolean;
@@ -64,6 +66,7 @@ const MAX_QUEUED = 4 * 1024 * 1024, MAX_STREAM_BYTES = 32 * 1024 * 1024, STREAM_
 interface Session {
   socket: Socket; nonce: string; state: 'challenged' | 'attesting' | 'verifying' | 'serving' | 'closed';
   ip: string; tier: Tier;
+  draining?: boolean;
   hello?: Hello; attestedAt?: number; verdict?: Verdict; servingSince?: number;
   models: Map<string, { max: number; active: number; verified: boolean; holding?: boolean }>;
 }
@@ -84,7 +87,7 @@ export class Hub {
   open(socket: Socket, ip = '') {
     const nonce = this.challenges.issue();
     this.sessions.set(socket, { socket, nonce, state: 'challenged', ip, tier: 'private', models: new Map() });
-    socket.send(JSON.stringify({ type: 'challenge', nonce, tee: this.o.attestor !== null, open_tier: !!this.o.openTier, protocol: 'kitani-subnet/v1' }));
+    socket.send(JSON.stringify({ type: 'challenge', nonce, tee: this.o.attestor !== null, open_tier: !!this.o.openTier, protocol: 'kitani-subnet/v1', features: ['drain'], recommended_version: '0.2.0' }));
   }
 
   close(socket: Socket) {
@@ -108,6 +111,12 @@ export class Hub {
       case 'hello': return this.hello(s, f as Hello);
       case 'attestation': return this.attestation(s, f as AttestationFrame);
       case 'chunk': case 'done': case 'error': return this.streamFrame(s, f, raw.length);
+      case 'drain':
+        if (s.state === 'serving') {
+          s.draining = true;
+          this.reportDrain(s);
+        }
+        return;
       case 'pong': return;
       default: return this.deny(socket, 'unknown_frame');
     }
@@ -160,6 +169,20 @@ export class Hub {
       delete score.observed; delete (score as { reasoned?: boolean }).reasoned;
       results[model] = score;
       slot.verified = score.pass;
+      if (slot.verified && s.verdict?.device && s.attestedAt && this.o.deviceClaim) {
+        try {
+          const claimed = await this.o.deviceClaim(s.verdict.device, model, s.hello!.hotkey,
+            new Date(s.attestedAt + this.o.attestationTtlMs));
+          if (!claimed) {
+            console.info(JSON.stringify({event: 'duplicate_device_model', hotkey: s.hello!.hotkey, model}));
+            if (this.o.enforceDeviceClaim) slot.verified = false;
+          }
+        } catch {
+          console.warn('Device claim store unavailable');
+          if (this.o.enforceDeviceClaim) slot.verified = false;
+        }
+        if (!slot.verified) results[model] = {pass: false, reason: 'device_claim_unavailable'};
+      }
       await this.o.events.check(s.hello!.hotkey, 'admission', score.pass, model, score.reason);
       logScore('admission', `${s.hello!.hotkey} gpu=${s.hello!.gpu_class ?? '-'}`, model, score);
     }
@@ -231,7 +254,7 @@ export class Hub {
    *  with the model idle; only a failure on an idle miner removes the model. */
   async reverify(hotkey: string) {
     const s = this.byHotkey.get(hotkey);
-    if (!s || s.state !== 'serving') return;
+    if (!s || s.state !== 'serving' || s.draining) return;
     for (const [model, slot] of s.models) {
       if (!slot.verified) continue;
       const fp = this.o.fingerprints.get(model)!;
@@ -247,7 +270,7 @@ export class Hub {
         } finally { slot.holding = false; }
       }
       // The session closed or was replaced during the probe: its failure is not a verdict on the miner.
-      if (this.byHotkey.get(hotkey) !== s || (s.state as Session['state']) !== 'serving') return;
+      if (s.draining || this.byHotkey.get(hotkey) !== s || (s.state as Session['state']) !== 'serving') return;
       await this.o.events.check(hotkey, 'verify', score.pass, model, score.reason);
       if (!score.pass) { slot.verified = false; logScore('recheck', hotkey, model, score); }
     }
@@ -257,7 +280,7 @@ export class Hub {
   /** Liveness: a tiny probe on one verified model. */
   async liveness(hotkey: string) {
     const s = this.byHotkey.get(hotkey);
-    if (!s || s.state !== 'serving') return;
+    if (!s || s.state !== 'serving' || s.draining) return;
     const model = [...s.models].find(([, m]) => m.verified)?.[0];
     let ok = false;
     if (model) try {
@@ -265,6 +288,7 @@ export class Hub {
       const prompt = LIVENESS_PROMPTS[Math.floor(Math.random() * LIVENESS_PROMPTS.length)];
       for await (const _ of this.run(s, minerRequest({ model, messages: [{ role: 'user', content: prompt }] }, realisticMaxTokens(1)))) { ok = true; break; }
     } catch { ok = false; }
+    if (s.draining) return;
     await this.o.events.check(hotkey, 'liveness', ok, model);
   }
 
@@ -278,7 +302,7 @@ export class Hub {
   hotkeys() { return [...this.byHotkey.values()].filter(s => s.state === 'serving').map(s => s.hello!.hotkey); }
   models(tiers: ReadonlySet<Tier> = ALL, allowed?: ReadonlySet<string>) {
     const out = new Set<string>();
-    for (const s of this.byHotkey.values()) if (s.state === 'serving' && tiers.has(s.tier) && (!allowed || allowed.has(s.hello!.hotkey)))
+    for (const s of this.byHotkey.values()) if (s.state === 'serving' && !s.draining && tiers.has(s.tier) && (!allowed || allowed.has(s.hello!.hotkey)))
       for (const [id, m] of s.models) if (m.verified) out.add(id);
     return [...out].sort();
   }
@@ -311,7 +335,7 @@ export class Hub {
     const free: [string, number][] = [];
     for (const s of this.byHotkey.values()) {
       const m = s.models.get(model);
-      if (s.state !== 'serving' || !m?.verified || m.holding || !tiers.has(s.tier) || exclude?.has(s.hello!.hotkey) || (allowed && !allowed.has(s.hello!.hotkey))) continue;
+      if (s.state !== 'serving' || s.draining || !m?.verified || m.holding || !tiers.has(s.tier) || exclude?.has(s.hello!.hotkey) || (allowed && !allowed.has(s.hello!.hotkey))) continue;
       if (m.max > m.active) { free.push([s.hello!.hotkey, m.max - m.active]); onEligible?.(s.hello!.hotkey); }
     }
     if (key) {
@@ -362,13 +386,13 @@ export class Hub {
   supportState(hotkey: string) {
     const s=this.byHotkey.get(hotkey);
     if (!s) return null;
-    return {serving:s.state==='serving',tier:s.tier,tee:this.teeVerified(hotkey),
+    return {serving:s.state==='serving',draining:!!s.draining,tier:s.tier,tee:this.teeVerified(hotkey),
       models:[...s.models].map(([id,m])=>({id,verified:m.verified,holding:!!m.holding,max:m.max,active:m.active,normalized_ttft_ms:this.ttftOf(hotkey,id)??null}))};
   }
 
   miners() {
     return [...this.byHotkey.values()].filter(s => s.state === 'serving').map(s => ({
-      hotkey: s.hello!.hotkey, tier: s.tier, since: s.servingSince ?? null,
+      hotkey: s.hello!.hotkey, version: /^\d{1,4}\.\d{1,4}\.\d{1,4}$/.test(s.hello!.version) ? s.hello!.version : null, draining: !!s.draining, tier: s.tier, since: s.servingSince ?? null,
       models: [...s.models].filter(([, m]) => m.verified).map(([id]) => id).sort(),
       gpu: s.hello!.gpu_class ? gpuType(s.hello!.gpu_class) : null,
       slots: Object.fromEntries([...s.models].filter(([, m]) => m.verified).map(([id, m]) => [id, { max: m.max, active: m.active }])) }));
@@ -387,7 +411,7 @@ export class Hub {
    *  on the same IP. A private-tier request is only ever re-run inside another TEE. */
   peers(model: string, exclude: string, requestTier: Tier): string[] {
     const self = this.byHotkey.get(exclude);
-    return [...this.byHotkey.values()].filter(s => s.state === 'serving' && s.hello!.hotkey !== exclude
+    return [...this.byHotkey.values()].filter(s => s.state === 'serving' && !s.draining && s.hello!.hotkey !== exclude
       && s.models.get(model)?.verified && (this.o.allowSameIpPeers || !self?.ip || s.ip !== self.ip)
       && (requestTier === 'open' || s.tier === 'private')).map(s => s.hello!.hotkey);
   }
@@ -411,6 +435,7 @@ export class Hub {
   }
 
   private async *run(s: Session, body: Frame, signal?: AbortSignal): AsyncGenerator<unknown> {
+    if (s.draining) throw new Error('miner_draining');
     const slot = s.models.get(body.model);
     if (!slot) throw new Error('model_not_offered');
     if (slot.active >= slot.max) throw new Error('miner_busy');
@@ -437,8 +462,14 @@ export class Hub {
     } finally {
       clearTimeout(st.idle); clearTimeout(deadline);
       if (!st.done) cancel();  // consumer stopped early
-      this.streams.delete(id); slot.active--;
+      this.streams.delete(id); slot.active--; this.reportDrain(s);
     }
+  }
+
+  private reportDrain(s: Session) {
+    if (!s.draining || s.state !== 'serving') return;
+    const active = [...s.models.values()].reduce((n, slot) => n + slot.active, 0);
+    s.socket.send(JSON.stringify({type: 'draining', active}));
   }
 
   private streamFrame(s: Session, f: Frame, size: number) {
