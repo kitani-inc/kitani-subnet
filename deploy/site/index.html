@@ -7,81 +7,275 @@
 <title>Kitani Subnet 132</title>
 <meta name="description" content="Kitani on Bittensor: one OpenAI-compatible API, served by a decentralized network of verified GPUs. Live miner leaderboard.">
 <style>
-  :root { --bg:#fafaf9; --fg:#18181b; --muted:#71717a; --line:#e4e4e7; --code:#f4f4f5; --ok:#16a34a; --off:#a1a1aa; --bar:#18181b; }
-  @media (prefers-color-scheme: dark) { :root { --bg:#0a0a0a; --fg:#fafafa; --muted:#a1a1aa; --line:#27272a; --code:#18181b; --ok:#22c55e; --off:#52525b; --bar:#fafafa; } }
+  /* Same canvas, tokens and controls as the provider portal (provider/ui/portal.css), in plain CSS. */
+  :root {
+    --canvas:#08090a; --surface:#0f1011; --raised:#17181a; --hover:#1f2023;
+    --field:#0c0d0e; --popover:#1b1c1f;
+    --line:#232426; --line-strong:#343538; --line-hover:#4a4d53;
+    --ink:#f7f8f8; --ink-2:#b4b6bc; --muted:#8a8f98; --placeholder:#6f737b;
+    --paper:#e5e5e6; --focus:#c9ced5;
+    --ok:#8bc4a6; --warn:#d4b47b; --bad:#eea3a4;
+    --ease:cubic-bezier(.2,.8,.2,1);
+    --sans:Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+    --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+    /* Capacity pools */
+    --rim:#2a2b2e; --water:#5b6472; --water2:#8a93a1; --bg:var(--canvas); --fg:var(--ink); --code:var(--surface);
+    color-scheme:dark;
+  }
   * { box-sizing:border-box; }
-  body { margin:0; background:var(--bg); color:var(--fg); font:16px/1.6 ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif; }
-  main { max-width:880px; margin:0 auto; padding:12vh 16px 64px; }
-  .intro { max-width:600px; }
-  .tag { color:var(--muted); font-size:13px; letter-spacing:.08em; text-transform:uppercase; }
-  h1 { font-size:32px; font-weight:600; letter-spacing:-.02em; margin:8px 0 12px; }
-  h2 { font-size:20px; font-weight:600; letter-spacing:-.01em; margin:0; }
-  p { color:var(--muted); margin:0 0 16px; }
-  code { font:13px/1.6 ui-monospace,SFMono-Regular,Menlo,monospace; }
-  dl { display:grid; grid-template-columns:max-content 1fr; gap:10px 24px; margin:32px 0 0; padding-top:24px; border-top:1px solid var(--line); font-size:14px; }
-  dt { color:var(--muted); } dd { margin:0; word-break:break-all; }
+  html { scroll-padding-top:5rem; }
+  body { margin:0; min-height:100dvh; background:var(--canvas); color:var(--ink); font:15px/1.6 var(--sans); -webkit-font-smoothing:antialiased; }
+  ::selection { background:#3a3d44; color:#fff; }
+  :focus-visible { outline:2px solid var(--focus); outline-offset:2px; }
   a { color:inherit; }
-  section { margin-top:56px; padding-top:24px; border-top:1px solid var(--line); }
-  .head { display:flex; flex-wrap:wrap; align-items:baseline; justify-content:space-between; gap:8px 24px; margin-bottom:16px; }
-  .meta { color:var(--muted); font-size:13px; font-variant-numeric:tabular-nums; }
-  .stats { display:grid; grid-template-columns:repeat(auto-fit,minmax(140px,1fr)); gap:12px; margin:0 0 20px; }
-  .stat { border:1px solid var(--line); border-radius:8px; padding:12px 14px; }
-  .stat b { display:block; font-size:22px; font-weight:600; font-variant-numeric:tabular-nums; }
-  .stat span { color:var(--muted); font-size:12px; }
-  .uid-filter { display:flex; align-items:center; gap:8px; margin:0 0 12px; font-size:14px; }
-  .uid-filter input { width:8rem; padding:6px 8px; border:1px solid var(--line); border-radius:6px; background:var(--bg); color:var(--fg); font:inherit; }
-  .scroll { overflow-x:auto; border:1px solid var(--line); border-radius:8px; }
-  table { width:100%; border-collapse:collapse; font-size:14px; white-space:nowrap; }
-  th, td { padding:10px 12px; text-align:left; border-bottom:1px solid var(--line); }
-  th { color:var(--muted); font-weight:500; font-size:12px; text-transform:uppercase; letter-spacing:.04em; }
-  tr:last-child td { border-bottom:0; }
-  td.num, th.num { text-align:right; font-variant-numeric:tabular-nums; }
-  .dot { display:inline-block; width:8px; height:8px; border-radius:50%; background:var(--off); margin-right:6px; vertical-align:1px; }
-  .indicator { display:inline-flex; align-items:center; gap:.4em; }
-  .indicator::before { content:''; width:.55em; height:.55em; border-radius:50%; background:var(--off); }
-  .indicator.current::before { background:var(--ok); }
-  .indicator.upgrade::before { background:#ca8a04; }
-  .indicator.gated::before { background:#dc2626; }
-  .dot.on { background:var(--ok); }
-  .hk { font:13px ui-monospace,SFMono-Regular,Menlo,monospace; text-decoration:none; border-bottom:1px dotted var(--muted); }
-  .pill { display:inline-block; font-size:12px; border:1px solid var(--line); border-radius:999px; padding:0 8px; margin-right:4px; color:var(--muted); }
-  .w { display:inline-flex; align-items:center; gap:8px; justify-content:flex-end; }
-  .w i { display:inline-block; height:6px; border-radius:3px; background:var(--bar); opacity:.8; }
-  .muted { color:var(--muted); }
-  .empty { padding:24px; text-align:center; color:var(--muted); }
-  .note { font-size:13px; margin-top:12px; }
+  p { margin:0; }
+  code { font:13px/1.6 var(--mono); }
+  b, strong { font-weight:510; color:var(--ink); }
+  .frame { width:min(1120px, calc(100% - 80px)); margin-inline:auto; }
 
-  :root { --water:#3b82f6; --water2:#60a5fa; --rim:#d4d4d8; }
-  @media (prefers-color-scheme: dark) { :root { --water:#2563eb; --water2:#3b82f6; --rim:#3f3f46; } }
-  .pools { display:grid; grid-template-columns:repeat(auto-fit,minmax(260px,1fr)); gap:16px; }
-  .pool { border:1px solid var(--line); border-radius:12px; padding:16px; }
-  .pool h3 { font-size:15px; font-weight:600; margin:0; }
-  .pool .sub { color:var(--muted); font-size:12px; font-variant-numeric:tabular-nums; margin-bottom:8px; }
-  .pool svg { display:block; width:100%; height:auto; }
-  .pool .legend { display:flex; flex-wrap:wrap; gap:4px 12px; font-size:12px; color:var(--muted); margin-top:8px; }
-  .pool .legend i { display:inline-block; width:8px; height:8px; border-radius:50%; margin-right:5px; vertical-align:0; }
+  /* Header */
+  .site-header { position:sticky; top:0; z-index:30; border-bottom:1px solid rgb(255 255 255 / .07); background:linear-gradient(#08090ac2,#08090aa3); -webkit-backdrop-filter:blur(20px); backdrop-filter:blur(20px); }
+  .site-header .frame { display:flex; align-items:center; gap:16px; height:64px; }
+  .brand { display:inline-flex; align-items:center; gap:8px; color:var(--ink); text-decoration:none; border-radius:4px; }
+  .brand svg { width:20px; height:20px; fill:currentColor; }
+  .brand span { font:600 23px/1 var(--sans); letter-spacing:-.8px; }
+  .crumb { padding-left:16px; border-left:1px solid var(--line-strong); color:var(--muted); font-size:13px; }
+  .site-nav { margin-left:auto; display:flex; gap:4px; }
+  .site-nav a { padding:8px 12px; border-radius:6px; color:var(--ink-2); font-size:13px; font-weight:510; text-decoration:none; transition:color .15s, background-color .15s; }
+  .site-nav a:hover { color:var(--ink); background:var(--raised); }
+
+  main { padding:80px 0 96px; }
+  main.frame { animation:rise .4s var(--ease) both; }
+  .display { margin:0; font-size:clamp(38px,6vw,64px); font-weight:510; line-height:1; letter-spacing:-.022em; text-wrap:balance; }
+  .lede { max-width:58ch; margin-top:20px; color:var(--muted); font-size:17px; }
+
+  /* Link tiles */
+  .cells { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:1px; margin-top:40px; overflow:hidden; border:1px solid var(--line); border-radius:12px; background:var(--line); }
+  .cells > a { display:block; padding:20px; background:var(--canvas); text-decoration:none; transition:background-color .15s; }
+  .cells > a:hover { background:var(--surface); }
+  .cells > a:focus-visible { outline-offset:-2px; }
+  .cells b { display:flex; align-items:center; gap:6px; font-size:15px; }
+  .cells b span { color:var(--muted); transition:transform .2s var(--ease), color .15s; }
+  .cells > a:hover b span { transform:translateX(3px); color:var(--ink); }
+  .cells small { display:block; margin-top:4px; color:var(--muted); font-size:13px; }
+  .epoch-key { display:flex; flex-wrap:wrap; gap:4px 12px; margin-top:16px; color:var(--muted); font-size:13px; }
+  .epoch-key code { color:var(--ink-2); overflow-wrap:anywhere; }
+
+  section { margin-top:96px; }
+  .head { display:flex; flex-wrap:wrap; align-items:baseline; justify-content:space-between; gap:8px 24px; margin-bottom:20px; }
+  h2 { margin:0; font-size:24px; font-weight:510; letter-spacing:-.015em; }
+  .meta { color:var(--muted); font-size:13px; font-variant-numeric:tabular-nums; }
+  .note { margin-top:14px; max-width:80ch; color:var(--muted); font-size:13px; }
+
+  /* Stats */
+  .stats { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:1px; margin:0 0 16px; overflow:hidden; border:1px solid var(--line); border-radius:12px; background:var(--line); }
+  .stat { min-width:0; padding:20px; background:var(--canvas); }
+  .stat span { display:block; color:var(--muted); font-size:12px; }
+  .stat b { display:block; margin-top:8px; font-size:22px; line-height:1.2; letter-spacing:-.01em; font-variant-numeric:tabular-nums; }
+
+  .versions { margin:0 0 20px; color:var(--muted); font-size:13px; font-variant-numeric:tabular-nums; }
+  .versions b { color:var(--ink-2); }
+  .stale { position:relative; margin:0 0 16px; padding:12px 16px 12px 36px; border:1px solid var(--line); border-radius:8px; background:var(--surface); color:var(--ink-2); font-size:14px; animation:rise .3s var(--ease) both; }
+  .stale::before { content:''; position:absolute; top:20px; left:16px; width:6px; height:6px; border-radius:50%; background:var(--warn); }
+  .stale[hidden] { display:none; }
+
+  /* Search */
+  .find { display:flex; flex-wrap:wrap; align-items:center; gap:8px 16px; margin:0 0 12px; }
+  .search { position:relative; flex:1 1 260px; max-width:380px; }
+  .search svg { position:absolute; left:12px; top:50%; width:15px; height:15px; translate:0 -50%; color:var(--placeholder); pointer-events:none; }
+  .search input { display:block; width:100%; height:40px; padding:0 12px 0 36px; border:1px solid var(--line-strong); border-radius:8px; background:var(--field); color:var(--ink); font:14px var(--sans); transition:border-color .15s, box-shadow .15s; }
+  .search input::placeholder { color:var(--placeholder); }
+  .search input:hover { border-color:var(--line-hover); }
+  .search input:focus { outline:none; border-color:var(--focus); box-shadow:0 0 0 3px rgb(201 206 213 / .14); }
+  .search input::-webkit-search-cancel-button { filter:invert(.6); }
+  .find output { color:var(--muted); font-size:13px; font-variant-numeric:tabular-nums; }
+
+  /* Table */
+  .scroll { overflow-x:auto; border:1px solid var(--line); border-radius:12px; }
+  table { width:100%; border-collapse:collapse; font-size:13px; white-space:nowrap; }
+  th, td { padding:12px 14px; text-align:left; border-bottom:1px solid var(--line); vertical-align:middle; }
+  th { height:40px; padding-block:0; color:var(--muted); font-size:12px; font-weight:510; }
+  td { color:var(--ink-2); }
+  tbody tr:last-child td { border-bottom:0; }
+  td.num, th.num { text-align:right; font-variant-numeric:tabular-nums; }
+  td.num { color:var(--ink); }
+  tr.row { cursor:pointer; }
+  tr.row td { transition:background-color .15s; }
+  tr.row:hover td, tr.row.open td { background:var(--surface); }
+  tr.row.open td { border-bottom-color:transparent; }
+  td.uid { width:1%; padding-right:4px; }
+  .expand { display:inline-flex; align-items:center; gap:10px; min-height:28px; padding:0 8px 0 4px; border:0; border-radius:6px; background:none; color:inherit; font:inherit; cursor:pointer; }
+  .expand svg { width:12px; height:12px; color:var(--muted); transition:transform .2s var(--ease), color .15s; }
+  tr.row:hover .expand svg { color:var(--ink); }
+  .expand[aria-expanded="true"] svg { transform:rotate(90deg); color:var(--ink); }
+  /* UID is the miner's identity; rank is only where it placed last epoch. They must not look alike. */
+  .uid-n { min-width:2.4em; color:var(--ink); font:510 14px/1 var(--mono); font-variant-numeric:tabular-nums; }
+  .uid-n.none { color:var(--muted); font-weight:400; }
+  .rank { display:inline-block; min-width:2.4em; margin-right:2px; color:var(--muted); font-size:12px; text-align:right; }
+  .hk { color:var(--ink-2); font:13px var(--mono); white-space:nowrap; }
+  .state { display:inline-flex; align-items:center; gap:8px; color:var(--ink-2); }
+  .state::before { content:''; flex:none; width:6px; height:6px; border-radius:50%; background:var(--muted); }
+  .state.online::before { background:var(--ok); box-shadow:0 0 0 3px rgb(139 196 166 / .14); }
+  .state.draining::before { background:var(--warn); }
+  .state.offline { color:var(--muted); }
+  .badge { display:inline-flex; align-items:center; gap:7px; height:24px; padding:0 10px; border:1px solid var(--line-strong); border-radius:999px; background:none; color:var(--ink-2); font:12px var(--sans); font-variant-numeric:tabular-nums; white-space:nowrap; cursor:help; transition:border-color .15s, background-color .15s, color .15s; }
+  .badge::before { content:''; flex:none; width:6px; height:6px; border-radius:50%; background:var(--muted); }
+  .badge:hover, .badge[aria-expanded="true"] { border-color:var(--line-hover); background:var(--raised); color:var(--ink); }
+  .badge.current::before { background:var(--ok); }
+  .badge.update::before { background:var(--warn); }
+  .badge.unknown { color:var(--muted); }
+  .badge.gated { border-color:color-mix(in srgb,var(--bad) 35%,transparent); color:var(--bad); }
+  .badge.gated::before { background:var(--bad); }
+  .badge.gated:hover, .badge.gated[aria-expanded="true"] { border-color:color-mix(in srgb,var(--bad) 60%,transparent); background:color-mix(in srgb,var(--bad) 8%,transparent); color:var(--bad); }
+  td.status .badge.gated { display:flex; width:max-content; margin-top:6px; }
+  .pill { display:inline-block; max-width:150px; margin-right:4px; padding:1px 8px; overflow:hidden; text-overflow:ellipsis; vertical-align:middle; border-radius:6px; background:var(--raised); color:var(--ink-2); font-size:12px; white-space:nowrap; }
+  .w { display:inline-flex; align-items:center; gap:8px; justify-content:flex-end; }
+  .w i { display:inline-block; height:4px; border-radius:2px; background:var(--ink-2); opacity:.7; }
+  .muted { color:var(--muted); }
+  .sr-only { position:absolute; width:1px; height:1px; overflow:hidden; clip:rect(0 0 0 0); white-space:nowrap; }
+  .empty { padding:40px 24px; text-align:center; color:var(--muted); white-space:normal; }
+
+  tr.detail td { padding:4px 20px 22px 50px; background:var(--surface); white-space:normal; }
+  tr.detail .facts { animation:rise .25s var(--ease) both; }
+  .facts { display:grid; grid-template-columns:repeat(auto-fit,minmax(190px,1fr)); gap:16px 32px; margin:0; font-size:13px; }
+  .facts > div { min-width:0; }
+  .facts .wide { grid-column:1 / -1; }
+  .facts dt { margin-bottom:4px; color:var(--muted); font-size:12px; }
+  .facts dd { margin:0; color:var(--ink-2); font-variant-numeric:tabular-nums; }
+  .facts dd.bad { color:var(--bad); }
+  .fullkey { display:flex; flex-wrap:wrap; align-items:center; gap:8px 12px; }
+  .fullkey code { color:var(--ink); word-break:break-all; }
+  .fullkey a { color:var(--ink-2); font-size:13px; text-decoration:underline; text-decoration-color:var(--line-hover); text-underline-offset:4px; transition:text-decoration-color .15s, color .15s; }
+  .fullkey a:hover { color:var(--ink); text-decoration-color:currentColor; }
+  .mini { height:28px; padding:0 12px; border:1px solid var(--line-strong); border-radius:999px; background:none; color:var(--ink); font:510 12px var(--sans); cursor:pointer; transition:border-color .15s, background-color .15s; }
+  .mini:hover { border-color:var(--line-hover); background:var(--raised); }
+  .slots { display:grid; gap:8px; max-width:560px; }
+  .slot { display:grid; grid-template-columns:minmax(0,1fr) 96px 6em; align-items:center; gap:14px; }
+  .slot span:first-child { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .slot .track { height:4px; border-radius:2px; background:var(--line-strong); overflow:hidden; }
+  .slot .track i { display:block; height:100%; background:var(--ink-2); transition:width .4s var(--ease); }
+  .slot b { font-weight:400; color:var(--ink-2); text-align:right; }
+
+  /* Popover */
+  .tip { position:fixed; z-index:40; width:min(320px,calc(100vw - 24px)); padding:14px 16px; border:1px solid var(--line-strong); border-radius:10px; background:var(--popover); color:var(--ink); box-shadow:0 12px 32px #0008; font-size:13px; line-height:1.55; white-space:normal; transform-origin:top left; animation:menu-in .16s var(--ease); }
+  .tip[hidden] { display:none; }
+  .tip h4 { margin:0 0 8px; font-size:13px; font-weight:510; }
+  .tip dl { display:grid; grid-template-columns:max-content 1fr; gap:4px 14px; margin:0 0 10px; padding:10px 0; border-block:1px solid var(--line-strong); }
+  .tip dt { color:var(--muted); }
+  .tip dd { margin:0; color:var(--ink-2); font-variant-numeric:tabular-nums; }
+  .tip p { margin:0 0 8px; color:var(--ink-2); }
+  .tip p:last-child { margin:0; color:var(--muted); font-size:12px; }
+  .tip a { color:var(--ink); text-decoration:underline; text-decoration-color:var(--line-hover); text-underline-offset:3px; }
+  .tip a:hover { text-decoration-color:currentColor; }
+
+  /* Capacity */
+  .pools { display:grid; grid-template-columns:repeat(auto-fit,minmax(260px,1fr)); gap:1px; overflow:hidden; border:1px solid var(--line); border-radius:12px; background:var(--line); }
+  .pool { padding:20px; background:var(--canvas); transition:background-color .15s; }
+  .pool:hover { background:var(--surface); }
+  .pool h3 { margin:0; font-size:15px; font-weight:510; }
+  .pool .sub { margin-bottom:12px; color:var(--muted); font-size:12px; font-variant-numeric:tabular-nums; }
+  .pool svg { display:block; width:100%; max-width:260px; height:auto; margin:0 auto; }
+  .pool .legend { display:flex; flex-wrap:wrap; gap:4px 14px; margin-top:12px; color:var(--muted); font-size:12px; }
+  .pool .legend i { display:inline-block; width:6px; height:6px; margin-right:6px; border-radius:50%; vertical-align:1px; }
+  .pools > .empty { grid-column:1 / -1; background:var(--canvas); }
   .bub { transform-box:fill-box; transform-origin:center; animation:bob 4s ease-in-out infinite; }
-  .bub:hover circle { stroke:var(--fg); stroke-width:2; }
+  .bub circle { transition:stroke .15s; }
+  .bub:hover circle { stroke:var(--ink); stroke-width:1.5; }
   @keyframes bob { 0%,100% { transform:translateY(0); } 50% { transform:translateY(-3px); } }
   .wave { animation:wave 6s linear infinite; }
   @keyframes wave { from { transform:translateX(0); } to { transform:translateX(-200px); } }
-  @media (prefers-reduced-motion: reduce) { .bub, .wave { animation:none; } }
+
+  @keyframes rise { from { opacity:0; transform:translateY(6px); } }
+  @keyframes menu-in { from { opacity:0; transform:scale(.97); } }
+
+  @media (max-width:1140px) { .pill { max-width:92px; } th, td { padding-inline:10px; } }
+  @media (max-width:760px) {
+    .frame { width:calc(100% - 40px); }
+    main { padding-top:48px; }
+    .site-nav { display:none; }
+    .cells, .stats { grid-template-columns:minmax(0,1fr); }
+    .stats { grid-template-columns:repeat(2,minmax(0,1fr)); }
+    .stats .stat:last-child { grid-column:1 / -1; }
+    section { margin-top:72px; }
+  }
+  @media (max-width:700px) {
+    .scroll { overflow:visible; border:0; }
+    table, tbody { display:block; white-space:normal; }
+    thead { display:none; }
+    tr.row { display:grid; grid-template-columns:auto 1fr auto; gap:8px 12px; align-items:center; margin-bottom:8px; padding:14px; border:1px solid var(--line); border-radius:12px; transition:border-color .15s, background-color .15s; }
+    tr.row:hover, tr.row.open { border-color:var(--line-strong); background:var(--surface); }
+    tr.row:hover td, tr.row.open td { background:none; }
+    tr.row.open { margin-bottom:0; border-bottom-left-radius:0; border-bottom-right-radius:0; border-bottom-color:transparent; }
+    tr.row td { padding:0; border:0; }
+    tr.row td.uid { width:auto; }
+    tr.row td.status { justify-self:end; }
+    tr.row td.software, tr.row td.models { grid-column:1 / -1; }
+    tr.row td.num { grid-column:1 / -1; display:flex; justify-content:space-between; align-items:center; text-align:left; }
+    tr.row td.num::before { content:attr(data-label); color:var(--muted); font-size:12px; }
+    tr.detail { display:block; margin:0 0 8px; border:1px solid var(--line-strong); border-top:0; border-radius:0 0 12px 12px; overflow:hidden; }
+    tr.detail td { display:block; padding:0 14px 16px; border:0; }
+    tr.blank { display:block; } tr.blank td { display:block; border:1px solid var(--line); border-radius:12px; }
+    .slot { grid-template-columns:minmax(0,1fr) 60px 6em; }
+    .pill { max-width:100%; margin-bottom:2px; }
+    td.status .badge.gated { margin-left:auto; }
+  }
+  @media (prefers-reduced-motion:reduce) {
+    *, *::before, *::after { animation-duration:.01ms !important; animation-iteration-count:1 !important; transition-duration:.01ms !important; }
+  }
 </style>
 </head>
 <body>
-<main>
+<header class="site-header"><div class="frame">
+  <a class="brand" href="https://kitani.ai" aria-label="Kitani home"><svg viewBox="390 399 473 455" aria-hidden="true"><path d="M390 399H863V488L670 589H583L390 488Z"/><path d="M390 767 586 665H667L863 767V854H390Z"/></svg><span>kitani</span></a>
+  <span class="crumb">Subnet 132</span>
+  <nav class="site-nav" aria-label="Sections">
+    <a href="#leaderboard">Leaderboard</a>
+    <a href="#capacity">Capacity</a>
+    <a href="https://provider.kitani.ai">Providers</a>
+  </nav>
+</div></header>
+<main class="frame">
   <div class="intro">
-    <div class="tag">Bittensor · Subnet 132</div>
-    <h1>Kitani Subnet</h1>
-    <p>Kitani's GPU network on Bittensor. Miners serve requests made to the Kitani API, and every miner is checked to be running the exact model it claims.</p>
-    <dl>
-      <dt>API</dt><dd><a href="https://api.kitani.ai">api.kitani.ai</a></dd>
-      <dt>Mine</dt><dd><a href="https://github.com/kitani-inc/kitani-subnet-miner">github.com/kitani-inc/kitani-subnet-miner</a></dd>
-      <dt>Validate</dt><dd><a href="https://github.com/kitani-inc/kitani-subnet-validator">github.com/kitani-inc/kitani-subnet-validator</a></dd>
-      <dt>Epochs</dt><dd><a href="/v1/subnet/epochs/latest"><code>/v1/subnet/epochs/latest</code></a></dd>
-      <dt>Epoch key</dt><dd><code>81dce40251c3505738716aabcf4b711e5fd47fa13630408427684d8dab794d8f</code></dd>
-    </dl>
+    <h1 class="display">Kitani Subnet</h1>
+    <p class="lede">Kitani's GPU network on Bittensor. Miners serve requests made to the Kitani API, and every miner is checked to be running the exact model it claims.</p>
+    <nav class="cells" aria-label="Subnet links">
+      <a href="https://api.kitani.ai"><b>Kitani API <span aria-hidden="true">→</span></b><small>api.kitani.ai</small></a>
+      <a href="https://github.com/kitani-inc/kitani-subnet-miner"><b>Run a miner <span aria-hidden="true">→</span></b><small>kitani-inc/kitani-subnet-miner</small></a>
+      <a href="https://github.com/kitani-inc/kitani-subnet-validator"><b>Run a validator <span aria-hidden="true">→</span></b><small>kitani-inc/kitani-subnet-validator</small></a>
+    </nav>
+    <p class="epoch-key"><span>Epochs <a href="/v1/subnet/epochs/latest"><code>/v1/subnet/epochs/latest</code></a></span><span>Epoch key <code>81dce40251c3505738716aabcf4b711e5fd47fa13630408427684d8dab794d8f</code></span></p>
   </div>
+
+  <section id="leaderboard" aria-labelledby="lb-title">
+    <div class="head">
+      <h2 id="lb-title">Leaderboard</h2>
+      <div class="meta" id="lb-meta">Loading…</div>
+    </div>
+    <div class="stats">
+      <div class="stat"><span>Miners online</span><b id="s-online">–</b></div>
+      <div class="stat"><span>Requests this epoch</span><b id="s-requests">–</b></div>
+      <div class="stat"><span>Epoch closes in</span><b id="s-ends">–</b></div>
+    </div>
+    <p class="versions" id="lb-versions"></p>
+    <div class="stale" id="lb-stale" role="status" hidden></div>
+    <div class="find">
+      <label class="search" for="find"><span class="sr-only">Find your miner by UID or hotkey</span>
+        <svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="7" cy="7" r="4.75" stroke="currentColor" stroke-width="1.5"/><path d="m10.5 10.5 3 3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+        <input type="search" id="find" placeholder="Find your miner by UID or hotkey" autocomplete="off" spellcheck="false" aria-controls="lb-rows"></label>
+      <output id="find-count" for="find"></output>
+    </div>
+    <div class="scroll">
+      <table>
+        <thead><tr>
+          <th scope="col">UID</th><th scope="col">Hotkey</th><th scope="col">Status</th><th scope="col">Software</th><th scope="col">Models</th>
+          <th scope="col" class="num">Requests</th><th scope="col" class="num">Rank · Weight</th>
+        </tr></thead>
+        <tbody id="lb-rows"><tr class="blank"><td colspan="7" class="empty">Loading…</td></tr></tbody>
+      </table>
+    </div>
+    <p class="note">Select a row for GPU, tier, slots, uptime and gating. Requests are for the current epoch (about 72 minutes). Rank, weight, uptime and gating are from the last closed epoch, the signed result validators set on chain. Software version is reported by the miner itself and does not verify model weights. Refreshes every 30 seconds.</p>
+    <div class="tip" id="tip" role="tooltip" hidden></div>
+  </section>
 
   <section id="capacity" aria-labelledby="cap-title">
     <div class="head">
@@ -90,29 +284,6 @@
     </div>
     <div class="pools" id="pools"><div class="empty">Loading…</div></div>
     <p class="note">One pool per model. Each bubble is a miner, sized by the concurrent requests it accepts; the water is how much of the pool is busy right now.</p>
-  </section>
-
-  <section id="leaderboard" aria-labelledby="lb-title">
-    <div class="head">
-      <h2 id="lb-title">Leaderboard</h2>
-      <div class="meta" id="lb-meta">Loading…</div>
-    </div>
-    <div class="stats">
-      <div class="stat"><b id="s-online">–</b><span>Miners online</span></div>
-      <div class="stat"><b id="s-requests">–</b><span>Requests this epoch</span></div>
-      <div class="stat"><b id="s-ends">–</b><span>Epoch closes in</span></div>
-    </div>
-    <label class="uid-filter">Find by UID <input type="search" id="uid-filter" inputmode="numeric" placeholder="Enter UID" aria-controls="lb-rows"></label>
-    <div class="scroll">
-      <table>
-        <thead><tr>
-          <th scope="col">Rank</th><th scope="col">UID</th><th>Hotkey</th><th scope="col">Miner software</th><th>Models</th><th>Tier</th>
-          <th class="num">Requests</th><th class="num">Uptime</th><th class="num">Weight</th>
-        </tr></thead>
-        <tbody id="lb-rows"><tr><td colspan="9" class="empty">Loading…</td></tr></tbody>
-      </table>
-    </div>
-    <p class="note">Requests are for the current epoch (about 72 minutes). Uptime and Weight are from the last closed epoch, the signed result validators set on chain. Refreshes every 30 seconds.</p>
   </section>
 </main>
 <script>
@@ -134,7 +305,8 @@
   }
 
   const NS = 'http://www.w3.org/2000/svg';
-  const PALETTE = ['#f97316','#a855f7','#10b981','#eab308','#ec4899','#06b6d4','#84cc16','#f43f5e'];
+  // Muted, distinguishable hues that sit on the dark canvas.
+  const PALETTE = ['#9fb3c8','#c8a98a','#8bc4a6','#b8a3cf','#d4b47b','#8fbfc4','#c99a9e','#a8b38a'];
   const gpuColor = new Map();
   const colorOf = g => { g = g || 'unknown'; if (!gpuColor.has(g)) gpuColor.set(g, PALETTE[gpuColor.size % PALETTE.length]); return gpuColor.get(g); };
   const gpuName = g => {
@@ -207,68 +379,213 @@
     if (!byModel.size) { box.append(el('div', { class: 'empty' }, 'No miners online.')); return; }
     for (const [model, ms] of [...byModel].sort((a, b) => b[1].length - a[1].length)) box.append(pool(model, ms));
   }
-  let miners = null;
-  // Older gateways omit this field during the 0.2.0 rollout.
-  let recommended = '0.2.0';
-  function softwareBadge(version) {
-    const parse = v => /^\d{1,4}\.\d{1,4}\.\d{1,4}$/.test(v) ? v.split('.').map(Number) : null;
-    const actual = parse(version), target = parse(recommended);
-    if (!actual || !target) return el('span', { class: 'muted' }, 'Unknown');
-    const difference = actual.map((n, i) => n - target[i]).find(n => n !== 0) || 0;
-    const label = difference < 0 ? 'Update available' : difference > 0 ? 'Newer build' : 'Current';
-    return el('span', { class: 'indicator ' + (difference < 0 ? 'upgrade' : difference === 0 ? 'current' : ''),
-      title: 'Self-reported miner software. Recommended: ' + recommended }, version + ' · ' + label);
+  // The miner repo's newest tag. The gateway reports its own recommendation separately, and may omit it.
+  const LATEST_PUBLISHED = '0.2.1';
+  const MINER_REPO = 'https://github.com/kitani-inc/kitani-subnet-miner';
+  let miners = null, board = null, recommended = null;
+  const expanded = new Set(), collapsed = new Set();
+  let tip = null; // { key, pinned }
+
+  const parse = v => typeof v === 'string' && /^\d{1,4}\.\d{1,4}\.\d{1,4}$/.test(v) ? v.split('.').map(Number) : null;
+  const cmp = (a, b) => a.map((n, i) => n - b[i]).find(n => n !== 0) || 0;
+  const clock = ms => new Date(ms).toLocaleTimeString();
+  const ago = ms => { const s = Math.max(0, Math.round((Date.now() - ms) / 1000)); return s < 90 ? s + ' s' : s < 5400 ? Math.round(s / 60) + ' min' : s < 172800 ? Math.round(s / 3600) + ' h' : Math.round(s / 86400) + ' d'; };
+
+  // Where a miner's reported version stands. Never "outdated" without a reported version to compare.
+  function software(m) {
+    const mine = parse(m.miner_version), latest = parse(LATEST_PUBLISHED), rec = parse(recommended);
+    const sources = [['Latest published', LATEST_PUBLISHED], ['Gateway recommends', rec ? recommended : 'not reported by this gateway']];
+    if (!mine) return { kind: 'unknown', label: 'Not reported', title: 'No version reported', reported: 'none', sources,
+      todo: m.online ? 'This miner is connected but did not report a valid version, which usually means a build from before version reporting. Nothing here shows a problem.'
+        : 'This miner is offline, so there is no version to compare.' };
+    const base = { reported: m.miner_version, sources };
+    if (cmp(mine, latest) > 0) return { ...base, kind: 'unknown', label: m.miner_version + ' · Newer build', title: 'Newer than the latest published release', todo: 'Nothing to do. This build is ahead of the newest published tag.' };
+    if (cmp(mine, latest) === 0) return { ...base, kind: 'current', label: m.miner_version + ' · Current', title: 'Running the latest published release', todo: 'Nothing to do.' };
+    const meets = rec && cmp(mine, rec) >= 0;
+    return { ...base, kind: 'update', label: m.miner_version + ' · Update available', title: 'A newer miner release is published',
+      todo: (meets ? 'This version meets the gateway recommendation; ' + LATEST_PUBLISHED + ' is newer. ' : '') +
+        'Update at a quiet moment using the release instructions in the miner README. An older version alone does not reduce weight or earnings.', link: true };
+  }
+  function tipContent(key) {
+    const [kind, hotkey] = key.split(':'), m = miners && miners.find(x => x.hotkey === hotkey);
+    if (!m) return null;
+    const box = document.createDocumentFragment();
+    if (kind === 'gated') {
+      box.append(el('h4', {}, 'Gated last epoch'));
+      box.append(el('p', {}, 'The scorer excluded this miner from the last closed epoch' + (board.epoch.last_closed ? ' (' + board.epoch.last_closed + ')' : '') + ', so it received no weight for it.'));
+      // The scorer gates on exactly two things: zero uptime, or a failed spot check or recheck.
+      box.append(el('p', {}, m.last_uptime === 0 ? 'It had no uptime in that epoch. Confirm the miner stays connected and serving its models.'
+        : 'That happens when a spot check or recheck fails during the epoch. Look for the failed check in the miner logs for that period.'));
+      box.append(el('p', {}, 'This is the result for one closed epoch. The next epoch is scored on its own.'));
+      return box;
+    }
+    const s = software(m);
+    box.append(el('h4', {}, s.title));
+    const dl = el('dl'); dl.append(el('dt', {}, 'Miner reports'), el('dd', {}, s.reported));
+    for (const [k, v] of s.sources) dl.append(el('dt', {}, k), el('dd', {}, v));
+    box.append(dl);
+    const todo = el('p', {}, s.todo);
+    if (s.link) todo.append(' ', el('a', { href: MINER_REPO + '#readme', target: '_blank', rel: 'noopener' }, 'Miner README'));
+    box.append(todo, el('p', {}, 'Self-reported by the miner. It does not verify model weights.'));
+    return box;
+  }
+  function placeTip() {
+    const box = $('tip'), anchor = tip && document.querySelector('[data-key="' + tip.key + '"]');
+    const content = anchor && tipContent(tip.key);
+    document.querySelectorAll('.badge[aria-expanded="true"]').forEach(b => b.setAttribute('aria-expanded', 'false'));
+    if (!content) { box.hidden = true; tip = null; return; }
+    box.replaceChildren(content); box.hidden = false;
+    anchor.setAttribute('aria-expanded', 'true');
+    const r = anchor.getBoundingClientRect(), w = box.offsetWidth, h = box.offsetHeight;
+    const below = r.bottom + 8 + h <= innerHeight || r.top - 8 - h < 0;
+    box.style.left = Math.max(12, Math.min(r.left, innerWidth - w - 12)) + 'px';
+    box.style.top = (below ? r.bottom + 8 : r.top - 8 - h) + 'px';
+  }
+  const showTip = (key, pinned) => { tip = { key, pinned: pinned || (tip && tip.key === key && tip.pinned) }; placeTip(); };
+  const hideTip = () => { tip = null; placeTip(); };
+  function badge(kind, cls, label, m) {
+    const key = kind + ':' + m.hotkey;
+    const b = el('button', { type: 'button', class: 'badge ' + cls, 'data-key': key, 'aria-describedby': 'tip', 'aria-expanded': 'false' }, label);
+    b.addEventListener('mouseenter', () => showTip(key));
+    b.addEventListener('mouseleave', () => { if (tip && tip.key === key && !tip.pinned) hideTip(); });
+    b.addEventListener('focus', () => showTip(key));
+    b.addEventListener('blur', () => { if (tip && tip.key === key && !tip.pinned) hideTip(); });
+    // Tap or click pins it open, which is the only way to reach it without hover.
+    b.addEventListener('click', e => { e.stopPropagation(); if (tip && tip.key === key && tip.pinned) hideTip(); else showTip(key, true); });
+    return b;
+  }
+  document.addEventListener('click', e => { if (tip && !e.target.closest('.tip')) hideTip(); });
+  document.addEventListener('keydown', e => { if (e.key === 'Escape' && tip) hideTip(); });
+  addEventListener('scroll', () => { if (tip) placeTip(); }, true);
+  addEventListener('resize', () => { if (tip) placeTip(); });
+
+  const fact = (label, value, cls) => { const d = el('div', cls ? { class: cls } : {}); d.append(el('dt', {}, label)); const dd = el('dd'); dd.append(value); d.append(dd); return [d, dd]; };
+  function details(m) {
+    const tr = el('tr', { class: 'detail', id: 'detail-' + m.hotkey }), td = el('td', { colspan: 7 }), dl = el('dl', { class: 'facts' });
+    const key = el('span', { class: 'fullkey' }); key.append(el('code', {}, m.hotkey));
+    const copy = el('button', { type: 'button', class: 'mini', 'data-key': 'copy:' + m.hotkey }, 'Copy');
+    copy.addEventListener('click', async () => {
+      try { await navigator.clipboard.writeText(m.hotkey); copy.textContent = 'Copied'; } catch { copy.textContent = 'Copy failed'; }
+      setTimeout(() => { copy.textContent = 'Copy'; }, 1600);
+    });
+    key.append(copy, el('a', { href: 'https://taostats.io/hotkey/' + encodeURIComponent(m.hotkey), target: '_blank', rel: 'noopener', 'data-key': 'link:' + m.hotkey }, 'View on Taostats'));
+    dl.append(fact('Hotkey', key, 'wide')[0]);
+    dl.append(fact('GPU', m.online ? gpuName(m.gpu) : '–')[0]);
+    dl.append(fact('Tier', m.tier || '–')[0]);
+    dl.append(fact('Connected since', m.online_since ? new Date(m.online_since).toLocaleString() + ' (' + ago(m.online_since) + ')' : m.online ? 'Not reported' : 'Offline')[0]);
+    dl.append(fact('Uptime, last epoch', m.last_uptime === null || m.last_uptime === undefined ? 'No result for the last closed epoch' : Math.round(m.last_uptime * 100) + '%')[0]);
+    const [gate, dd] = fact('Gating, last epoch', m.last_gated === true ? 'Gated last epoch: ' + (m.last_uptime === 0 ? 'no uptime in the epoch' : 'a spot check or recheck failed') : m.last_gated === false ? 'Not gated' : 'No result for the last closed epoch');
+    if (m.last_gated === true) dd.className = 'bad';
+    dl.append(gate);
+    const slots = Object.entries(m.slots || {});
+    const list = el('div', { class: 'slots' });
+    for (const [id, s] of slots.sort((a, b) => a[0].localeCompare(b[0]))) {
+      const row = el('div', { class: 'slot' }), track = el('span', { class: 'track' }), fill = el('i');
+      fill.style.width = (s.max ? Math.min(100, 100 * s.active / s.max) : 0) + '%'; track.append(fill);
+      row.append(el('span', { title: id }, id), track, el('b', {}, s.active + ' / ' + s.max + ' busy')); list.append(row);
+    }
+    dl.append(fact('Slots by model', slots.length ? list : m.online ? 'No verified models' : 'Offline', 'wide')[0]);
+    td.append(dl); tr.append(td); return tr;
+  }
+  function matches(m, query) {
+    if (!query) return true;
+    // All digits is an exact UID, so 1 finds UID 1 and not 10 or 114. Anything else is part of a hotkey.
+    return /^\d+$/.test(query) ? m.uid === Number(query) : m.hotkey.toLowerCase().includes(query.toLowerCase());
+  }
+  function toggle(hotkey, open) {
+    if (open) { expanded.add(hotkey); collapsed.delete(hotkey); } else { expanded.delete(hotkey); collapsed.add(hotkey); }
+    renderRows();
   }
   function renderRows() {
     if (!miners) return;
-    const body = $('lb-rows'); body.replaceChildren();
-    const query = $('uid-filter').value.trim();
-    const requestedUid = /^\d+$/.test(query) ? Number(query) : NaN;
+    // A refresh rebuilds the rows, so put focus and scroll back where the reader had them.
+    const focusKey = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.key : null;
+    const scroller = document.querySelector('.scroll'), left = scroller.scrollLeft;
+    const body = $('lb-rows'), rows = document.createDocumentFragment();
+    const query = $('find').value.trim();
+    const shown = miners.filter(m => matches(m, query));
     const top = Math.max(...miners.map(m => m.last_weight), 0.0001);
-    miners.forEach((m, i) => {
-      if (query && m.uid !== requestedUid) return;
-      const tr = el('tr');
-      tr.append(el('td', { class: 'muted' }, String(i + 1)));
-      tr.append(el('td', {}, m.uid ?? '–'));
-      const who = el('td'); who.append(el('span', { class: 'dot' + (m.online ? ' on' : ''), title: m.online ? 'Online' : 'Offline' }));
-      who.append(el('a', { class: 'hk', href: 'https://taostats.io/hotkey/' + encodeURIComponent(m.hotkey), title: m.hotkey, target: '_blank', rel: 'noopener' }, short(m.hotkey)));
-      const software = el('td'); software.append(softwareBadge(m.miner_version));
-      tr.append(who, software);
-      const models = el('td'); if (m.models.length) m.models.forEach(x => models.append(el('span', { class: 'pill', title: x }, model(x)))); else models.append(el('span', { class: 'muted' }, '–'));
+    const rank = new Map(miners.map((m, i) => [m.hotkey, i + 1]));
+    for (const m of shown) {
+      // One match is almost certainly the reader's own miner: show everything unless they closed it.
+      const open = expanded.has(m.hotkey) || (!!query && shown.length === 1 && !collapsed.has(m.hotkey));
+      const tr = el('tr', { class: 'row' + (open ? ' open' : '') });
+      const uid = el('td', { class: 'uid' });
+      const btn = el('button', { type: 'button', class: 'expand', 'data-key': 'row:' + m.hotkey, 'aria-expanded': String(open), 'aria-controls': 'detail-' + m.hotkey,
+        'aria-label': (open ? 'Hide' : 'Show') + ' details for ' + (m.uid === null || m.uid === undefined ? 'miner ' + short(m.hotkey) : 'UID ' + m.uid) });
+      const chevron = sv('svg', { viewBox: '0 0 12 12', 'aria-hidden': 'true' }); chevron.append(sv('path', { d: 'M4 2l4 4-4 4', fill: 'none', stroke: 'currentColor', 'stroke-width': 1.6, 'stroke-linecap': 'round', 'stroke-linejoin': 'round' }));
+      const none = m.uid === null || m.uid === undefined;
+      btn.append(chevron, el('span', { class: 'uid-n' + (none ? ' none' : ''), title: none ? 'UID not available from the gateway' : 'UID ' + m.uid }, none ? '–' : String(m.uid)));
+      uid.append(btn); tr.append(uid);
+      const who = el('td'); who.append(el('span', { class: 'hk', title: m.hotkey }, short(m.hotkey))); tr.append(who);
+      const state = m.online ? (m.draining ? 'draining' : 'online') : 'offline';
+      const status = el('td', { class: 'status' });
+      status.append(el('span', { class: 'state ' + state, title: state === 'draining' ? 'Finishing current requests and taking no new ones' : '' }, state[0].toUpperCase() + state.slice(1)));
+      if (m.last_gated === true) status.append(badge('gated', 'gated', 'Gated last epoch', m));
+      tr.append(status);
+      const s = software(m), soft = el('td', { class: 'software' }); soft.append(badge('ver', s.kind, s.label, m)); tr.append(soft);
+      const models = el('td', { class: 'models' });
+      // Two fit on a row; the rest are one click away under Slots by model.
+      m.models.slice(0, 2).forEach(x => models.append(el('span', { class: 'pill', title: x }, model(x))));
+      if (m.models.length > 2) models.append(el('span', { class: 'pill', title: m.models.slice(2).join(', ') }, '+' + (m.models.length - 2)));
+      if (!m.models.length) models.append(el('span', { class: 'muted' }, '–'));
       tr.append(models);
-      tr.append(el('td', { class: 'muted' }, m.tier || '–'));
-      tr.append(el('td', { class: 'num' }, m.epoch_requests.toLocaleString()));
-      tr.append(el('td', { class: 'num' }, m.last_uptime === null ? '–' : Math.round(m.last_uptime * 100) + '%'));
-      const w = el('td', { class: 'num' }); const wrap = el('span', { class: 'w' });
-      const bar = el('i'); bar.style.width = Math.round(40 * m.last_weight / top) + 'px';
-      wrap.append(bar, el('span', {}, (m.last_weight * 100).toFixed(1) + '%')); w.append(wrap);
-      if (m.last_gated === true) w.append(document.createTextNode(' '), el('span', { class: 'indicator gated', title: 'Excluded by the scorer in the last closed epoch' }, 'Gated'));
+      tr.append(el('td', { class: 'num', 'data-label': 'Requests this epoch' }, m.epoch_requests.toLocaleString()));
+      const w = el('td', { class: 'num', 'data-label': 'Rank · weight, last epoch' }), wrap = el('span', { class: 'w' });
+      const bar = el('i'); bar.style.width = Math.round(32 * m.last_weight / top) + 'px';
+      wrap.append(el('span', { class: 'rank', title: 'Rank by last-epoch weight' }, '#' + rank.get(m.hotkey)), bar, el('span', {}, (m.last_weight * 100).toFixed(1) + '%')); w.append(wrap);
       tr.append(w);
-      body.append(tr);
-    });
-    if (!body.children.length) {
-      const tr = el('tr');
-      tr.append(el('td', { colspan: 9, class: 'empty' }, query ? 'No miner on this leaderboard matches that UID.' : 'No miners yet. Be the first.'));
-      body.append(tr);
+      tr.addEventListener('click', e => { if (!e.target.closest('a, .badge')) toggle(m.hotkey, !open); });
+      rows.append(tr);
+      if (open) rows.append(details(m));
     }
+    if (!shown.length) {
+      const tr = el('tr', { class: 'blank' });
+      tr.append(el('td', { colspan: 7, class: 'empty' }, !query ? 'No miners yet. Be the first.'
+        : /^\d+$/.test(query) ? 'No miner with UID ' + Number(query) + ' is on this leaderboard. It lists miners that are online, served a request this epoch, or were scored last epoch.'
+        : 'No hotkey on this leaderboard contains "' + query + '".'));
+      rows.append(tr);
+    }
+    body.replaceChildren(rows);
+    $('find-count').textContent = query ? shown.length + ' of ' + miners.length + ' miners' : miners.length + ' miners';
+    scroller.scrollLeft = left;
+    if (focusKey) { const again = document.querySelector('[data-key="' + focusKey + '"]'); if (again) again.focus({ preventScroll: true }); }
+    placeTip();
   }
-  $('uid-filter').addEventListener('input', renderRows);
+  $('find').addEventListener('input', () => { collapsed.clear(); renderRows(); });
+  function summary() {
+    const counts = { current: 0, update: 0, unknown: 0 }; for (const m of miners) counts[software(m).kind]++;
+    const gated = miners.filter(m => m.last_gated === true).length;
+    const p = $('lb-versions'); p.replaceChildren();
+    const add = (text, strong) => p.append(strong ? el('b', {}, text) : document.createTextNode(text));
+    add('Latest published miner '); add(LATEST_PUBLISHED, true);
+    add(' · gateway recommends '); add(parse(recommended) ? recommended : 'not reported', true);
+    add(' · ' + counts.current + ' current, ' + counts.update + ' with an update available, ' + counts.unknown + ' not reported or newer');
+    if (gated) add(' · ' + gated + ' gated last epoch');
+  }
+  function freshness(failedAt) {
+    const note = $('lb-stale');
+    if (!board) { $('lb-meta').textContent = 'Leaderboard unavailable right now. Retrying every 30 seconds.'; return; }
+    $('lb-meta').textContent = 'Epoch ' + board.epoch.current + (board.epoch.last_closed ? ' · last closed ' + board.epoch.last_closed : '') + ' · updated ' + clock(board.updated);
+    note.hidden = !failedAt;
+    if (failedAt) note.textContent = 'Could not refresh at ' + clock(failedAt) + '. Showing data from ' + clock(board.updated) + ' (' + ago(board.updated) + ' old). Retrying every 30 seconds.';
+  }
   async function load() {
     try {
       const r = await fetch('/v1/subnet/leaderboard', { cache: 'no-store' });
       if (!r.ok) throw new Error(r.status);
       const b = await r.json();
+      if (!b || !Array.isArray(b.miners) || !b.epoch) throw new Error('shape');
+      board = b; miners = b.miners;
+      recommended = b.recommended_miner_version ?? null;
       ends = b.epoch.ends; countdown();
-      recommended = b.recommended_miner_version ?? '0.2.0';
-      miners = b.miners;
       pools(miners);
       $('s-online').textContent = miners.filter(m => m.online).length;
       $('s-requests').textContent = miners.reduce((a, m) => a + m.epoch_requests, 0).toLocaleString();
-      $('lb-meta').textContent = 'Epoch ' + b.epoch.current + (b.epoch.last_closed ? ' · last closed ' + b.epoch.last_closed : '') +
-        ' · updated ' + new Date(b.updated).toLocaleTimeString();
-      renderRows();
+      summary(); freshness(0); renderRows();
     } catch (e) {
-      $('lb-meta').textContent = 'Leaderboard unavailable right now';
+      // Keep the last good board on screen; say plainly that it is old.
+      freshness(Date.now()); placeTip();
     }
   }
   load(); setInterval(load, 30000); setInterval(countdown, 1000);
