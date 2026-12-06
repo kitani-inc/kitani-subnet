@@ -94,7 +94,7 @@ test('inference comparisons reserve a serving slot and use the priority marker o
   hub['sessions'].get(loaded.socket)!.models.set('other',{max:2, active:1, verified:true});
   const single = session('single');
   hub['sessions'].get(single.socket)!.models.get('m')!.max = 1;
-  expect(hub.idleCapacityRoutes('m').sort()).toEqual(['legacy','modern']);
+  expect(hub.idleCapacitySlots().filter(s=>s.model==='m').map(s=>s.hotkey).sort()).toEqual(['legacy','modern']);
   const signal = new AbortController().signal;
   expect(() => hub.serveCapacityProbe('pre-pilot', {model:'m'}, signal)).toThrow('miner_unavailable');
   for (const [key, peer] of [['modern',modern],['legacy',legacy]] as const) {

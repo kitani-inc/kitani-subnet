@@ -1,5 +1,9 @@
 import {test,expect} from 'bun:test';
-import {candidatePairs,PairChecks,sampleInferencePair, type RoundEvidence} from '../src/pair-checks';
+import {candidatePairs,PairChecks,registeredCapacitySlots, type RoundEvidence, type CapacitySlot} from '../src/pair-checks';
+import { Database } from 'bun:sqlite';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 function measurement(keys: string[], ratio: number | null, retained: number[] | null, rate = 100): RoundEvidence {
   return {
     status: ratio === null ? 'inconclusive' : 'measured', ratio, retained_rates: retained, streams_per_key: 1,
@@ -24,85 +28,165 @@ test('only same-model shared-address or same-owner peers are nominated, once per
   expect(candidatePairs(large,1)).not.toEqual(candidatePairs(large,0));
 });
 
-test('independent pairs need three completed low ratios; failures never become zero',()=>{
- let now=0;const scheduler=new PairChecks(()=>now);
- const pairs=candidatePairs(['a','b','c','d'].map((hotkey,i)=>({hotkey,model:'m',peer:i<2?'first':'second'})));
- for(let i=0;i<3;i++){
-  const a=scheduler.select(pairs)!;expect(a.keys).toEqual(['a','b']);
-  expect(scheduler.record(a,measurement(a.keys,0.55,[0.55,0.55]))).toBe(i===2?'capacity_review':'measured');
-  const b=scheduler.select(pairs)!;expect(b.keys).toEqual(['c','d']);
-  expect(scheduler.record(b,measurement(b.keys,null,null))).toBe('inconclusive');
-  expect(scheduler.select(pairs)).toBeUndefined();now+=1800_000;
- }
- now+=86400_000;expect(scheduler.record(scheduler.select(pairs)!,measurement(pairs[0].keys,0.50,[0.50,0.50]))).toBe('measured');
+const HOUR = 3_600_000;
+const slots = (keys=['a','b']): CapacitySlot[] => keys.map(hotkey=>({hotkey,model:'m',peer:'shared',owner:'owner',slots:2,gpu:'example'}));
+
+test('clean schedules survive restart, rotate endpoints across models, and become due again', () => {
+  let time = 0;
+  const dir = mkdtempSync(join(tmpdir(),'capacity-schedule-'));
+  const file = join(dir,'schedule.sqlite');
+  const open = () => new PairChecks(()=>time, new Database(file,{create:true}));
+  let checks = open();
+  try {
+    const p = checks.next(slots(),'m')!;
+    expect(p.schedule_reason).toBe('new_pair');
+    checks.record(p,measurement(p.keys,0.9,[0.9,0.9]));
+    checks.db.close(); checks = open();
+    const others = slots(['b','c']).map(s=>({...s,model:'other'}));
+    time = HOUR;
+    expect(checks.next([...slots(),...others],'m')).toBeUndefined();
+    time = 6*HOUR;
+    expect(checks.next([...slots(),...others],'m')?.model).toBe('other');
+    time = 71*HOUR;
+    expect(checks.next(slots(),'m')).toBeUndefined();
+    time = 72*HOUR;
+    expect(checks.next(slots(),'m')?.schedule_reason).toBe('periodic');
+    expect(JSON.stringify(checks.db.query('SELECT * FROM capacity_pairs').all())).not.toContain('shared');
+  } finally { checks.db.close(); rmSync(dir,{force:true,recursive:true}); }
 });
 
-test('one constrained endpoint and inconclusive rounds break the review streak',()=>{
- let now=0; const scheduler=new PairChecks(()=>now);
- const pairs=candidatePairs(['a','b'].map(hotkey=>({hotkey,model:'m',peer:'shared'})));
- const record=(retained:number[]|null)=>{
-   const pair=scheduler.select(pairs)!; now+=1800_000;
-   return scheduler.record(pair,measurement(pair.keys,0.55,retained));
- };
- expect(record([0.50,0.53])).toBe('measured');
- expect(record([0.50,0.53])).toBe('measured');
- expect(record([0.46,0.99])).toBe('unconfirmed_pair_contention');
- expect(record([0.50,0.53])).toBe('measured');
- expect(record(null)).toBe('inconclusive');
- for(const expected of ['measured','measured','capacity_review'])
-   expect(record([0.50,0.53])).toBe(expected);
-});
-
-test('all unordered pairs of idle routes are equally likely; a hotkey cannot be paired with itself', () => {
-  const keys = ['a', 'b', 'c', 'd', 'b'], counts = new Map<string, number>();
-  for (let first = 0; first < 4; first++) for (let next = 0; next < 3; next++) {
-    const choices = [first, next];
-    const pair = sampleInferencePair('m', keys, bound => {
-      const draw = choices.shift()!;
-      expect(draw).toBeLessThan(bound);
-      return draw;
-    })!;
-    expect(pair.eligibleRoutes).toBe(4);
-    expect(new Set(pair.keys).size).toBe(2);
-    const key = pair.keys.sort().join('');
-    counts.set(key, (counts.get(key) ?? 0) + 1);
+test('IP, coldkey, GPU and slot changes requeue a clean pair even when the kind of match stays the same', () => {
+  for (const changed of [{peer:'other-net'},{owner:'new-owner'},{gpu:'changed'},{slots:3}]) {
+    let time = 0;
+    const checks = new PairChecks(()=>time);
+    const p = checks.next(slots())!;
+    checks.record(p,measurement(p.keys,0.9,[0.9,0.9]));
+    const replacement = slots().map(s=>({...s,...changed}));
+    time = HOUR/4;
+    expect(checks.next(replacement)).toBeUndefined();
+    time = HOUR/2;
+    expect(checks.next(replacement)?.schedule_reason).toBe('setup_changed');
+    checks.db.close();
   }
-  expect([...counts.keys()].sort()).toEqual(['ab', 'ac', 'ad', 'bc', 'bd', 'cd']);
-  expect([...counts.values()]).toEqual([2, 2, 2, 2, 2, 2]);
-  expect(sampleInferencePair('m', ['a', 'a'])).toBeUndefined();
 });
 
-test('address nominations alternate with uniform observations and missing nominations leave room for a sample', () => {
-  let now = 0, nominations = 0;
-  const checks = new PairChecks(() => now);
-  const due = () => { nominations++; return candidatePairs(['a', 'b'].map(hotkey => ({model:'m', peer:'nat', hotkey}))); };
-  const sample = () => sampleInferencePair('model-on-gateway', ['x', 'y'], () => 0);
-  expect(checks.next(due, sample)).toMatchObject({ mode:'automatic_pair', keys:['a', 'b'] });
-  expect(checks.next(due, sample)).toMatchObject({ mode:'sampled_inference_pair', reason:'uniform_idle_routes', keys:['x', 'y'] });
-  expect(nominations).toBe(1);
-  expect(checks.next(due, sample)).toMatchObject({ mode:'sampled_inference_pair', reason:'no_due_nomination', model:'model-on-gateway' });
-  expect(checks.record(sample()!, measurement(['x','y'], 0.1, [0.1, 0.1]))).toBe('inconclusive');
-  now += 1800_000;
-  expect(checks.next(due, sample)?.mode).toBe('automatic_pair');
-  now += 1800_000;
-  expect(checks.next(due, () => undefined)?.mode).toBe('automatic_pair');
-  expect(checks.next(due)).toBeUndefined();
+test('losing both links, reverting a detected change, or replacing an eligible hotkey gets a fresh test', () => {
+  let time = 0;
+  const checks = new PairChecks(()=>time);
+  const p = checks.next(slots())!;
+  checks.record(p,measurement(p.keys,0.5,[0.5,0.5]));
+  const changed = slots().map(s=>({...s,owner:s.hotkey,peer:s.hotkey}));
+  time = HOUR/2;
+  const historical = checks.next(changed)!;
+  expect(historical).toMatchObject({match:'previous_nomination',schedule_reason:'setup_changed'});
+  expect(checks.record(historical,measurement(p.keys,0.5,[0.5,0.5]))).toBe('measured');
+  time += HOUR/4;
+  expect(checks.next(slots())).toBeUndefined();
+  time += HOUR/4;
+  expect(checks.next(changed)?.schedule_reason).toBe('setup_changed');
+  time += 6*HOUR;
+  expect(checks.next(slots(['a','new']))).toMatchObject({keys:['a','new'],schedule_reason:'new_pair'});
 });
 
-test('changing solo baselines defer review and a stable episode generates one alert', () => {
-  let clock = 0;
-  const checks = new PairChecks(() => clock);
-  const pairs = candidatePairs(['a','b'].map(hotkey=>({model:'m',hotkey,peer:'nat'})));
-  const record = (speed:number) => {
-    const pair = checks.select(pairs)!;
-    clock += 1800_000;
-    return checks.record(pair, measurement(pair.keys,0.55,[0.55,0.55],speed));
+test('interrupted comparisons back off and one slow endpoint cannot generate a referral', () => {
+  let time = 0;
+  const checks = new PairChecks(()=>time);
+  const p = checks.next(slots())!;
+  checks.record(p,measurement(p.keys,0.5,[0.5,0.5]));
+  time += HOUR/2;
+  expect(checks.next(slots())?.schedule_reason).toBe('confirmation');
+  expect(checks.record(p,measurement(p.keys,null,null))).toBe('inconclusive');
+  time += HOUR;
+  expect(checks.next(slots(),'m')).toBeUndefined();
+  time += 5*HOUR;
+  expect(checks.next(slots())?.schedule_reason).toBe('retry');
+  expect(checks.record(p,measurement(p.keys,0.6,[0.5,0.99]))).toBe('unconfirmed_pair_contention');
+  time += HOUR;
+  expect(checks.next(slots(),'m')).toBeUndefined();
+});
+
+test('confirmation evidence and the reported episode survive restart and a failed enqueue', () => {
+  let time=0, alerts=0;
+  const dir=mkdtempSync(join(tmpdir(),'capacity-episode-'));
+  const open=()=>new PairChecks(()=>time,new Database(join(dir,'schedule.sqlite'),{create:true}));
+  let checks=open();
+  try {
+    const measure=() => {
+      const p=checks.next(slots())!;
+      return checks.record(p,measurement(p.keys,0.55,[0.55,0.55]), rounds=>{
+        expect(rounds).toHaveLength(3);
+        alerts++;
+      });
+    };
+    expect(measure()).toBe('measured');
+    checks.db.close(); checks=open(); time+=HOUR/2;
+    expect(measure()).toBe('measured');
+    time+=HOUR/2;
+    const p=checks.next(slots())!;
+    expect(()=>checks.record(p,measurement(p.keys,0.55,[0.55,0.55]),()=>{throw Error('disk');})).toThrow('disk');
+    expect(checks.record(p,measurement(p.keys,0.55,[0.55,0.55]),()=>{alerts++;})).toBe('capacity_review');
+    checks.db.close(); checks=open(); time+=72*HOUR;
+    expect(measure()).toBe('already_in_review');
+    expect(alerts).toBe(1);
+  } finally {checks.db.close();rmSync(dir,{force:true,recursive:true});}
+});
+
+test('unstable solo baselines pause follow-ups; a new configuration requires three comparable measurements', () => {
+  let time=0;
+  const checks=new PairChecks(()=>time);
+  const measure=(s:CapacitySlot[], rate:number) => {
+    const p=checks.next(s)!;
+    return checks.record(p,measurement(p.keys,0.55,[0.55,0.55],rate));
   };
-  expect(record(200)).toBe('measured');
-  expect(record(100)).toBe('measured');
-  expect(record(100)).toBe('unstable_solo_baseline');
-  expect(record(110)).toBe('capacity_review');
-  expect(checks.evidence(pairs[0])).toHaveLength(3);
-  checks.markReported(pairs[0]);
-  expect(record(100)).toBe('already_in_review');
+  const before=slots(), after=slots().map(s=>({...s,peer:'changed'}));
+  expect(measure(before,100)).toBe('measured'); time+=HOUR/2;
+  expect(measure(before,100)).toBe('measured'); time+=HOUR/2;
+  expect(measure(after,200)).toBe('measured'); time+=HOUR/2;
+  expect(measure(after,100)).toBe('measured'); time+=HOUR/2;
+  expect(measure(after,100)).toBe('unstable_solo_baseline'); time+=6*HOUR;
+  expect(measure(after,110)).toBe('capacity_review');
+});
+
+test('random observations rotate among rested endpoints and cannot bypass pair cooldowns', () => {
+  let time=0;
+  const checks=new PairChecks(()=>time);
+  const independent=slots(['a','b','c','d']).map(s=>({...s,peer:s.hotkey,owner:s.hotkey}));
+  const a=checks.next(independent,'m')!;
+  const b=checks.next(independent,'m')!;
+  expect(a.mode).toBe('sampled_inference_pair');
+  expect(new Set([...a.keys,...b.keys]).size).toBe(4);
+  time=6*HOUR;
+  expect(checks.next(independent.filter(s=>a.keys.includes(s.hotkey)),'m')).toBeUndefined();
+  time=72*HOUR;
+  expect(checks.next(independent,'m')?.mode).toBe('sampled_inference_pair');
+});
+
+test('the scheduler re-reads registry owners and skips unavailable keys and departed sessions',async () => {
+  let reads=0;
+  const result=await registeredCapacitySlots(()=>++reads===1 ? slots(['a','b','c']) : slots(['a','b','d']),
+    async key => key==='b' ? false : {owner:'current-chain-owner'});
+  expect(result).toEqual([{...slots(['a'])[0],owner:'current-chain-owner'}]);
+});
+
+test('a previously unrelated random pair needs three qualifying rounds before it can alert', () => {
+  let time=0, alerts=0;
+  const checks=new PairChecks(()=>time);
+  const different=slots().map(s=>({...s,peer:s.hotkey,owner:s.hotkey}));
+  for (const expected of ['rotating_sample','previous_nomination','previous_nomination'] as const) {
+    const p=checks.next(different,'m')!;
+    expect(p.match).toBe(expected);
+    checks.record(p,measurement(p.keys,0.55,[0.55,0.55]),()=>{alerts++;});
+    time+=HOUR/2;
+  }
+  expect(alerts).toBe(1);
+  expect(checks.next(different,'m')).toBeUndefined();
+});
+
+test('routine probes choose an untested operator before more hotkeys on the same network', () => {
+  const checks=new PairChecks(()=>0);
+  const a=slots(['a','b','c','d']);
+  const z=slots(['y','z']).map(s=>({...s,owner:'other',peer:'other'}));
+  const picked=checks.next([...a,...z])!;
+  expect(picked.keys).toEqual(['a','b']);
+  expect(checks.next([...a,...z])?.keys).toEqual(['y','z']);
 });

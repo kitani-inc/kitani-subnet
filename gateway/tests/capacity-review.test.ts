@@ -1,4 +1,5 @@
 import { expect, test } from 'bun:test';
+import { Database } from 'bun:sqlite';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -10,8 +11,9 @@ test('a real comparison reaches the private outbox, survives restart, and retrie
   const dir = mkdtempSync(join(tmpdir(), 'capacity-review-test-'));
   const url = 'https://discord.com/api/webhooks/123/synthetic';
   const pair: PairCandidate = {keys:['a','b'], model:'m', match:'same_owner'};
-  let now = 0;
-  const checks = new PairChecks(() => now);
+  let now = 0, id = '';
+  const dbFile = join(dir,'capacity-reviews.sqlite');
+  const checks = new PairChecks(() => now,new Database(dbFile,{create:true}));
   const ids: string[] = [];
   const post = async (url: URL | RequestInfo, options?: RequestInit) => {
     expect(String(url)).toBe('https://discord.com/api/webhooks/123/synthetic?wait=true');
@@ -25,28 +27,28 @@ test('a real comparison reaches the private outbox, survives restart, and retrie
     ids.push(evidence.id);
     return new Response(null, {status:ids.length === 1 ? 429 : 200, headers:{'retry-after':'1'}});
   };
-  let queue = new CapacityReviewQueue(url, dir, post as typeof fetch);
+  let queue = new CapacityReviewQueue(url, checks.db, post as typeof fetch);
   try {
     for (let i = 0; i < 3; i++) {
-      checks.select([pair]);
+      checks.next(pair.keys.map(hotkey=>({hotkey, model:'m',peer:hotkey,owner:'test-owner'})));
       const clock = [0,100,100,200,200,400];
       let n=0;
       const timed = await compareCapacity(pair.keys,1,()=>true,async () => ({
         completed:true,tokens:10,first_content_ms:5,elapsed_ms:++n > 2 ? 200 : 100,
       }),false,()=>clock.shift()!);
       const outcome = checks.record(pair, {...timed, observed_at:new Date(now).toISOString(), match:pair.match,
-        endpoints:pair.keys.map(hotkey=>({hotkey,owner:'test-owner',reported_gpu:null}))});
+        endpoints:pair.keys.map(hotkey=>({hotkey,owner:'test-owner',reported_gpu:null}))},rounds => { id = queue.enqueue(pair,rounds); });
       expect(outcome).toBe(i === 2 ? 'capacity_review' : 'measured');
       now += 1800_000;
     }
     expect(() => queue.enqueue(pair,[])).toThrow();
-    const id = queue.enqueue(pair,checks.evidence(pair));
+    expect(id).not.toBe('');
     await queue.flush();
     queue.close();
     queue = new CapacityReviewQueue(url,dir,post as typeof fetch);
     await queue.flush();
     expect(ids).toEqual([id]);
-    const db = new (await import('bun:sqlite')).Database(join(dir,'capacity-reviews.sqlite'));
+    const db = new Database(join(dir,'capacity-reviews.sqlite'));
     db.run('UPDATE pending SET retry_at=0');
     db.close();
     await queue.flush();
@@ -54,6 +56,7 @@ test('a real comparison reaches the private outbox, survives restart, and retrie
     expect(ids).toEqual([id,id]);
   } finally {
     queue.close();
+    checks.db.close();
     rmSync(dir,{recursive:true,force:true});
   }
 });

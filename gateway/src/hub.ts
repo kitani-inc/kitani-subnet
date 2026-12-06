@@ -1,5 +1,5 @@
 import { CAPACITY_PILOT_VERSION, type GpuWorkPilot } from './gpu-work-pilot';
-import { candidatePairs } from './pair-checks';
+import type { CapacitySlot } from './pair-checks';
 import { RouteHealth, generatedDelta, decodeRate, median } from './route-health';
 import type { OpenDevicePilot } from './open-device-pilot';
 import { RECOMMENDED_MINER_VERSION, Challenges, verifyHello, type Hello, type Tier } from './identity';
@@ -502,27 +502,17 @@ export class Hub {
     };
   }
 
-  idlePairCandidates() {
-    const slots=[];
+  idleCapacitySlots(): CapacitySlot[] {
+    const slots: CapacitySlot[] = [];
     for (const s of this.byHotkey.values()) {
       if (s.tier !== 'open' || s.state !== 'serving' || s.draining || s.hello?.version !== CAPACITY_PILOT_VERSION ||
           [...s.models.values()].some(slot => slot.holding || slot.active > 0)) continue;
       for (const [model, slot] of s.models) {
         if (slot.verified && slot.max >= 2)
-          slots.push({peer: s.ip, owner: s.owner, model, hotkey: s.hello.hotkey});
+          slots.push({peer:s.ip, owner:s.owner, model, hotkey:s.hello.hotkey, gpu:s.hello.gpu_class, slots:slot.max});
       }
     }
-    return candidatePairs(slots);
-  }
-
-  idleCapacityRoutes(model: string): string[] {
-    const keys: string[] = [];
-    for (const [key, session] of this.byHotkey) {
-      const slot = session.models.get(model);
-      if (session.state === 'serving' && session.tier === 'open' && !session.draining &&
-          session.hello?.version === CAPACITY_PILOT_VERSION && slot?.verified && slot.max >= 2 && [...session.models.values()].every(m => !m.holding && !m.active)) keys.push(key);
-    }
-    return keys;
+    return slots;
   }
 
   miners() {

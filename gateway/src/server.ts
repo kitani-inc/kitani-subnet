@@ -3,7 +3,8 @@ import { existsSync, readFileSync } from 'node:fs';
 import { CAPACITY_PILOT_VERSION, configureGpuWork, GpuWorkPilot } from './gpu-work-pilot';
 import { gpuShadowReporter } from './gpu-work-shadow';
 import { CapacityReviewQueue } from './capacity-review';
-import { PairChecks, sampleInferencePair } from './pair-checks';
+import { Database } from 'bun:sqlite';
+import { PairChecks, registeredCapacitySlots } from './pair-checks';
 import { compareCapacity } from './capacity-canary';
 import { OpenDevicePilot } from './open-device-pilot';
 import { deviceClaimer } from './device-claims';
@@ -55,8 +56,8 @@ const registryDisabled = process.env.KITANI_SUBNET_REGISTRY === 'off' && !config
 const registry = registryDisabled
   ? async () => true
   // kitani-registry (validator package) keeps a synced metagraph; a miner must hold a UID on our netuid.
-  : async (hotkey: string) => {
-      try { const r = await fetch(`${registryUrl}/v1/registered/${hotkey}`, { signal: AbortSignal.timeout(5000) });
+  : async (hotkey: string, signal = AbortSignal.timeout(5000)) => {
+      try { const r = await fetch(`${registryUrl}/v1/registered/${hotkey}`, {signal});
         if (!r.ok) return false;
         const registration = await r.json() as {registered?: boolean; owner?: string};
         if (registration.registered !== true) return false;
@@ -158,13 +159,19 @@ if (probeKeys.length || automaticPairs) {
   const volunteerModel = process.env.KITANI_CAPACITY_CANARY_MODEL;
   if (probeKeys.length && (!volunteerModel || !fingerprints.has(volunteerModel) || probeKeys.length > 5 ||
       new Set(probeKeys).size !== probeKeys.length)) throw new Error('Invalid volunteer capacity canary configuration');
-  const pairChecks = new PairChecks();
+  let pairChecks: PairChecks | undefined;
   let reviews: CapacityReviewQueue | undefined;
+  let webhookExpected = false;
   try {
+    if (automaticPairs) {
+      pairChecks = new PairChecks(Date.now, new Database('/var/lib/kitani-capacity/capacity-reviews.sqlite', {create:true}));
+      console.info(JSON.stringify({event:'capacity_schedule_ready'}));
+    }
     const file = '/run/kitani-capacity/webhook';
-    const webhook = process.env.KITANI_CAPACITY_REVIEW_WEBHOOK || (existsSync(file) && readFileSync(file, 'utf8').trim());
-    if (webhook) {
-      reviews = new CapacityReviewQueue(webhook, '/var/lib/kitani-capacity');
+    webhookExpected = !!process.env.KITANI_CAPACITY_REVIEW_WEBHOOK || existsSync(file);
+    const webhook = process.env.KITANI_CAPACITY_REVIEW_WEBHOOK || (webhookExpected && readFileSync(file, 'utf8').trim());
+    if (webhook && pairChecks) {
+      reviews = new CapacityReviewQueue(webhook, pairChecks.db);
       console.info(JSON.stringify({event:'capacity_review_delivery_ready'}));
     }
   } catch { console.error('capacity_review_queue_unavailable'); }
@@ -179,12 +186,13 @@ if (probeKeys.length || automaticPairs) {
   const probeRound = async () => {
     if (stopping || probing) return;
     useVolunteers = !useVolunteers;
-    const pair = automaticPairs && (!probeKeys.length || !useVolunteers) ? pairChecks.next(
-      () => hub.idlePairCandidates(),
-      gpuWorkModel ? () => sampleInferencePair(gpuWorkModel, hub.idleCapacityRoutes(gpuWorkModel)) : undefined,
-    ) : undefined;
-    const keys = pair?.keys ?? probeKeys;
-    const model = pair?.model ?? volunteerModel;
+    const automatic = automaticPairs && (!probeKeys.length || !useVolunteers);
+    if (automatic && !pairChecks) return;
+    // Re-read chain ownership independently of the admission cache. Unavailable registry data skips a route.
+    const slots = automatic ? await registeredCapacitySlots(() => hub.idleCapacitySlots(), registry, registryDisabled) : [];
+    const pair = automatic ? pairChecks!.next(slots,gpuWorkModel) : undefined;
+    const keys = pair?.keys ?? (automatic ? [] : probeKeys);
+    const model = automatic ? pair?.model : volunteerModel;
     if (!keys.length || !model) {
       if (automaticPairs) console.info(JSON.stringify({event:'pair_check_idle',
         reason:gpuWorkModel ? 'no_due_nomination_or_two_idle_routes' : 'no_due_eligible_pair', model:gpuWorkModel}));
@@ -209,7 +217,7 @@ if (probeKeys.length || automaticPairs) {
       if (sampled) console.info(JSON.stringify({event:'pair_check_idle', model, mode:pair.mode, reason:'routes_no_longer_idle'}));
       return;
     }
-    if (pair?.mode === 'automatic_pair') console.info(JSON.stringify({event:'capacity_check_queued',model,match:pair.match,hotkeys:pair.keys}));
+    if (pair?.mode === 'automatic_pair') console.info(JSON.stringify({event:'capacity_check_queued',model,match:pair.match,schedule_reason:pair.schedule_reason,hotkeys:pair.keys}));
     probing = true;
     try {
       const comparison = await compareCapacity(keys, depth, ready, async hotkey => {
@@ -243,25 +251,25 @@ if (probeKeys.length || automaticPairs) {
       }, randomInt(2) === 0, performance.now.bind(performance), targets);
       if (!uncontended()) { comparison.ratio=null; comparison.retained_rates=null; comparison.status='interrupted'; }
       let outcome:string | undefined;
-      if (pair?.mode === 'automatic_pair') {
+      if (pair) {
         const evidence = {...comparison, observed_at:new Date().toISOString(), match:pair.match, endpoints:keys.map((hotkey,i)=>({
-          hotkey, owner:states[i]?.owner ?? null, reported_gpu:states[i]?.reportedGpu ?? null}))};
-        outcome = pairChecks.record(pair,evidence);
-        if (outcome === 'capacity_review') {
-          const rounds = pairChecks.evidence(pair);
+          hotkey, owner:slots.find(s => s.hotkey === hotkey && s.model === model)?.owner ?? null,
+          reported_gpu:states[i]?.reportedGpu ?? null}))};
+        let reportId: string | undefined;
+        outcome = pairChecks!.record(pair,evidence,rounds => {
+          if (webhookExpected && !reviews) throw Error('Capacity review delivery unavailable');
+          if (reviews) reportId = reviews.enqueue(pair,rounds);
           console.info(JSON.stringify({event:'capacity_review',model,hotkeys:keys,rounds}));
-          if (reviews) {
-            const id = reviews.enqueue(pair,rounds);
-            console.info(JSON.stringify({event:'capacity_review_enqueued',id}));
-            void reviews.flush().catch(()=>console.warn('capacity_review_queue_unavailable'));
-          }
-          pairChecks.markReported(pair);
+        });
+        if (reportId) {
+          console.info(JSON.stringify({event:'capacity_review_enqueued',id:reportId}));
+          void reviews!.flush().catch(()=>console.warn('capacity_review_queue_unavailable'));
         }
       }
       console.info(JSON.stringify({event:'capacity_canary', target_version:CAPACITY_PILOT_VERSION, model, targets, ...comparison, mode:pair?.mode ?? 'volunteer',
-        ...(pair ? {pair:pair.keys, selection_reason:pair.reason} : {}),
+        ...(pair ? {pair:pair.keys, selection_reason:pair.reason, schedule_reason:pair.schedule_reason} : {}),
         ...(pair?.mode === 'automatic_pair' ? {outcome,match:pair.match} : {}),
-        ...(pair?.mode === 'sampled_inference_pair' ? {outcome:comparison.status, scope:'selected_routes_this_gateway_model',
+        ...(pair?.mode === 'sampled_inference_pair' ? {outcome, scope:'selected_routes_this_gateway_model',
           idle_eligible_routes:pair.eligibleRoutes, tested:keys.length,
           tested_gpu_work_capable:sampledSessions.filter(s => s?.supportsGpuWork).length,
           tested_without_gpu_work_capability:sampledSessions.filter(s => s && !s.supportsGpuWork).length,
@@ -269,8 +277,9 @@ if (probeKeys.length || automaticPairs) {
     } catch { console.warn('Capacity canary unavailable'); }
     finally { probing = false; }
   };
-  if (automaticPairs) setTimeout(probeRound, 75_000);
-  setInterval(probeRound, 900_000);
+  const schedule = () => probeRound().catch(() => console.warn('capacity_schedule_unavailable'));
+  if (automaticPairs) setTimeout(schedule, 75_000);
+  setInterval(schedule, 900_000);
 }
 
 // Jitter so probes do not line up into a recognisable pattern.

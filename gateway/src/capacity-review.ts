@@ -7,17 +7,19 @@ import { CAPACITY_PILOT_VERSION } from './gpu-work-pilot';
 /** Private evidence only. No request bodies, IP addresses, identity documents or customer traffic. */
 export class CapacityReviewQueue {
   private db: Database;
+  private ownsDatabase: boolean;
   private sending = false;
   private timer: ReturnType<typeof setInterval>;
   private url: URL;
 
-  constructor(webhook:string, dir:string, private post:typeof fetch = fetch) {
+  constructor(webhook:string, store:string | Database, private post:typeof fetch = fetch) {
     try { this.url = new URL(webhook); } catch { throw Error('Invalid capacity review webhook configuration'); }
     if (this.url.origin !== 'https://discord.com' || this.url.username || this.url.password ||
         !/^\/api\/webhooks\/\d+\/[A-Za-z0-9_-]+$/.test(this.url.pathname) || this.url.search || this.url.hash)
       throw Error('Invalid capacity review webhook configuration');
     this.url.searchParams.set('wait','true');
-    this.db = new Database(join(dir,'capacity-reviews.sqlite'), {create:true});
+    this.ownsDatabase = typeof store === 'string';
+    this.db = typeof store === 'string' ? new Database(join(store,'capacity-reviews.sqlite'), {create:true}) : store;
     this.db.run('CREATE TABLE IF NOT EXISTS pending (id TEXT PRIMARY KEY, evidence TEXT NOT NULL, retry_at INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0)');
     this.timer = setInterval(()=>{void this.flush().catch(()=>console.warn('capacity_review_queue_unavailable'));},30_000);
     this.timer.unref();
@@ -69,5 +71,5 @@ export class CapacityReviewQueue {
     } finally { this.sending = false; }
   }
 
-  close() { clearInterval(this.timer); this.db.close(); }
+  close() { clearInterval(this.timer); if (this.ownsDatabase) this.db.close(); }
 }

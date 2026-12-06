@@ -6,7 +6,7 @@ import { ContextLimits } from '../src/context';
 import { Attestor } from '../src/attestation';
 import { GpuWorkPilot, type GpuRoundReport } from '../src/gpu-work-pilot';
 import { compareCapacity } from '../src/capacity-canary';
-import { PairChecks, sampleInferencePair } from '../src/pair-checks';
+import { candidatePairs, PairChecks } from '../src/pair-checks';
 import { OpenDevicePilot } from '../src/open-device-pilot';
 import { Hub, OPEN } from '../src/hub';
 import { Epochs } from '../src/scoring';
@@ -80,13 +80,12 @@ test('a sampled inference comparison measures two v0.2.5 connector-only routes a
     hub['byHotkey'].get(a.m.hotkey)!.ip = '192.0.2.1';
     hub['byHotkey'].get(b.m.hotkey)!.ip = '192.0.2.2';
     expect(hub.ownerOf(a.m.hotkey)).not.toBe(hub.ownerOf(b.m.hotkey));
-    expect(hub.idlePairCandidates()).toBeEmpty();
-    const selection = new PairChecks().next(() => hub.idlePairCandidates(),
-      () => sampleInferencePair(MODEL, hub.idleCapacityRoutes(MODEL)))!;
-    expect(selection).toMatchObject({mode:'sampled_inference_pair', reason:'no_due_nomination', eligibleRoutes:2});
+    expect(candidatePairs(hub.idleCapacitySlots())).toBeEmpty();
+    const selection = new PairChecks().next(hub.idleCapacitySlots(),MODEL)!;
+    expect(selection).toMatchObject({mode:'sampled_inference_pair', reason:'idle_route_rotation', eligibleRoutes:2});
     const before = await sql`SELECT COUNT(*)::int AS checks FROM subnet_checks`;
     const prompt = 'Return a synthetic test completion.', expected = toyGenerate('qwen-real', prompt, 6).map(p => p.token).join('');
-    const result = await compareCapacity(selection.keys, 1, () => hub.idleCapacityRoutes(MODEL).length === 2, async hotkey => {
+    const result = await compareCapacity(selection.keys, 1, () => hub.idleCapacitySlots().filter(s => s.model === MODEL).length === 2, async hotkey => {
       const start = performance.now();
       let text = '';
       const body = { model:MODEL, messages:[{role:'user',content:prompt}], max_tokens:6, stream:true };
@@ -116,7 +115,7 @@ test('same owner across addresses nominates only eligible v0.2.5 miners and unre
     await join_({...miner,slots:1});
     hub['byHotkey'].get(a.m.hotkey)!.ip = '192.0.2.1';
     hub['byHotkey'].get(b.m.hotkey)!.ip = '192.0.2.2';
-    const candidates = hub.idlePairCandidates();
+    const candidates = candidatePairs(hub.idleCapacitySlots());
     expect(candidates).toHaveLength(1);
     expect(candidates[0]).toMatchObject({model:MODEL,match:'same_owner'});
     expect([...candidates[0].keys]).toEqual([a.m.hotkey,b.m.hotkey].sort());
