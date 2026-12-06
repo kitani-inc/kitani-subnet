@@ -12,21 +12,19 @@ test('timed windows use visible tokens, exclude peer prefill and require recover
   expect(essayWindows(points,'x'.repeat(265),count,1100,1600,1610,2700).during).toBeNull();
 });
 
-test('offline, busy and legacy peers are skipped in both directions before dispatch',async () => {
-  for (const state of [{version:'0.2.2',active:0,peer:'shared'}, {version:'0.2.5',active:1,peer:'shared'}, {version:'0.2.5',active:0,peer:null}]) {
-    const hub = {auditPeer:() => state.peer,supportState:() => ({serving:true,tier:'open',version:state.version,
-      supportsServingProbe:true,models:[{id:'test/model',verified:true,max:2,active:state.active}]})} as unknown as Hub;
+test('skipped reservations return a reason for both directions without dispatch',async () => {
+  for (const reason of ['preemptible_probe_unavailable','routes_busy','offline_or_peer_group_changed']) {
+    const hub = {reserveEssayPair:() => reason} as unknown as Hub;
     const result = await runEssayPair(hub,{keys:['a','b'],model:'test/model'},count,()=>false);
     expect(result.forward.streams).toBe(0);
     expect(result.reverse.streams).toBe(0);
-    expect(result.forward.status).toBe(result.reverse.status);
+    expect([result.forward.status,result.reverse.status]).toEqual([reason,reason]);
   }
 });
 
 test('loss of the idle session interrupts the stream and yields no throughput verdict',async () => {
   let eligible = true;
-  const hub = {auditPeer:()=>'shared',supportState:()=>({serving:true,tier:'open',version:'0.2.5',supportsServingProbe:true,
-    models:[{id:'test/model',verified:true,max:2,active:eligible?0:1}]}),capacityObservation:()=>({uninterrupted:()=>eligible}),
+  const hub = {reserveEssayPair:() => () => true,capacityObservation:()=>({uninterrupted:()=>eligible}),
     async *serveCapacityProbe(_key:string,_body:unknown,signal:AbortSignal) {
       yield {choices:[{delta:{content:'Cats'}}]};
       eligible=false;
@@ -36,5 +34,46 @@ test('loss of the idle session interrupts the stream and yields no throughput ve
   } as unknown as Hub;
   const result = await runEssayPair(hub,{keys:['a','b'],model:'test/model'},count,()=>false);
   expect(result.forward).toMatchObject({status:'customer_or_route_interruption',streams:1});
-  expect(result.reverse).toMatchObject({status:'routes_busy',streams:0});
+  expect(result.reverse).toMatchObject({status:'customer_or_route_interruption',streams:0});
+});
+
+test('cancelling while existing work drains releases the reservation before either direction starts',async () => {
+  const operator = new AbortController();
+  let reserved: AbortSignal | undefined;
+  const hub = {
+    reserveEssayPair(_keys: string[], _model: string, audit: AbortController) {
+      reserved = audit.signal;
+      return () => false;
+    },
+  } as unknown as Hub;
+  const running = runEssayPair(hub,{keys:['a','b'],model:'test/model'},count,()=>false,operator.signal);
+  operator.abort();
+  expect(reserved?.aborted).toBe(true);
+  const result = await running;
+  for (const direction of [result.forward,result.reverse]) {
+    expect(direction).toMatchObject({status:'operator_cancelled',streams:0});
+  }
+});
+
+test('normal completion of both directions releases the reservation even when samples are too short',async () => {
+  let reservation: AbortSignal | undefined;
+  const targets: string[] = [];
+  const hub = {
+    reserveEssayPair(_keys: string[], _model: string, audit: AbortController) {
+      reservation = audit.signal;
+      return () => true;
+    },
+    capacityObservation: () => ({uninterrupted: () => true}),
+    async *serveCapacityProbe(key: string) {
+      expect(reservation?.aborted).toBe(false);
+      targets.push(key);
+      yield {choices:[{delta:{content:'Cats'},finish_reason:'stop'}]};
+    },
+  } as unknown as Hub;
+  const result = await runEssayPair(hub,{keys:['a','b'],model:'test/model'},count,()=>false);
+  expect(targets).toEqual(['a','b']);
+  expect(reservation?.aborted).toBe(true);
+  for (const direction of [result.forward,result.reverse]) {
+    expect(direction.status).toBe('insufficient_overlap_or_recovery');
+  }
 });

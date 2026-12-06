@@ -4,7 +4,7 @@ import {u8aToHex} from '@polkadot/util';
 import {GpuWorkPilot, configureGpuWork, summarizeGpuWork, type GpuRoundReport} from '../src/gpu-work-pilot';
 import {GPU_WORK_BATCH, GPU_WORK_MAX_PRODUCTS} from '../src/gpu-work';
 import {ready, verifyHello, helloMessage, type Hello} from '../src/identity';
-import {Hub} from '../src/hub';
+import {Hub,OPEN} from '../src/hub';
 
 function rig() {
   const reports: GpuRoundReport[] = [];
@@ -112,6 +112,50 @@ test('inference comparisons reserve a serving slot and use the priority marker o
   expect(paid.capacity_probe).toBeUndefined();
   await hub.message(modern.socket,JSON.stringify({type:'done',id:paid.id}));
   await first;
+});
+
+test('a capable older pair drains existing streams and resumes ordinary routing after its audit', async () => {
+  const {hub,session} = rig();
+  const a=session('a',false,0,'0.2.2'), b=session('b',false,0,'0.2.2');
+  session('alternative');
+  for (const peer of [a,b]) {
+    const s=hub['sessions'].get(peer.socket)!;
+    s.ip='shared';
+    s.hello!.serving_probe_v1=true;
+  }
+  const active=hub.serve('a',{model:'m'}), pending=active.next();
+  const original=a.frames.at(-1)!.id;
+  const audit=new AbortController();
+  const idle=hub.reserveEssayPair(['a','b'],'m',audit);
+  if (typeof idle==='string') throw Error(idle);
+  expect(idle()).toBe(false);
+  expect(hub.pick('m',OPEN,undefined,undefined,'cached-conversation')).toBe('alternative');
+  expect(a.frames.some(f=>f.type==='cancel')).toBe(false);
+  await hub.message(a.socket,JSON.stringify({type:'done',id:original}));
+  await pending;
+  expect(idle()).toBe(true);
+  const probe=hub.serveCapacityProbe('a',{model:'m'},audit.signal,audit.signal), result=probe.next();
+  const frame=a.frames.at(-1)!;
+  expect(frame.capacity_probe).toBe(true);
+  await hub.message(a.socket,JSON.stringify({type:'done',id:frame.id}));
+  await result;
+  audit.abort('finished');
+  expect(hub.pick('m',OPEN,undefined,new Set(['a']))).toBe('a');
+  expect(hub.pick('m',OPEN,undefined,new Set(['b']))).toBe('b');
+});
+
+test('held pair yields synchronously when it is the only allowed route; unsupported clients never acquire a hold', () => {
+  const {hub,session}=rig();
+  const a=session('a',false,0,'0.2.2'), b=session('b',false,0,'0.2.2');
+  for (const p of [a,b]) hub['sessions'].get(p.socket)!.ip='shared';
+  const audit=new AbortController();
+  expect(hub.reserveEssayPair(['a','b'],'m',audit)).toBe('preemptible_probe_unavailable');
+  for (const p of [a,b]) expect(hub['sessions'].get(p.socket)!.essayAudit).toBeUndefined();
+  for (const p of [a,b]) hub['sessions'].get(p.socket)!.hello!.serving_probe_v1=true;
+  expect(typeof hub.reserveEssayPair(['a','b'],'m',audit)).toBe('function');
+  expect(hub.pick('m',OPEN,undefined,new Set(['b']))).toBe('b');
+  expect(audit.signal.reason).toBe('customer_needs_route');
+  for (const p of [a,b]) expect(hub['sessions'].get(p.socket)!.essayAudit).toBeUndefined();
 });
 
 test('capability opt-in is signed and old transcripts remain compatible', async () => {

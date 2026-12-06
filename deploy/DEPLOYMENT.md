@@ -89,3 +89,11 @@ capacity, and yield to customer traffic. A busy or interrupted result is
 inconclusive. Test requests are limited to one per minute and share the
 automatic checker's concurrency limit. Results are returned to the operator
 and do not change review history or emissions.
+
+The `cat-essay` profile uses the signed `serving_probe_v1` capability from both
+miners. With a compatible pre-0.2.5 connector, the gateway pauses new assignments
+to both hotkeys and gives existing streams up to four seconds to finish. A busy
+pair returns to routing after that wait. Otherwise the hold spans both test
+directions and ends on completion, cancellation, disconnect, or the 55-second
+deadline. If a customer needs the pair as its last eligible route, the audit ends
+immediately. Stock 0.2.2 reports no probe capability and remains in rotation.
