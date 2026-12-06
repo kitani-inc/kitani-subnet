@@ -37,11 +37,7 @@ Run in the repository root with the connection string and actual login supplied 
 ```sh
 psql "$OWNER_DATABASE_URL" -X -v ON_ERROR_STOP=1 --single-transaction -f gateway/schema/105-rewards.sql
 psql "$OWNER_DATABASE_URL" -X -v ON_ERROR_STOP=1 -f deploy/reward-funding.sql
-psql "$OWNER_DATABASE_URL" -X -v ON_ERROR_STOP=1 -v gateway_role="$GATEWAY_DB_ROLE" <<'SQL'
-GRANT SELECT ON public.subnet_funding_events TO :"gateway_role";
-GRANT SELECT, INSERT ON public.subnet_reward_quotes, public.subnet_capacity_rounds,
-                        public.subnet_reward_accounts TO :"gateway_role";
-SQL
+psql "$OWNER_DATABASE_URL" -X -v ON_ERROR_STOP=1 -v gateway_role="$GATEWAY_DB_ROLE" -f deploy/grant-rewards.sql
 ```
 
 ### Monitor
@@ -60,6 +56,6 @@ SELECT epoch, payload::jsonb->>'scoring' AS scoring,
 FROM subnet_epochs ORDER BY epoch DESC LIMIT 6;
 ```
 
-The gateway pins an estimate in the ten minutes before each epoch using the last 24 hours of SN132 gross miner emissions in TAO and the Coinbase TAO/USD trade price. It checks quote freshness, the reported burn setting, and the fresh metagraph mapping of the configured owner hotkey to UID 0. Each signed result reconciles as capacity plus usage minus recovered refunds plus burn equals pool. The public check is `GET /v1/subnet/epochs/latest`.
+The gateway pins an estimate in the ten minutes before each epoch using the last 24 hours of SN132 gross miner emissions in TAO and the Coinbase TAO/USD trade price. It checks quote freshness, the reported burn setting, and the fresh metagraph mapping of the configured owner hotkey to UID 0. When the version rule applies, successful liveness checks below v0.2.5 reduce the attributable capacity and usage by half, prorated across all successful checks. Refund accounting uses the usage amount actually awarded. The withheld portion is included in burn and reported separately in `version_withheld_micro_usd`. Each signed result reconciles as capacity plus usage minus recovered refunds plus burn equals pool. The public check is `GET /v1/subnet/epochs/latest`.
 
-A missing quote or insufficient fleet evidence leaves that active epoch unsigned. The endpoint serves the last signed result if available. Watch epoch age as well as HTTP status. Validators keep their usual freshness checks and previously applied on-chain weights can persist. The next healthy close resumes automatically. It carries outstanding refund adjustments forward and only awards usage for its own window. In shadow mode a failed preview is labeled unavailable and the established scoring policy continues.
+Before the first capacity payout, a missing quote or insufficient fleet evidence keeps the established weights and version rule in effect for that epoch. The signed document reports the reason under `reward_preview.unavailable`. After the first capacity payout, a missing quote or insufficient evidence leaves that epoch unsigned. The endpoint serves the last signed result if available. Watch epoch age as well as HTTP status. Validators keep their usual freshness checks and previously applied on-chain weights can persist. The next healthy close resumes automatically. It carries outstanding refund adjustments forward and only awards usage for its own window. In shadow mode a failed preview is labeled unavailable and the established scoring policy continues.

@@ -20,6 +20,7 @@ import { ContextLimits } from './context';
 import { Attestor } from './attestation';
 import { Hub } from './hub';
 import { Epochs } from './scoring';
+import { verifyBurnDestination, versionPolicy } from './version-weights';
 import { loadFingerprints } from './verify';
 import { References } from './references';
 import { loadTokenizers } from './tokenizer';
@@ -66,6 +67,8 @@ if (rewards) {
   setInterval(update, 60_000).unref();
 }
 const epochs = new Epochs(sql, config.epochSigningKey, config.netuid, config.epochBlocks, config.ownerHotkey, Date.now, activation ? Number(activation) : Infinity, config.livenessSeconds, rewards);
+epochs.versionPolicy = versionPolicy(process.env.KITANI_MINER_VERSION_FROM_EPOCH, async () =>
+  verifyBurnDestination(config.ownerHotkey, config.netuid, await readOwnerSnapshot(registryUrl, config.netuid)));
 const registryDisabled = process.env.KITANI_SUBNET_REGISTRY === 'off' && !config.production;
 const registry = registryDisabled
   ? async () => true
@@ -100,7 +103,10 @@ const gpuWorkModel = configureGpuWork(process.env);
 if (gpuWorkModel && (!fingerprints.has(gpuWorkModel) || !config.openTier)) throw Error('GPU work pilot needs a supported open-tier model');
 const hub = new Hub({
   gpuWorkPilot: rewards ? new RewardCapacity(window => {
-    void storeCapacityWindow(sql, window, epochMs).catch(error => console.error('reward_capacity_store_failed', error.message));
+    void storeCapacityWindow(sql, window, epochMs)
+      .then(() => console.info(JSON.stringify({event: 'reward_capacity_window', eligible: window.eligible,
+        attempted: window.attempted, verified: Object.keys(window.rates).length, usable: window.usable})))
+      .catch(error => console.error('reward_capacity_store_failed', error.message));
   }) : gpuWorkModel ? new GpuWorkPilot(gpuWorkModel,
     gpuShadowReporter(sql, config.netuid, epochs.publicKey, () => epochs.current())) : undefined,
   openDevicePilot: (pilotKeys === null || pilotKeys.size > 0) ? new OpenDevicePilot(pilotKeys, () => zdrPolicy.approvedHotkeys(), async (nonce, evidence) => {
@@ -189,6 +195,15 @@ if (rewards) {
     }, delay).unref();
   };
   schedule();
+  // Collect this quarter once the initial reconnect and admission wave has settled.
+  const initialSlot = Math.floor(Date.now() / width);
+  setTimeout(async () => {
+    if (stopping || Math.floor(Date.now() / width) !== initialSlot) return;
+    try {
+      const [recorded] = await sql`SELECT 1 FROM subnet_capacity_rounds WHERE slot=${initialSlot}`;
+      if (!recorded && !stopping) hub.sampleGpuWork();
+    } catch { console.warn('reward_capacity_initial_sample_unavailable'); }
+  }, 90_000).unref();
 } else if (gpuWorkModel) {
   const sample = () => {
     if (stopping) return;

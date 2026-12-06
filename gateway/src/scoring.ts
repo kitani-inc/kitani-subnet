@@ -1,3 +1,4 @@
+import { countVersionSamples, MINIMUM_REWARD_VERSION, OUTDATED_FACTOR, versionAdjustment, type VersionPolicy, type VersionCounts } from './version-weights';
 import { rewardSettlement, type RewardMode } from './miner-rewards';
 import { isBlockedMiner } from './miner-bans';
 import { ApiError } from './lib/errors';
@@ -16,6 +17,7 @@ export function signingKey(seedHex: string) {
 
 export interface EpochResult {
   protocol: 'kitani-subnet/v1/epoch'; netuid: number; epoch: number;
+  version_policy?: { from_epoch: number; minimum: string; outdated_factor: number; burn_hotkey: string; burn_registry_block: number | null; withheld_weight: number; samples: Record<string, VersionCounts> };
   scoring?: 'legacy' | 'work_v2' | 'capacity_v3';
   rewards?: Awaited<ReturnType<typeof rewardSettlement>>['summary'];
   reward_preview?: Awaited<ReturnType<typeof rewardSettlement>> | {unavailable:string};
@@ -111,6 +113,7 @@ export function computeWeights(
 }
 
 export class Epochs {
+  versionPolicy?: VersionPolicy;
   private signer;
   constructor(private sql: SQL, seedHex: string, private netuid: number, private epochBlocks: number, private ownerHotkey: string,
     private now = () => Date.now(), private workFromEpoch = Infinity, private livenessSeconds = 300, private rewards?: RewardMode) { this.signer = signingKey(seedHex); }
@@ -161,7 +164,7 @@ export class Epochs {
     if (epoch >= this.current()) throw new Error('epoch_not_finished');
     const [existing] = await this.sql`SELECT payload,signature FROM subnet_epochs WHERE epoch=${epoch}`;
     if (existing) return { payload: existing.payload as string, signature: existing.signature as string };
-    const checks = await this.sql`SELECT hotkey,CASE WHEN detail LIKE 'admission:%' THEN 'admission' ELSE kind END AS kind,ok
+    const checks = await this.sql`SELECT hotkey,CASE WHEN detail LIKE 'admission:%' THEN 'admission' ELSE kind END AS kind,ok,CASE WHEN kind='liveness' THEN detail END AS detail
       FROM subnet_checks WHERE epoch=${epoch}`;
     // Paid USD per miner = api2's final charge for each job it served; unsettled or failed jobs count 0.
     // The customer is the billing account (every key of one user), or the key when it has no user.
@@ -182,15 +185,24 @@ export class Epochs {
       await tx`SELECT pg_advisory_xact_lock(132031, 0)`;
       const [winner] = await tx`SELECT payload,signature FROM subnet_epochs WHERE epoch=${epoch}`;
       if (winner) return {payload: String(winner.payload), signature: String(winner.signature)};
+      const policy = this.versionPolicy && epoch >= this.versionPolicy.from ? this.versionPolicy : undefined;
+      const samples = policy ? countVersionSamples(checks as any) : new Map<string, VersionCounts>();
       if (this.rewards) {
         const apply = epoch >= this.rewards.from;
         if (apply || this.rewards.shadow) {
-          const settle = (db: SQL) => rewardSettlement(db, epoch, this.epochBlocks * 12000, this.ownerHotkey, stats, apply);
+          const settle = (db: SQL) => rewardSettlement(db, epoch, this.epochBlocks * 12000, this.ownerHotkey, stats, apply, samples);
           if (apply) {
-            const payout = await settle(tx as unknown as SQL);
-            result.scoring = 'capacity_v3';
-            result.weights = payout.weights;
-            result.rewards = payout.summary;
+            try {
+              const payout = await tx.savepoint(sp => settle(sp as unknown as SQL));
+              result.scoring = 'capacity_v3';
+              result.weights = payout.weights;
+              result.rewards = payout.summary;
+            } catch (error) {
+              if (!(error instanceof Error) || !['reward_pool_quote_unavailable','reward_capacity_coverage_unavailable'].includes(error.message)) throw error;
+              const [previous] = await tx`SELECT 1 FROM subnet_epochs WHERE payload::jsonb->>'scoring'='capacity_v3' LIMIT 1`;
+              if (previous) throw error;
+              result.reward_preview = {unavailable: error.message};
+            }
           } else {
             try {
               result.reward_preview = await tx.savepoint(sp => settle(sp as unknown as SQL));
@@ -200,6 +212,19 @@ export class Epochs {
             }
           }
         }
+      }
+      if (policy) {
+        const adjustment = result.rewards
+          ? {weights: result.weights, withheld: result.rewards.version_withheld_micro_usd / result.rewards.pool_micro_usd}
+          : versionAdjustment(result.weights, samples, this.ownerHotkey);
+        let block: number | null = null;
+        if (adjustment.withheld || result.rewards) {
+          try { block = await policy.verifyBurn(); }
+          catch (cause) { throw new Error('version_burn_destination_unverified', { cause }); }
+        }
+        result.weights = adjustment.weights;
+        result.version_policy = { from_epoch: policy.from, minimum: MINIMUM_REWARD_VERSION, outdated_factor: OUTDATED_FACTOR,
+          burn_hotkey: this.ownerHotkey, burn_registry_block: block, withheld_weight: adjustment.withheld, samples: Object.fromEntries(samples) };
       }
       const payload = JSON.stringify(result);
       const signature = sign(null, Buffer.from(payload), this.signer.key).toString('hex');
@@ -226,8 +251,8 @@ export class Epochs {
       try {
         await this.close(closable);
       } catch (error) {
-        if (!(error instanceof Error) || !this.rewards || closable < this.rewards.from ||
-            !['reward_pool_quote_unavailable','reward_capacity_coverage_unavailable'].includes(error.message)) throw error;
+        if (!(error instanceof Error) || (error.message !== 'version_burn_destination_unverified' && (!this.rewards || closable < this.rewards.from ||
+            !['reward_pool_quote_unavailable','reward_capacity_coverage_unavailable'].includes(error.message)))) throw error;
         // Validators retain their last authentic signature and apply their own freshness checks.
         console.warn('reward_epoch_skipped', closable, error.message);
       }

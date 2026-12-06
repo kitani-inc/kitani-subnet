@@ -7,6 +7,7 @@ import type { OpenDevicePilot } from './open-device-pilot';
 import { RECOMMENDED_MINER_VERSION, Challenges, verifyHello, type Hello, type Tier } from './identity';
 import { confirmedAttestationFailure, type Attestor, type AttestationFrame, type Verdict } from './attestation';
 import { adoptPrimary, awaitingFirstHost, usableAsReference, minerRequest, chunkPositions, probeBody, realisticMaxTokens, scoreAny, nearPrimary, referenceCount, MAX_SEEDED_PER_GPU, gpuType, seededThresholds, MAX_SEEDED_PER_MODEL, type Fingerprint, type Position, type Score } from './verify';
+import { versionEvidence } from './version-weights';
 
 /** One log line per model test, so a failed admission can be diagnosed from the gateway side. */
 function logScore(when: string, hotkey: string, model: string, r: Score | { pass: false; reason: string }) {
@@ -348,7 +349,7 @@ export class Hub {
       for await (const _ of this.run(s, minerRequest({ model, messages: [{ role: 'user', content: prompt }] }, realisticMaxTokens(1)))) { ok = true; break; }
     } catch { ok = false; }
     if (s.draining) return;
-    await this.o.events.check(hotkey, 'liveness', ok, model);
+    await this.o.events.check(hotkey, 'liveness', ok, model, versionEvidence(s.hello?.version));
   }
 
   /** Attestation expires: the miner must reconnect and re-attest. */
@@ -589,6 +590,8 @@ export class Hub {
         s.tier === 'open' && !s.essayAudit && s.hello?.version === CAPACITY_PILOT_VERSION && s.models.get(pilot.model)?.verified))
       .map(s => ({hotkey: s.hello!.hotkey, socket: s.socket, supportsWork: s.hello!.gpu_work_v1 === true,
         declaredDevices: s.hello!.gpu_work_devices, idle: !s.essayAudit && [...s.models.values()].every(slot => !slot.holding && !slot.active)}));
+    if (fleet) console.info(JSON.stringify({event: 'reward_capacity_roster', eligible: candidates.length,
+      native: candidates.filter(c => c.supportsWork).length, idle_native: candidates.filter(c => c.supportsWork && c.idle).length}));
     pilot.start(candidates);
   }
 

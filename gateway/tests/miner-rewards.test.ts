@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, expect, test } from 'bun:test';
-import { allocateRewards, minerPoolQuote, rewardMode, storeCapacityWindow } from '../src/miner-rewards';
+import { allocateRewards, minerPoolQuote, rewardMode, rewardSettlement, storeCapacityWindow } from '../src/miner-rewards';
 import { Epochs } from '../src/scoring';
 import { initializeTestDatabase, testDatabase } from './db';
 
@@ -86,10 +86,14 @@ test('mixed credit, external receipt, refund, coverage, burn and duplicate close
   await sql`UPDATE jobs SET status='completed' WHERE id='req'`;
   const [r] = await sql`SELECT sum(delta)::text n FROM subnet_funding_events`;
   expect(r.n).toBe('6400000'); // $8 remaining face at 80% cash backing.
-  await expect(e.close(epoch)).rejects.toThrow('quote_unavailable');
+  const first = new Epochs(sql, '42'.repeat(32), 132, 360, 'owner', () => epoch*ms, 1, 300, {from:epoch-1,shadow:false});
+  const waiting = JSON.parse((await first.close(epoch-1)).payload);
+  expect(waiting.scoring).toBe('work_v2');
+  expect(waiting.reward_preview.unavailable).toBe('reward_pool_quote_unavailable');
+  await expect(rewardSettlement(sql, epoch, ms, 'owner', {}, false)).rejects.toThrow('quote_unavailable');
   for (const n of [epoch, epoch + 3])
     await sql`INSERT INTO subnet_reward_quotes VALUES(${n},100000000,${new Date(n * ms - 10000)},100,20)`;
-  await expect(e.close(epoch)).rejects.toThrow('coverage_unavailable');
+  await expect(rewardSettlement(sql, epoch, ms, 'owner', {}, false)).rejects.toThrow('coverage_unavailable');
   for (const n of [epoch - 1, epoch + 2])
     for (const quarter of [0, 1])
       await storeCapacityWindow(
@@ -103,16 +107,19 @@ test('mixed credit, external receipt, refund, coverage, burn and duplicate close
         },
         ms,
       );
+  await sql`UPDATE subnet_checks SET detail='miner_version=0.2.2' WHERE hotkey='miner' AND epoch=${epoch}`;
+  e.versionPolicy = {from:epoch,verifyBurn:async()=>123};
   const closed = await Promise.all([e.close(epoch), e.close(epoch)]);
   expect(closed[0]).toEqual(closed[1]);
   const p = JSON.parse(closed[0].payload);
   expect(p.scoring).toBe('capacity_v3');
   expect(p.rewards).toMatchObject({
-    usage_micro_usd: 4480000,
-    capacity_micro_usd: 75000000,
-    burn_micro_usd: 20520000,
+    usage_micro_usd: 2240000,
+    capacity_micro_usd: 62500000,
+    burn_micro_usd: 35260000,
+    version_withheld_micro_usd:14740000,
   });
-  expect(p.weights.find((w: any) => w.hotkey === 'miner').weight).toBeCloseTo(0.2948);
+  expect(p.weights.find((w: any) => w.hotkey === 'miner').weight).toBeCloseTo(0.1474);
   await sql`UPDATE deposits SET status='refunded',reversed_cents=800 WHERE id='first'`;
   await sql`UPDATE deposits SET status='refunded' WHERE id='first'`;
   const [f] = await sql`SELECT sum(delta)::text n,count(*)::int c FROM subnet_funding_events`;
@@ -133,7 +140,7 @@ test('mixed credit, external receipt, refund, coverage, burn and duplicate close
   });
   const resumed = await next.latest(0);
   expect(resumed.epoch).toBe(epoch + 3);
-  expect(JSON.parse(resumed.payload).rewards.recovered_micro_usd).toBe(4480000);
+  expect(JSON.parse(resumed.payload).rewards.recovered_micro_usd).toBe(2240000);
   expect(await sql`SELECT epoch FROM subnet_epochs WHERE epoch IN (${epoch + 1},${epoch + 2})`).toHaveLength(
     0,
   );
