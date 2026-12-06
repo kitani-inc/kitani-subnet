@@ -614,6 +614,18 @@ test('ZDR checks ownership, coldkey verification, blocks and per-hotkey consent 
   expect((await chat(msg, INTERNAL, 'open')).status).toBe(200);
 });
 
+test('ownership reconciliation preserves valid enabled siblings when another hotkey moves', async () => {
+  const { m: first } = await joinZdr(open);
+  const { m: sibling } = await joinZdr(open);
+  const { m: moved } = await joinZdr(open);
+  for (const miner of [first, sibling, moved]) await enableZdr(miner.hotkey, owner);
+  const owners = { [first.hotkey]: owner, [sibling.hotkey]: owner, [moved.hotkey]: nextOwner };
+  const policy = new DatabaseZdrPolicy(sql, async () => ({ owners, block: 100, synced_at: Date.now() / 1000 + 1 }));
+  expect(await policy.disableObsoleteBindings()).toBe(1);
+  expect(await policy.disableObsoleteBindings()).toBe(0);
+  expect(await policy.approvedHotkeys()).toEqual(new Set([first.hotkey, sibling.hotkey]));
+});
+
 test('a transferred key loses the old grant and its old socket cannot use a new grant', async () => {
   const { m } = await joinZdr(open);
   const owners = { [m.hotkey]: owner };

@@ -21,8 +21,8 @@ export async function readOwnerSnapshot(registryUrl: string, netuid: number): Pr
     !Array.isArray(owners) && !Array.isArray(uids) && Object.keys(owners).length > 0 &&
     Object.keys(owners).length === Object.keys(uids).length && new Set(Object.values(uids)).size === Object.keys(uids).length &&
     Object.entries(owners).every(([hot, cold]) => addressPattern.test(hot) && typeof cold === 'string' &&
-      addressPattern.test(cold) && Object.hasOwn(uids, hot) && Number.isSafeInteger(uids[hot]) && uids[hot] >= 0);
-  if (snapshot?.netuid !== netuid || !Number.isSafeInteger(snapshot.block) || snapshot.block < 0 ||
+      addressPattern.test(cold) && Object.hasOwn(uids, hot) && Number.isSafeInteger(uids[hot]) && uids[hot] >= 0 && uids[hot] <= 65535);
+  if (snapshot?.netuid !== netuid || !Number.isSafeInteger(snapshot.block) || snapshot.block <= 0 ||
       !Number.isFinite(snapshot.synced_at) || age < -1 || age >= 600 ||
       !ownersAreComplete) {
     throw new Error('Invalid or stale ZDR ownership snapshot');
@@ -36,14 +36,23 @@ export class DatabaseZdrPolicy implements ZdrPolicy {
 
   /** Disarm an old consent permanently once a newer metagraph observes a different owner or no registration. */
   async disableObsoleteBindings(): Promise<number> {
-    return this.clearMismatches(await this.ownerSnapshot());
+    const snapshot = await this.ownerSnapshot();
+    const rows = await this.sql<{ hotkey: string; coldkey: string }[]>`SELECT hotkey, coldkey
+      FROM subnet_zdr_providers WHERE enabled AND coldkey IS NOT NULL`;
+    return this.clearMismatches(snapshot, rows);
   }
 
-  private async clearMismatches(snapshot: OwnerSnapshot): Promise<number> {
+  private async clearMismatches(snapshot: OwnerSnapshot, rows: {hotkey: string; coldkey: string}[]): Promise<number> {
+    const obsolete = rows.filter(row => snapshot.owners[row.hotkey] !== row.coldkey);
+    if (!obsolete.length) return 0;
+    // Pair each observed hotkey with its previous owner. Compare both in SQL so a
+    // concurrent transfer or new consent cannot be overwritten by this observation.
+    const hotkeys = obsolete.map(row => row.hotkey).join(',');
+    const coldkeys = obsolete.map(row => row.coldkey).join(',');
     const changed = await this.sql`UPDATE subnet_zdr_providers p SET enabled = false, updated_at = now()
-      WHERE p.enabled AND p.coldkey IS NOT NULL AND p.updated_at <= to_timestamp(${snapshot.synced_at})
-        AND p.coldkey IS DISTINCT FROM (CAST(${JSON.stringify(snapshot.owners)} AS jsonb) ->> p.hotkey)
-      RETURNING p.hotkey`;
+      FROM unnest(string_to_array(${hotkeys}, ','),string_to_array(${coldkeys}, ',')) AS old(hotkey,coldkey)
+      WHERE p.hotkey=old.hotkey AND p.coldkey=old.coldkey AND p.enabled
+        AND p.updated_at <= to_timestamp(${snapshot.synced_at}) RETURNING p.hotkey`;
     return changed.length;
   }
 
@@ -53,9 +62,7 @@ export class DatabaseZdrPolicy implements ZdrPolicy {
         JOIN subnet_zdr_coldkeys c ON c.coldkey = p.coldkey
         WHERE p.enabled AND NOT p.operator_blocked AND c.status = 'verified'`;
     // Persist changes seen by a dispatch too: an owner switch may reverse before the next background tick.
-    if (disarmObsolete && rows.some(({ hotkey, coldkey }) => snapshot.owners[hotkey] !== coldkey)) {
-      await this.clearMismatches(snapshot);
-    }
+    if (disarmObsolete) await this.clearMismatches(snapshot, rows);
     return new Set(rows.filter(({ hotkey, coldkey }) => snapshot.owners[hotkey] === coldkey &&
       (!sessionOwner || sessionOwner(hotkey) === coldkey)).map(({ hotkey }) => String(hotkey)));
   }
