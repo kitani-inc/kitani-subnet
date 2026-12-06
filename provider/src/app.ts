@@ -69,18 +69,19 @@ const sniff = (b: Uint8Array) =>
   : b[0] === 0x25 && b[1] === 0x50 && b[2] === 0x44 && b[3] === 0x46 ? 'application/pdf' : null;
 
 /** Small per-IP limiter for writes. */
-class Limiter {
+export class Limiter {
   private hits = new Map<string, number[]>();
-  constructor(private max: number, private windowMs: number) {}
+  constructor(private max: number, private windowMs: number, private now = Date.now) {}
   take(ip: string) {
-    const t = Date.now(), list = (this.hits.get(ip) ?? []).filter(x => x > t - this.windowMs);
+    const t = this.now(), list = (this.hits.get(ip) ?? []).filter(x => x > t - this.windowMs);
     if (list.length >= this.max) return false;
-    list.push(t); this.hits.set(ip, list);
-    if (this.hits.size > 10_000) {
-      // Forget only addresses with no hit in the window: clearing everything would reset every limit at once.
+    if (!this.hits.has(ip) && this.hits.size >= 10_000) {
+      // Expire idle addresses without discarding active limits. At capacity, reject new
+      // addresses rather than allowing address churn to reset everybody's history.
       for (const [k, v] of this.hits) if (v[v.length - 1] <= t - this.windowMs) this.hits.delete(k);
-      if (this.hits.size > 10_000) this.hits.clear();
+      if (this.hits.size >= 10_000) return false;
     }
+    list.push(t); this.hits.set(ip, list);
     return true;
   }
 }

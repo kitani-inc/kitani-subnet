@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, beforeEach, expect, test } from 'bun:test';
+import { afterAll, beforeAll, beforeEach, expect, spyOn, test } from 'bun:test';
 import { createPublicKey, verify } from 'node:crypto';
 import { join } from 'node:path';
 import { testDatabase, initializeTestDatabase } from './db';
@@ -127,8 +127,8 @@ test('an unavailable GPU benchmark on a signed WebSocket preserves admission, tr
     const paid = await chat(msg, INTERNAL, 'open', 'gpu-shadow-test');
     expect(paid.status).toBe(200);
     await paid.text();
-    expect(await sql`SELECT count(*)::int AS jobs FROM subnet_served`).toMatchObject([{jobs:1}]);
-    expect(await sql`SELECT count(*)::int AS failures FROM subnet_checks WHERE NOT ok`).toMatchObject([{failures:0}]);
+    expect((await sql`SELECT count(*)::int AS jobs FROM subnet_served`)[0].jobs).toBe(1);
+    expect((await sql`SELECT count(*)::int AS failures FROM subnet_checks WHERE NOT ok`)[0].failures).toBe(0);
   } finally { delete hub['o'].gpuWorkPilot; }
 });
 
@@ -384,8 +384,11 @@ test('spot checks catch a miner that runs the real model only for known probes',
   deps.spot = new SpotChecker({ hub, fingerprints: (hub as any).o.fingerprints, rate: 1, knownAnswerRate: 0,
     store: { eligible: async () => true, record: (h, k, ok, mo, d) => epochs.record(h, k, ok, mo, d), credit: (h, mo) => epochs.credit(h, mo) },
     reference: async b => asChunks(b) });
-  // Send customer traffic until some of it lands on the cheater.
-  for (let i = 0; i < 6; i++) await (await chat({ ...msg, messages: [{ role: 'user', content: 'customer ' + i }] }, INTERNAL, 'open')).text();
+  // Exercise the cheating route deterministically; random routing can skip it entirely.
+  const pick = spyOn(hub, 'pick').mockReturnValue(cheater.hotkey);
+  try { await (await chat({ ...msg, messages: [{ role: 'user', content: 'customer 0' }] }, INTERNAL, 'open')).text(); }
+  finally { pick.mockRestore(); }
+  for (let i = 1; i < 6; i++) await (await chat({ ...msg, messages: [{ role: 'user', content: 'customer ' + i }] }, INTERNAL, 'open')).text();
   await Bun.sleep(300);
   const checks = await sql`SELECT hotkey,ok,detail FROM subnet_checks WHERE kind='spot'`;
   expect(checks.find((c: any) => c.hotkey === cheater.hotkey && c.ok === false)?.detail).toBe('reference_confirmed_mismatch');
