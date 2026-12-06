@@ -1,3 +1,4 @@
+import { isBlockedMiner } from './miner-bans';
 import { ApiError } from './lib/errors';
 import type { SQL } from 'bun';
 import { createPrivateKey, createPublicKey, sign } from 'node:crypto';
@@ -74,7 +75,9 @@ export function computeWeights(
   for (const s of served) stats[s.hotkey] ??= { uptime: 0, usd: 0, gated: false };
   // Missing checks (offline, draining, connected late) count as failed ones.
   for (const [h, [ok, n]] of live) stats[h].uptime = Math.min(1, ok / Math.max(n, expectedLiveness, 1));
-  for (const s of Object.values(stats)) if (s.uptime === 0) s.gated = true;
+  for (const [hotkey, stat] of Object.entries(stats)) {
+    if (stat.uptime === 0 || isBlockedMiner(hotkey)) stat.gated = true;
+  }
   // The customer limit is set over the miners that qualify: gated miners' traffic neither loosens nor tightens it.
   const customerOf = (s: { customer?: string }) => s.customer ?? '';
   const byCustomer = new Map<string, number>();

@@ -6,6 +6,8 @@ services:
     image: kitani-subnet-gateway:${TAG:-latest}
     restart: unless-stopped
     environment:
+      KITANI_BANNED_HOTKEYS: ${KITANI_BANNED_HOTKEYS:-}
+      KITANI_BANNED_COLDKEYS: ${KITANI_BANNED_COLDKEYS:-}
       KITANI_GPU_WORK_MODE: ${KITANI_GPU_WORK_MODE:-off}
       KITANI_GPU_WORK_MODEL: ${KITANI_GPU_WORK_MODEL:-}
       KITANI_AUTO_PAIR_CHECKS: ${KITANI_AUTO_PAIR_CHECKS:-0}

@@ -1,3 +1,4 @@
+import { isBlockedMiner } from './miner-bans';
 import { CAPACITY_PILOT_VERSION, type GpuWorkPilot } from './gpu-work-pilot';
 import type { CapacitySlot } from './pair-checks';
 import { RouteHealth, generatedDelta, decodeRate, median } from './route-health';
@@ -156,6 +157,7 @@ export class Hub {
     const registration = await this.o.isRegistered(hello.hotkey);
     if (!registration) return this.deny(s.socket, 'not_registered');
     if (typeof registration === 'object') s.owner = registration.owner;
+    if (isBlockedMiner(hello.hotkey, s.owner)) return this.deny(s.socket, 'miner_blocked');
     s.tier = hello.tier ?? 'private';
     if (s.tier === 'open' && !this.o.openTier) return this.deny(s.socket, 'open_tier_disabled');
     s.hello = hello;
