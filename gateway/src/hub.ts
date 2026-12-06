@@ -74,7 +74,7 @@ const MAX_QUEUED = 4 * 1024 * 1024, MAX_STREAM_BYTES = 32 * 1024 * 1024, STREAM_
 interface Session {
   socket: Socket; nonce: string; state: 'challenged' | 'attesting' | 'verifying' | 'serving' | 'closed';
   ip: string; tier: Tier; owner?: string;
-  draining?: boolean;
+  draining?: boolean; ordinaryStarts?: number;
   hello?: Hello; attestedAt?: number; verdict?: Verdict; servingSince?: number;
   models: Map<string, { max: number; active: number; verified: boolean; holding?: boolean; starts?: number; customerStarts?: number }>;
 }
@@ -489,13 +489,27 @@ export class Hub {
     pilot.start(candidates);
   }
 
+  /** Snapshot for one private capacity comparison. Also detects work which starts and finishes between phases. */
+  capacityObservation(hotkey: string) {
+    const session = this.byHotkey.get(hotkey);
+    if (!session) return;
+    const starts = session.ordinaryStarts;
+    return {
+      owner: session.owner ?? null,
+      reportedGpu: session.hello?.gpu_class || null,
+      uninterrupted: () => this.byHotkey.get(hotkey) === session && !session.draining &&
+        session.state === 'serving' && starts === session.ordinaryStarts,
+    };
+  }
+
   idlePairCandidates() {
     const slots=[];
     for (const s of this.byHotkey.values()) {
-      if (s.tier !== 'open' || s.state !== 'serving' || s.draining || !s.hello || !s.ip) continue;
-      for (const [model,m] of s.models) {
-        if (m.verified) slots.push({peer:s.ip, model, hotkey:s.hello.hotkey,
-          ready:s.hello.version === CAPACITY_PILOT_VERSION && !m.holding && m.active === 0 && m.max >= 3});
+      if (s.tier !== 'open' || s.state !== 'serving' || s.draining || s.hello?.version !== CAPACITY_PILOT_VERSION ||
+          [...s.models.values()].some(slot => slot.holding || slot.active > 0)) continue;
+      for (const [model, slot] of s.models) {
+        if (slot.verified && slot.max >= 2)
+          slots.push({peer: s.ip, owner: s.owner, model, hotkey: s.hello.hotkey});
       }
     }
     return candidatePairs(slots);
@@ -577,6 +591,7 @@ export class Hub {
     const st: Stream = { hotkey: s.hello!.hotkey, chunks: [], done: false, queued: 0, bytes: 0, count: 0, maxChunks, sizes: [] };
     const deadline = setTimeout(() => { if (!st.done) { st.done = true; st.error = 'stream_deadline'; cancel(); st.wake?.(); } }, STREAM_DEADLINE_MS);
     this.streams.set(id, st); slot.active++; slot.starts = (slot.starts ?? 0) + 1;
+    if (!capacityProbe) s.ordinaryStarts = (s.ordinaryStarts ?? 0) + 1;
     if (timing) slot.customerStarts = (slot.customerStarts ?? 0) + 1;
     const cancel = () => { try { s.socket.send(JSON.stringify({ type: 'cancel', id })); } catch {} };
     signal?.addEventListener('abort', () => { cancel(); st.done = true; st.error ??= 'cancelled'; st.wake?.(); }, { once: true });

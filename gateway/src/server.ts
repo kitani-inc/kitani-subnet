@@ -1,6 +1,8 @@
 import { randomBytes, randomInt } from 'node:crypto';
+import { existsSync, readFileSync } from 'node:fs';
 import { CAPACITY_PILOT_VERSION, configureGpuWork, GpuWorkPilot } from './gpu-work-pilot';
 import { gpuShadowReporter } from './gpu-work-shadow';
+import { CapacityReviewQueue } from './capacity-review';
 import { PairChecks, sampleInferencePair } from './pair-checks';
 import { compareCapacity } from './capacity-canary';
 import { OpenDevicePilot } from './open-device-pilot';
@@ -157,6 +159,15 @@ if (probeKeys.length || automaticPairs) {
   if (probeKeys.length && (!volunteerModel || !fingerprints.has(volunteerModel) || probeKeys.length > 5 ||
       new Set(probeKeys).size !== probeKeys.length)) throw new Error('Invalid volunteer capacity canary configuration');
   const pairChecks = new PairChecks();
+  let reviews: CapacityReviewQueue | undefined;
+  try {
+    const file = '/run/kitani-capacity/webhook';
+    const webhook = process.env.KITANI_CAPACITY_REVIEW_WEBHOOK || (existsSync(file) && readFileSync(file, 'utf8').trim());
+    if (webhook) {
+      reviews = new CapacityReviewQueue(webhook, '/var/lib/kitani-capacity');
+      console.info(JSON.stringify({event:'capacity_review_delivery_ready'}));
+    }
+  } catch { console.error('capacity_review_queue_unavailable'); }
   let useVolunteers = false;
   const firstMs = Number(process.env.KITANI_CAPACITY_CANARY_MAX_TTFT_MS);
   const perTokenMs = Number(process.env.KITANI_CAPACITY_CANARY_MAX_TPOT_MS);
@@ -184,22 +195,21 @@ if (probeKeys.length || automaticPairs) {
       return state?.version === CAPACITY_PILOT_VERSION && state.serving && !state.draining ? state.models.find(m => m.id === model) : undefined;
     };
     const sampled = pair?.mode === 'sampled_inference_pair';
-    const customerStarts = (key: string) => sampled ? hub.supportState(key)?.models.reduce((n,m) => n + m.customerStarts, 0)
-      : slotFor(key)?.customerStarts;
-    const starts = keys.map(customerStarts);
-    const uncontended = () => !pair || keys.every((key,i)=>customerStarts(key) === starts[i]);
+    const states = keys.map(key => hub.capacityObservation(key));
+    const uncontended = () => !pair || states.every(state => state?.uninterrupted());
     const depth = pair ? Math.min(2, ...keys.map(k => (slotFor(k)?.max ?? 0) - 1))
       : Math.min(1 + randomInt(2), ...keys.map(k => slotFor(k)?.max ?? 0));
     const sampledSessions = sampled ? keys.map(k => hub.supportState(k)) : [];
     const ready = () => !stopping && uncontended() && depth > 0 && keys.every(k => {
       const slot = slotFor(k);
       return slot?.verified && !slot.holding && slot.active === 0 && slot.max >= depth + (pair ? 1 : 0) &&
-        (!sampled || hub.supportState(k)?.models.every(m => m.active === 0 && !m.holding));
+        (!pair || hub.supportState(k)?.models.every(m => m.active === 0 && !m.holding));
     });
     if (!ready()) {
       if (sampled) console.info(JSON.stringify({event:'pair_check_idle', model, mode:pair.mode, reason:'routes_no_longer_idle'}));
       return;
     }
+    if (pair?.mode === 'automatic_pair') console.info(JSON.stringify({event:'capacity_check_queued',model,match:pair.match,hotkeys:pair.keys}));
     probing = true;
     try {
       const comparison = await compareCapacity(keys, depth, ready, async hotkey => {
@@ -232,9 +242,25 @@ if (probeKeys.length || automaticPairs) {
           first_content_ms:first, elapsed_ms:performance.now()-start};
       }, randomInt(2) === 0, performance.now.bind(performance), targets);
       if (!uncontended()) { comparison.ratio=null; comparison.retained_rates=null; comparison.status='interrupted'; }
+      let outcome:string | undefined;
+      if (pair?.mode === 'automatic_pair') {
+        const evidence = {...comparison, observed_at:new Date().toISOString(), match:pair.match, endpoints:keys.map((hotkey,i)=>({
+          hotkey, owner:states[i]?.owner ?? null, reported_gpu:states[i]?.reportedGpu ?? null}))};
+        outcome = pairChecks.record(pair,evidence);
+        if (outcome === 'capacity_review') {
+          const rounds = pairChecks.evidence(pair);
+          console.info(JSON.stringify({event:'capacity_review',model,hotkeys:keys,rounds}));
+          if (reviews) {
+            const id = reviews.enqueue(pair,rounds);
+            console.info(JSON.stringify({event:'capacity_review_enqueued',id}));
+            void reviews.flush().catch(()=>console.warn('capacity_review_queue_unavailable'));
+          }
+          pairChecks.markReported(pair);
+        }
+      }
       console.info(JSON.stringify({event:'capacity_canary', target_version:CAPACITY_PILOT_VERSION, model, targets, ...comparison, mode:pair?.mode ?? 'volunteer',
         ...(pair ? {pair:pair.keys, selection_reason:pair.reason} : {}),
-        ...(pair?.mode === 'automatic_pair' ? {outcome:pairChecks.record(pair,comparison.ratio,comparison.retained_rates)} : {}),
+        ...(pair?.mode === 'automatic_pair' ? {outcome,match:pair.match} : {}),
         ...(pair?.mode === 'sampled_inference_pair' ? {outcome:comparison.status, scope:'selected_routes_this_gateway_model',
           idle_eligible_routes:pair.eligibleRoutes, tested:keys.length,
           tested_gpu_work_capable:sampledSessions.filter(s => s?.supportsGpuWork).length,

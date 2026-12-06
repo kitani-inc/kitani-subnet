@@ -105,6 +105,29 @@ test('a sampled inference comparison measures two v0.2.5 connector-only routes a
   } finally { hub['o'].isRegistered = registration; }
 });
 
+test('same owner across addresses nominates only eligible v0.2.5 miners and unrelated work invalidates the baseline', async () => {
+  const registration = hub['o'].isRegistered;
+  try {
+    hub['o'].isRegistered = () => ({owner:'registered-owner'});
+    const miner = {seed:'qwen-real',tier:'open',slots:2,version:'0.2.5'};
+    const a = await join_(miner);
+    const b = await join_(miner);
+    await join_({...miner,version:'0.2.4'});
+    await join_({...miner,slots:1});
+    hub['byHotkey'].get(a.m.hotkey)!.ip = '192.0.2.1';
+    hub['byHotkey'].get(b.m.hotkey)!.ip = '192.0.2.2';
+    const candidates = hub.idlePairCandidates();
+    expect(candidates).toHaveLength(1);
+    expect(candidates[0]).toMatchObject({model:MODEL,match:'same_owner'});
+    expect([...candidates[0].keys]).toEqual([a.m.hotkey,b.m.hotkey].sort());
+    const observation = hub.capacityObservation(a.m.hotkey)!;
+    expect(observation.uninterrupted()).toBe(true);
+    for await (const _ of hub.serve(a.m.hotkey,msg)) { /* drain ordinary inference */ }
+    expect(observation.uninterrupted()).toBe(false);
+    expect(hub.supportState(a.m.hotkey)).not.toHaveProperty('reportedGpu');
+  } finally { hub['o'].isRegistered = registration; }
+});
+
 test('honest attested miner is admitted after the token-spread test', async () => {
   const { verdict } = await join_(honest);
   expect(verdict).toMatchObject({ type: 'admit', models: [MODEL] });

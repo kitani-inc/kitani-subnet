@@ -11,7 +11,7 @@ COPY package.json ./
 COPY src ./src
 COPY schema ./schema
 # Fingerprints hold the hidden probe prompts: mounted at runtime, never baked into the image.
-RUN mkdir -p /app/fingerprints /app/tokenizers && chown bun /app/fingerprints /app/tokenizers
+RUN mkdir -p /app/fingerprints /app/tokenizers /var/lib/kitani-capacity && chown bun /var/lib/kitani-capacity /app/fingerprints /app/tokenizers && chmod 700 /var/lib/kitani-capacity
 USER bun
 ENV NODE_ENV=production PORT=8090
 EXPOSE 8090
