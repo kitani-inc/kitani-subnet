@@ -17,6 +17,7 @@ interface TransitionInput {
   from: number;
   epochMs: number;
   readiness: ReadonlyMap<string, number>;
+  owners: ReadonlyMap<string, string>;
   stats: Record<string, { uptime: number; gated: boolean }>;
   windows: readonly RewardWindowRow[];
   owner: string;
@@ -46,7 +47,7 @@ function verifiedRates(row: RewardWindowRow, from: number): [string, number][] |
 }
 
 /** Absolute shares of the 75% pool in billionths. The caller burns all unearned shares. */
-export function transitionCapacity({ epoch, from, epochMs, readiness, stats, windows, owner }: TransitionInput) {
+export function transitionCapacity({ epoch, from, epochMs, readiness, owners, stats, windows, owner }: TransitionInput) {
   if (!owner || !Number.isSafeInteger(epoch) || !Number.isSafeInteger(from) || from <= 0 || epoch < from ||
       !Number.isSafeInteger(epochMs) || epochMs <= 0) throw Error('invalid_reward_transition');
 
@@ -56,8 +57,14 @@ export function transitionCapacity({ epoch, from, epochMs, readiness, stats, win
     readyTotal += share;
   }
   if (readyTotal > 1 + 1e-12) throw Error('invalid_readiness_total');
-  const eligible = Object.entries(stats).filter(([key, stat]) =>
-    key !== owner && !stat.gated && Number.isFinite(stat.uptime) && stat.uptime > 0 && stat.uptime <= 1);
+  const eligible = new Map<string, { coldkey: string; uptime: number }>();
+  const eligibleGroups = new Set<string>();
+  for (const [key, stat] of Object.entries(stats)) {
+    const coldkey = owners.get(key);
+    if (!coldkey || key === owner || stat.gated || !Number.isFinite(stat.uptime) || stat.uptime <= 0 || stat.uptime > 1) continue;
+    eligible.set(key, { coldkey, uptime: stat.uptime });
+    eligibleGroups.add(coldkey);
+  }
 
   // The database has a unique slot. If a caller supplies a conflicting duplicate,
   // discard that slot altogether rather than choosing a result based on input order.
@@ -73,6 +80,14 @@ export function transitionCapacity({ epoch, from, epochMs, readiness, stats, win
   for (const row of slots.values()) {
     const rates = row && verifiedRates(row, from);
     if (!rates) continue;
+    // An operator with ten hotkeys cannot provide the independent second participant
+    // that its one-hotkey benchmark would otherwise lack.
+    const participants = new Set<string>();
+    for (const [key] of rates) {
+      const miner = eligible.get(key);
+      if (miner) participants.add(miner.coldkey);
+    }
+    if (participants.size < 2) continue;
     measuredWindows++;
     for (const [key, rate] of rates) {
       const sample = samples.get(key) ?? { sum: 0, rounds: 0 };
@@ -83,8 +98,17 @@ export function transitionCapacity({ epoch, from, epochMs, readiness, stats, win
     }
   }
 
-  const measuredMiners = eligible.filter(([key]) => (samples.get(key)?.rounds ?? 0) >= 2).length;
-  const coverage = eligible.length ? measuredMiners / eligible.length : 0;
+  // Progress belongs to distinct bound owners. Splitting a responding hotkey while
+  // other owners have no samples cannot enlarge the measured budget for everybody.
+  let measuredMiners = 0;
+  const measuredOwners = new Set<string>();
+  for (const [key, miner] of eligible) {
+    if ((samples.get(key)?.rounds ?? 0) < 2) continue;
+    measuredMiners++;
+    measuredOwners.add(miner.coldkey);
+  }
+  const measuredGroups = measuredOwners.size;
+  const coverage = eligibleGroups.size ? measuredGroups / eligibleGroups.size : 0;
   const measuredFraction = Math.min(1, (epoch - from) * epochMs / WEEK_MS) * coverage;
   const scores = new Map<string, number>();
   for (const [key, stat] of eligible) {
@@ -97,5 +121,5 @@ export function transitionCapacity({ epoch, from, epochMs, readiness, stats, win
     const score = Math.floor(SCALE * share);
     if (score > 0) scores.set(key, score);
   }
-  return { scores, scale: SCALE, measuredFraction, measuredMiners, measuredWindows };
+  return { scores, scale: SCALE, measuredFraction, measuredMiners, measuredGroups, measuredWindows };
 }

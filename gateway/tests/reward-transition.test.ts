@@ -14,8 +14,9 @@ function round(epoch: number, quarter: number, rates: Record<string, number>, el
     usable, rates: usable ? rates : { format: 'joint-partial-v1', rates } };
 }
 function blend(epoch: number, readiness: Record<string, number>, windows: RewardWindowRow[],
-  stats = Object.fromEntries(Object.keys(readiness).map(key => [key, healthy]))) {
-  const result = transitionCapacity({ epoch, from, epochMs: day, readiness: new Map(Object.entries(readiness)), stats, windows, owner: 'owner' });
+  stats = Object.fromEntries(Object.keys(readiness).map(key => [key, healthy])),
+  owners = new Map(Object.keys(stats).map(key => [key, key + '-owner']))) {
+  const result = transitionCapacity({ epoch, from, epochMs: day, readiness: new Map(Object.entries(readiness)), owners, stats, windows, owner: 'owner' });
   expect([...result.scores.values()].every(n => Number.isSafeInteger(n) && n > 0)).toBe(true);
   expect([...result.scores.values()].reduce((a, b) => a + b, 0)).toBeLessThanOrEqual(result.scale);
   return result;
@@ -80,13 +81,37 @@ test('simultaneous splits and alternating aliases cannot multiply measured work 
   }
 });
 
-test('earning-epoch uptime and one-off or gated observations leave their own share unearned', () => {
-  const w = [round(earning, 0, { a: 2, gated: 3, x: 1 }), round(earning, 1, { a: 2, gated: 3, y: 1 })];
-  const stats = { a: { uptime: .5, gated: false }, gated: { uptime: 1, gated: true }, owner: healthy };
-  const result = blend(earning, { a: .25, gated: .25, owner: .25 }, w, stats);
+test('one owner splitting ten ways cannot increase its measured budget, even during partial coverage', () => {
+  for (const peerParticipates of [false, true]) {
+    const score = (n: number) => {
+      const aliases = Array.from({ length: n }, (_, i) => 'alias' + i);
+      const readiness = Object.fromEntries(aliases.map(key => [key, .25 / n]));
+      const owners = new Map(aliases.map(key => [key, 'one-coldkey']));
+      for (const key of ['peer', 'busy', 'offline-proof']) { owners.set(key, key); readiness[key] = .25; }
+      const rates = Object.fromEntries(aliases.map(key => [key, 10 / n]));
+      if (peerParticipates) rates.peer = 10;
+      const w = [0, 1].map(i => round(earning, i, rates, owners.size));
+      const result = blend(earning, readiness, w, undefined, owners);
+      return { ...result, share: aliases.reduce((sum, key) => sum + (result.scores.get(key) ?? 0), 0) };
+    };
+    const single = score(1), split = score(10);
+    expect(single.measuredFraction).toBe(peerParticipates ? .5 : 0);
+    expect(split.measuredGroups).toBe(single.measuredGroups);
+    expect(split.measuredFraction).toBe(single.measuredFraction);
+    expect(Math.abs(split.share - single.share)).toBeLessThanOrEqual(10);
+    expect(split.scores.get('busy')).toBe(single.scores.get('busy'));
+  }
+});
+
+test('earning-epoch uptime and one-off, unbound, or gated observations leave their own share unearned', () => {
+  const w = [round(earning, 0, { a: 2, b: 1, gated: 3, unbound: 2, x: 1 }), round(earning, 1, { a: 2, b: 1, gated: 3, unbound: 2, y: 1 })];
+  const stats = { a: { uptime: .5, gated: false }, b: healthy, unbound: healthy, gated: { uptime: 1, gated: true }, owner: healthy };
+  const owners = new Map([['a', 'first'], ['b', 'second'], ['gated', 'third']]);
+  const result = blend(earning, { a: .25, gated: .25, owner: .25 }, w, stats, owners);
   expect(result.measuredFraction).toBe(1);
-  expect([...result.scores.keys()]).toEqual(['a']);
-  expect(result.scores.get('a')! / result.scale).toBeCloseTo((4 / 12) * .5, 8);
+  expect(result.measuredGroups).toBe(2);
+  expect([...result.scores.keys()]).toEqual(['a', 'b']);
+  expect(result.scores.get('a')! / result.scale).toBeCloseTo((4 / 18) * .5, 8);
 });
 
 test('only an integrity-valid partial round is marked for settlement', () => {

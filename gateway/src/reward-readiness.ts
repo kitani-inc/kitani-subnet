@@ -43,8 +43,10 @@ export function readinessShares(checks: readonly Check[], stats: Stats, burn: st
   }
 
   const groups = new Map<string, { hotkey: string; score: number }[]>();
+  const owners = new Map<string, string>();
   for (const [hotkey, sample] of observations) {
     if (sample.conflict || !sample.owner) continue;
+    owners.set(hotkey, sample.owner);
     // uptime is successful raw probes / max(expected probes, attempted probes).
     // Adjusting for generated responses gives successful timed probes / the same denominator.
     const coverage = sample.ok > 0 ? stats[hotkey].uptime * sample.times.length / sample.ok : 0;
@@ -68,5 +70,5 @@ export function readinessShares(checks: readonly Check[], stats: Stats, burn: st
       if (score > 0) shares.set(hotkey, unit * score / total);
     }
   }
-  return { shares, groups: groups.size };
+  return { shares, groups: groups.size, owners };
 }
