@@ -7,7 +7,7 @@
 <title>Kitani Providers</title>
 <meta name="description" content="Run a GPU for the Kitani API on Bittensor subnet 132: setup guide, your miner's status, and ZDR provider approval.">
 <link rel="preload" href="/inter-variable.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="stylesheet" href="/portal.css?v=069f01d">
+<link rel="stylesheet" href="/portal.css?v=coldkey1">
 </head>
 <body>
 <header class="site-header"><div class="frame relative flex h-16 items-center gap-4">
@@ -53,7 +53,7 @@ kitani-miner --tier open --wallet miner --hotkey default \
     <li><h3>Check your miner</h3>
       <div><p>Connect a wallet or enter your hotkey under <a href="#account">Your miner</a> to see whether it's registered, online, admitted, which checks passed, and your last weight.</p></div></li>
     <li><h3>Become a ZDR provider</h3>
-      <div><p>Sign the ZDR Operator Agreement and verify your identity <a href="#zdr">here</a>. Once approved, the gateway routes ZDR traffic to your hotkey.</p></div></li>
+      <div><p>Sign the operator agreement and <a href="#zdr">verify your coldkey once</a>. After approval, choose which of its registered hotkeys may serve ZDR requests.</p></div></li>
   </ol>
 </section>
 
@@ -63,23 +63,50 @@ kitani-miner --tier open --wallet miner --hotkey default \
     <div>
       <p class="text-[13px] text-muted">Bittensor · Subnet 132</p>
       <h1 class="display mt-4">Your miner</h1>
-      <p class="lede mt-6 max-w-[36ch]">Check your miner’s connection, model checks and ZDR approval.</p>
+      <p class="lede mt-6 max-w-[36ch]">Check your miner’s performance or sign in with your coldkey to manage ZDR for your hotkeys.</p>
       <a class="arrow-link mt-7" href="https://subnet.kitani.ai/leaderboard" target="_blank" rel="noopener">Network leaderboard <span aria-hidden="true">↗</span></a>
     </div>
     <div class="panel">
-      <h2 id="lookup-title" class="text-base font-medium">Find your miner</h2>
+      <h2 id="lookup-title" class="text-base font-medium">Miner access</h2>
       <fieldset class="segmented mt-4" aria-labelledby="lookup-title">
         <label><input type="radio" name="lookup-mode" value="wallet" checked>Browser wallet</label>
         <label><input type="radio" name="lookup-mode" value="hotkey">Public hotkey</label>
       </fieldset>
       <div id="wallet-method" class="mt-5">
+        <div id="wallet-entry">
         <label class="label" for="wallet-source">Wallet</label><select id="wallet-source"></select>
         <div id="wallet-accounts" class="reveal mt-4 hidden"><label class="label" for="wallet-account">Account</label><select id="wallet-account"></select></div>
         <div id="wallet-miners" class="reveal mt-4 hidden"><label class="label" for="wallet-miner">Miner</label><select id="wallet-miner"></select></div>
         <button id="wallet-connect" class="btn btn-primary mt-5 h-10 w-full" type="button">Connect wallet</button>
         <button id="wallet-view" class="btn btn-primary mt-5 hidden h-10 w-full" type="button">View miner</button>
         <p id="wallet-status" class="mt-4 text-[13px] text-ink-2 empty:hidden" role="status"></p>
-        <p class="mt-4 text-center text-xs text-muted">Read-only access. No signature required.</p>
+        <button id="wallet-sign" class="btn btn-secondary mt-2 hidden h-10 w-full" type="button">Sign in with coldkey</button>
+        <details id="manual-sign" class="mt-5 border-t border-line pt-4 text-sm">
+          <summary class="cursor-pointer text-ink-2">Sign with a coldkey outside the browser</summary>
+          <form id="manual-start" class="mt-4">
+            <label class="label" for="manual-coldkey">Coldkey address</label>
+            <input id="manual-coldkey" class="input font-mono text-[13px]" required autocomplete="off" spellcheck="false" placeholder="5F…">
+            <button id="manual-get" class="btn btn-secondary mt-3" type="submit">Get sign-in message</button>
+          </form>
+          <form id="manual-finish" class="mt-4 hidden">
+            <p class="text-[13px] text-muted">Sign this exact message with your coldkey. Only paste the resulting signature.</p>
+            <pre id="manual-message"></pre>
+            <details class="my-4"><summary class="cursor-pointer text-ink-2">Sign with the Bittensor Python wallet</summary>
+              <p class="mt-2 text-xs text-muted">Run on the computer that holds your coldkey. Replace <code>miner</code> with your wallet name.</p>
+              <pre id="manual-command"></pre>
+            </details>
+            <label class="label" for="manual-signature">Signature (hex)</label>
+            <input id="manual-signature" class="input font-mono" autocomplete="off" spellcheck="false" required>
+            <button class="btn btn-primary mt-3" type="submit">Sign in</button>
+          </form>
+          <p id="manual-error" class="err-text empty:hidden" role="alert"></p>
+        </details>
+        </div>
+        <div id="signed-wallet" class="hidden">
+          <p class="label">Signed-in coldkey</p>
+          <p id="operator-address" class="font-mono text-[13px] break-all"></p>
+          <button id="operator-logout" class="btn btn-secondary mt-4" type="button">Sign out</button>
+        </div>
       </div>
       <form id="acct-form" class="mt-5 hidden" autocomplete="off">
         <label class="label" for="acct-hotkey">Miner hotkey</label><input id="acct-hotkey" class="input font-mono text-[13px]" required placeholder="5F…" spellcheck="false">
@@ -89,29 +116,47 @@ kitani-miner --tier open --wallet miner --hotkey default \
       <div id="acct-err" class="err-text empty:hidden" role="alert"></div>
     </div>
   </div>
+  <section id="operator" class="reveal mt-12 hidden" aria-labelledby="operator-title">
+    <div class="flex flex-wrap items-center justify-between gap-4">
+      <h2 id="operator-title" class="text-2xl font-medium tracking-tight">Your ZDR hotkeys</h2>
+      <span id="operator-verification" class="badge"></span>
+    </div>
+    <p id="operator-hint" class="mt-2 text-sm text-muted"></p>
+    <a id="operator-apply" class="btn btn-secondary mt-4 hidden" href="#zdr">Verify coldkey</a>
+    <button id="operator-agreement" class="btn btn-secondary mt-4 hidden" type="button">Review operator agreement</button>
+    <div id="operator-terms" class="panel mt-4 hidden">
+      <div class="agreement" id="operator-terms-text" tabindex="0" role="region" aria-label="Coldkey operator agreement"></div>
+      <label class="mt-4 flex items-start gap-3 text-sm"><input type="checkbox" class="checkbox" id="operator-accept"> I have read and accept these terms for this coldkey.</label>
+      <button id="operator-submit-terms" class="btn btn-primary mt-4" disabled type="button">Accept agreement</button>
+    </div>
+    <div class="table-wrap mt-5" tabindex="0" role="region" aria-label="Hotkeys registered to this coldkey">
+      <table class="data"><thead><tr><th scope="col">UID</th><th scope="col">Hotkey</th><th scope="col" class="text-right">ZDR enabled</th></tr></thead><tbody id="operator-rows"></tbody></table>
+    </div>
+    <p id="operator-status" class="mt-3 text-sm text-ink-2 empty:hidden" role="status"></p>
+  </section>
+  <div id="operator-error" class="err-text empty:hidden" role="alert"></div>
+  <button id="operator-retry" class="btn btn-secondary mt-3 hidden" type="button">Refresh dashboard</button>
   <div id="acct" class="reveal mt-14 hidden border-t border-line pt-10 scroll-mt-20"></div>
 </section>
 
 <!-- ZDR -->
 <section class="view" id="v-zdr">
   <h1 class="title">Become a ZDR provider</h1>
-  <p class="lede mt-6">ZDR customers' requests only go to providers who have signed the ZDR Operator Agreement and verified their identity. It takes about 10 minutes. Kitani usually reviews within one business day.</p>
+  <p class="lede mt-6">Verify your identity once per coldkey. After approval, you can enable ZDR for individual hotkeys on your dashboard. Kitani usually reviews applications within one business day.</p>
   <div class="mt-12 grid items-start gap-x-16 gap-y-6 lg:grid-cols-[200px_minmax(0,720px)]">
-  <ol class="stepper scroll-mt-24 lg:sticky lg:top-24 lg:pt-2" id="wiz" aria-label="Application progress"><li data-s="1"><span class="num">1</span><span class="lbl">Prove your hotkey</span></li><li data-s="2"><span class="num">2</span><span class="lbl">Your details</span></li><li data-s="3"><span class="num">3</span><span class="lbl">Sign the agreement</span></li><li data-s="4"><span class="num">4</span><span class="lbl">Verify your identity</span></li><li data-s="5"><span class="num">5</span><span class="lbl">Done</span></li></ol>
+  <ol class="stepper scroll-mt-24 lg:sticky lg:top-24 lg:pt-2" id="wiz" aria-label="Application progress"><li data-s="1"><span class="num">1</span><span class="lbl">Confirm your coldkey</span></li><li data-s="2"><span class="num">2</span><span class="lbl">Your details</span></li><li data-s="3"><span class="num">3</span><span class="lbl">Sign the agreement</span></li><li data-s="4"><span class="num">4</span><span class="lbl">Verify your identity</span></li><li data-s="5"><span class="num">5</span><span class="lbl">Done</span></li></ol>
   <div class="min-w-0">
 
   <div class="step panel" data-step="1">
-    <div class="field"><label class="label" for="z-hotkey">Hotkey to approve</label><input id="z-hotkey" class="input font-mono text-[13px]" placeholder="5F… hotkey address" spellcheck="false"><div class="hint">The hotkey your miner runs with. Apply once per hotkey.</div></div>
-    <button id="z-msg-btn" class="btn btn-secondary" type="button">Get the message to sign</button>
-    <div id="z-sign" class="reveal mt-8 hidden border-t border-line pt-7">
-      <p class="text-sm text-ink-2">Sign this message with that hotkey, on the machine that has it, then paste the signature below. It expires in 30 minutes.</p>
-      <pre id="z-msg"></pre>
-      <p class="mt-5 text-[13px] text-muted">With Python (bittensor installed):</p>
-      <pre id="z-py"></pre>
-      <p class="mt-5 text-[13px] text-muted">Or with btcli:</p>
-      <pre id="z-btcli"></pre>
-      <div class="field mt-6"><label class="label" for="z-sig">Signature (hex)</label><textarea id="z-sig" class="input" spellcheck="false" placeholder="0x…"></textarea></div>
-      <button id="z-1-next" class="btn btn-primary" type="button">Continue</button>
+    <h2 class="text-base font-medium">Confirm your coldkey</h2>
+    <p id="z-session-hint" class="mt-2 text-sm text-muted">Sign in with the coldkey that owns your miners on Subnet 132.</p>
+    <a id="z-signin" class="btn btn-primary mt-5" href="#account?verify=1">Sign in with coldkey</a>
+    <a id="z-dashboard" class="btn btn-secondary mt-5 hidden" href="#account">View dashboard</a>
+    <div id="z-anchor" class="mt-5 hidden">
+      <label class="label" for="z-hotkey">Registered hotkey for this application</label>
+      <select id="z-hotkey"></select>
+      <p class="hint">Your verification applies to the owning coldkey. Each hotkey has its own ZDR switch.</p>
+      <button id="z-1-next" class="btn btn-primary mt-4" type="button">Continue</button>
     </div>
     <div class="err-text empty:hidden" id="z-1-err" role="alert"></div>
   </div>
@@ -159,7 +204,7 @@ kitani-miner --tier open --wallet miner --hotkey default \
 
   <div class="step panel hidden" data-step="5">
     <h2 class="text-xl font-medium tracking-tight">Application submitted</h2>
-    <p class="mt-3 text-sm text-ink-2">Kitani reviews applications within one business day. You'll get an email, and the status shows under <a href="#account" id="z-done-acct">Your miner</a>. Once approved, ZDR traffic starts on your next connection; no restart needed.</p>
+    <p class="mt-3 text-sm text-ink-2">Kitani will email the review decision. After approval, <a href="#account" id="z-done-acct">open your dashboard</a> to enable ZDR for the hotkeys you choose.</p>
   </div>
   </div></div>
 </section>
@@ -205,13 +250,11 @@ kitani-miner --tier open --wallet miner --hotkey default \
   const api = async (path, opts = {}) => {
     const r = await fetch(path, { ...opts, headers: { ...(opts.body && !(opts.body instanceof FormData) ? { 'content-type': 'application/json' } : {}), ...(opts.headers || {}) } });
     const b = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(b.error || ('HTTP ' + r.status));
+    if (!r.ok) throw Object.assign(new Error(b.error || ('HTTP ' + r.status)), { status: r.status });
     return b;
   };
   const store = { get(k) { try { return JSON.parse(sessionStorage.getItem(k)); } catch { return null; } },
                   set(k, v) { try { sessionStorage.setItem(k, JSON.stringify(v)); } catch {} } };
-  let config = { agreement_version: 'v2' };
-  api('/api/config').then(c => config = c).catch(() => {});
 
   // Views
   function show() {
@@ -220,7 +263,13 @@ kitani-miner --tier open --wallet miner --hotkey default \
     if (!document.querySelector('section.view.on')) $('v-start').classList.add('on');
     const current = document.querySelector('section.view.on').id.slice(2);
     const q = new URLSearchParams(location.hash.split('?')[1] || '');
-    if (v === 'account' && q.get('hotkey') && $('acct-hotkey').value !== q.get('hotkey')) { $('acct-hotkey').value = q.get('hotkey'); lookup(); }
+    if (v === 'account' && q.has('hotkey')) {
+      selectLookupMode('hotkey');
+      if ($('acct-hotkey').value !== q.get('hotkey') || $('acct').classList.contains('hidden')) { $('acct-hotkey').value = q.get('hotkey'); lookup(); }
+    } else if (v === 'account') {
+      selectLookupMode('wallet');
+    }
+    if (v === 'zdr' || (v === 'account' && !q.has('hotkey'))) loadOperator();
     document.querySelectorAll('#site-nav a').forEach(a => { if (a.dataset.view === current) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current'); });
     setNav(false);
     window.scrollTo(0, 0);
@@ -258,7 +307,6 @@ kitani-miner --tier open --wallet miner --hotkey default \
   const REASONS = { spread_mismatch: "token probabilities didn't match the reference (config, versions or hardware differ)", missing_logprobs: 'your server answered without logprobs',
     probe_failed: 'a test request failed or timed out', unknown_model: "not a model the subnet serves", verification_failed: 'model re-check failed' };
   const explain = r => { if (!r) return ''; const k = Object.keys(REASONS).find(k => r.startsWith(k)); return esc(r) + (k ? ` <span class="muted">— ${REASONS[k]}</span>` : ''); };
-  const STATUS = { awaiting_id: ['ID upload needed', 'warn'], pending_review: ['Under review', 'warn'], approved: ['Approved', 'ok'], rejected: ['Not approved', 'bad'], withdrawn: ['Withdrawn', 'muted'] };
   let lookupRevision = 0;
   async function lookup() {
     const revision = ++lookupRevision;
@@ -268,8 +316,8 @@ kitani-miner --tier open --wallet miner --hotkey default \
       const a = await api('/api/account?hotkey=' + encodeURIComponent(hk));
       if (revision !== lookupRevision) return;
       history.replaceState(null, '', '#account?hotkey=' + encodeURIComponent(hk));
-      const m = a.miner, app = a.zdr.application;
-      const zdr = a.zdr.approved ? '<span class="ok">Approved</span>' : app ? `<span class="${STATUS[app.status][1]}">${STATUS[app.status][0]}</span>` : '<span class="muted">Not applied</span>';
+      const m = a.miner;
+      const zdr = a.zdr.approved ? '<span class="ok">Enabled</span>' : '<span class="muted">Off</span>';
       const stat = (label, value) => `<div><dt>${label}</dt><dd>${value}</dd></div>`;
       let html = `<div class="flex flex-wrap items-end justify-between gap-x-8 gap-y-3">
         <div class="min-w-0"><h2 class="text-xs text-muted">Hotkey</h2><p class="mt-1.5 font-mono text-sm break-all">${esc(a.hotkey)}</p></div>
@@ -286,8 +334,7 @@ kitani-miner --tier open --wallet miner --hotkey default \
       if (m && m.models.length) html += `<div class="mt-5 flex flex-wrap items-center gap-2 text-[13px] text-muted"><span class="mr-1">Admitted models</span>${m.models.map(x => `<span class="badge">${esc(x)}</span>`).join('')}<span>· tier ${esc(m.tier)}${m.online_since ? ' · online since ' + ago(m.online_since) : ''}</span></div>`;
       if (m && m.last_gated) html += `<div class="notice err mt-5">Last epoch this hotkey was <b>zeroed</b>: a re-check, spot check or logprobs check failed during it. See the checks below.</div>`;
       if (a.registered === false) html += `<div class="notice err mt-5">This hotkey isn't registered on netuid 132. Register it first (<a href="#start">Get started</a>, step 2).</div>`;
-      if (!a.zdr.approved && !(app && ['pending_review', 'awaiting_id'].includes(app.status))) html += `<div class="notice mt-5">Not ZDR-approved, so this hotkey only gets open-tier traffic. <a href="#zdr" data-hk="${esc(a.hotkey)}" class="apply-link link">Apply now</a>.</div>`;
-      if (app && app.status === 'rejected' && app.note) html += `<div class="notice err mt-5">Review note: ${esc(app.note)}</div>`;
+      if (!a.zdr.approved) html += `<div class="notice mt-5">ZDR routing is off for this hotkey. Its owner can <a href="#account?manage=1">sign in with their coldkey</a> to manage it.</div>`;
       html += `<h3 class="mt-12 text-lg font-medium tracking-tight">Model checks, last 24 hours</h3>
         <p class="mt-2 mb-5 max-w-[72ch] text-sm text-muted">Liveness: ${a.liveness_24h.ok} of ${a.liveness_24h.total} passed. Failed re-checks and spot checks zero the epoch they happen in; failed admissions don't.</p>`;
       html += a.checks.length ? `<div class="table-wrap" tabindex="0" role="region" aria-label="Model checks"><table class="data"><thead><tr><th>When</th><th>Check</th><th>Model</th><th>Result</th><th>Reason</th></tr></thead><tbody>${a.checks.map(c =>
@@ -296,21 +343,24 @@ kitani-miner --tier open --wallet miner --hotkey default \
       const first = $('acct').classList.contains('hidden');
       $('acct').innerHTML = html; $('acct').classList.remove('hidden');
       if (first || $('acct').getBoundingClientRect().top > innerHeight - 120) $('acct').scrollIntoView({ behavior: reducedMotion.matches ? 'auto' : 'smooth', block: 'start' });
-      document.querySelectorAll('.apply-link').forEach(l => l.onclick = () => { $('z-hotkey').value = l.dataset.hk; });
     } catch (e) { if (revision !== lookupRevision) return; $('acct-err').textContent = e.message; $('acct').classList.add('hidden'); }
   }
-  document.querySelectorAll('input[name="lookup-mode"]').forEach(input => input.onchange = () => {
-    const manual = input.value === 'hotkey';
+  function selectLookupMode(value) {
+    const manual = value === 'hotkey';
+    document.querySelector('input[name="lookup-mode"][value="' + value + '"]').checked = true;
     $('wallet-method').classList.toggle('hidden', manual);
     $('acct-form').classList.toggle('hidden', !manual);
-  });
+    $('operator').classList.toggle('hidden', manual || !operator);
+    if (!manual && !location.hash.includes('hotkey=')) $('acct').classList.add('hidden');
+  }
+  document.querySelectorAll('input[name="lookup-mode"]').forEach(input => input.onchange = () => selectLookupMode(input.value));
   $('acct-form').onsubmit = e => { e.preventDefault(); lookup(); };
 
-  // Wallet access is read-only. Look up coldkey ownership on the subnet registry.
+  // Listing accounts needs read access. Changing ZDR needs an authenticated coldkey session.
   const walletNames = {'polkadot-js': 'Polkadot.js', talisman: 'Talisman', 'subwallet-js': 'SubWallet'};
   const source = $('wallet-source'), accounts = $('wallet-account'), miners = $('wallet-miner');
   const walletStatus = $('wallet-status');
-  let walletRevision = 0;
+  let walletRevision = 0, connectedWallet = null, signing = false;
   let walletListKey;
   function refreshWallets() {
     const previous = source.value;
@@ -334,7 +384,8 @@ kitani-miner --tier open --wallet miner --hotkey default \
     $('wallet-connect').classList.toggle('hidden', on);
   }
   function resetWallet() {
-    walletRevision++;
+    walletRevision++; connectedWallet = null;
+    $('wallet-sign').classList.add('hidden');
     $('wallet-accounts').classList.add('hidden');
     showMiners(false);
     accounts.replaceChildren(); miners.replaceChildren();
@@ -365,6 +416,7 @@ kitani-miner --tier open --wallet miner --hotkey default \
       const wallet = await extension.enable('Kitani Providers');
       const list = await wallet.accounts.get();
       if (revision !== walletRevision) return;
+      connectedWallet = wallet;
       const usable = list.filter(a => typeof a.address === 'string' && !/^0x[0-9a-f]{40}$/i.test(a.address));
       accounts.replaceChildren(new Option('Select an account', ''), ...usable.map(a =>
         new Option((a.name || 'Account') + ' · ' + a.address.slice(0, 8) + '…' + a.address.slice(-6), a.address)));
@@ -382,6 +434,7 @@ kitani-miner --tier open --wallet miner --hotkey default \
     showMiners(false);
     miners.replaceChildren();
     walletStatus.textContent = '';
+    $('wallet-sign').classList.toggle('hidden', !accounts.value);
     if (!accounts.value) return;
     walletStatus.textContent = 'Finding miners on Subnet 132…';
     try {
@@ -395,12 +448,210 @@ kitani-miner --tier open --wallet miner --hotkey default \
     }
   };
   $('wallet-view').onclick = () => {
-    if (miners.value) { $('acct-hotkey').value = miners.value; lookup(); }
+    if (miners.value) { location.hash = 'account?hotkey=' + encodeURIComponent(miners.value); }
   };
 
-  // ZDR wizard
-  const st = store.get('kp_apply') || {};
-  const save = () => store.set('kp_apply', st);
+  const privateRequest = (path, method, body) => api(path, {
+    method, credentials: 'same-origin', headers: { 'x-kitani-operator': '1' },
+    ...(body ? { body: JSON.stringify(body) } : {}),
+  });
+  let operator = null, operatorRevision = 0, saving = false, termsVersion = null, manualChallenge = null;
+  const verificationLabels = { unverified: 'Verification needed', awaiting_id: 'ID upload needed', pending_review: 'Under review', verified: 'Coldkey verified', revoked: 'Verification revoked' };
+  const verificationHints = {
+    verified: 'Choose which registered hotkeys may serve ZDR requests. New hotkeys start off.',
+    pending_review: 'Your identity review is in progress. We’ll email you when it’s complete.',
+    revoked: 'Your coldkey’s approval was revoked. Contact zdrp@kitani.ai about the decision.',
+    unverified: 'Complete identity verification once to manage ZDR for this coldkey.',
+  };
+  function drawOperator() {
+    const o = operator;
+    $('wallet-entry').classList.toggle('hidden', !!o);
+    $('signed-wallet').classList.toggle('hidden', !o);
+    $('operator').classList.toggle('hidden', !o || document.querySelector('input[name="lookup-mode"]:checked').value === 'hotkey');
+    $('operator-address').textContent = o?.coldkey || '';
+    $('operator-rows').replaceChildren();
+    $('operator-terms').classList.add('hidden');
+    $('operator-accept').checked = false;
+    $('operator-submit-terms').disabled = true;
+    termsVersion = null;
+    drawApplication();
+    if (!o) return;
+    const verified = o.verification_status === 'verified';
+    $('operator-verification').textContent = verificationLabels[o.verification_status] || 'Status unavailable';
+    $('operator-hint').textContent = verified && !o.agreement_accepted
+      ? 'Your existing settings are preserved. Review the operator agreement before enabling a hotkey.'
+      : verificationHints[o.verification_status] || 'Check your verification status before enabling a hotkey.';
+    $('operator-agreement').classList.toggle('hidden', !verified || o.agreement_accepted);
+    $('operator-apply').classList.toggle('hidden', !['unverified','awaiting_id'].includes(o.verification_status));
+    $('operator-rows').innerHTML = o.miners.map(m => {
+      const disabled = saving || m.blocked || (!m.enabled && (!verified || !o.agreement_accepted));
+      return `<tr><td class="tabular-nums">${esc(m.uid)}</td>
+        <td class="key-cell"><a class="link font-mono text-xs" href="#account?hotkey=${encodeURIComponent(m.hotkey)}">${esc(m.hotkey)}</a></td>
+        <td><div class="flex items-center justify-end gap-2"><span class="text-xs text-muted">${m.blocked ? 'Restricted' : m.enabled ? 'On' : 'Off'}</span>
+        <button type="button" role="switch" aria-label="ZDR for UID ${esc(m.uid)}" aria-checked="${m.enabled === true}" class="zdr-switch"
+          data-hotkey="${esc(m.hotkey)}" ${disabled ? 'disabled' : ''}><span></span></button></div></td></tr>`;
+    }).join('') || '<tr><td colspan="3">No hotkeys are currently registered to this coldkey on SN132.</td></tr>';
+  }
+  async function loadOperator() {
+    const revision = ++operatorRevision;
+    $('operator-error').textContent = '';
+    $('operator-retry').classList.add('hidden');
+    try {
+      const data = await privateRequest('/api/operator', 'GET');
+      if (revision !== operatorRevision) return;
+      if (operator && operator.coldkey !== data.coldkey) clearApplication();
+      operator = data;
+    } catch (e) {
+      if (revision !== operatorRevision) return;
+      if (operator && e.status === 401) walletStatus.textContent = 'Your session expired. Sign in again to manage your hotkeys.';
+      operator = null;
+      if (e.status !== 401) {
+        $('operator-error').textContent = e.message;
+        $('operator-retry').classList.remove('hidden');
+      }
+    }
+    drawOperator();
+  }
+  async function finishSignIn(coldkey, message, signature) {
+    await privateRequest('/api/operator/session', 'POST', { coldkey, message, signature });
+    await loadOperator();
+    if (operator && location.hash === '#account?verify=1') location.hash = 'zdr';
+  }
+  $('wallet-sign').onclick = async () => {
+    if (signing || !accounts.value) return;
+    signing = true;
+    const revision = walletRevision, coldkey = accounts.value;
+    source.disabled = accounts.disabled = $('wallet-connect').disabled = $('wallet-sign').disabled = true;
+    walletStatus.textContent = 'Confirm the sign-in message in your wallet.';
+    try {
+      if (typeof connectedWallet?.signer?.signRaw !== 'function') throw new Error('This wallet cannot sign messages. Use the signature option below.');
+      const { message } = await privateRequest('/api/operator/challenge', 'POST', { coldkey });
+      const data = '0x' + Array.from(new TextEncoder().encode(message), b => b.toString(16).padStart(2, '0')).join('');
+      const { signature } = await connectedWallet.signer.signRaw({ address: coldkey, data, type: 'bytes' });
+      if (revision === walletRevision) await finishSignIn(coldkey, message, signature);
+      walletStatus.textContent = '';
+    } catch (e) { walletStatus.textContent = e.message || 'Sign-in was cancelled.'; }
+    finally { signing = false; source.disabled = accounts.disabled = $('wallet-connect').disabled = $('wallet-sign').disabled = false; }
+  };
+  $('manual-coldkey').oninput = () => {
+    manualChallenge = null;
+    $('manual-finish').classList.add('hidden');
+    $('manual-signature').value = '';
+    $('manual-error').textContent = '';
+  };
+  $('manual-start').onsubmit = async event => {
+    event.preventDefault();
+    const coldkey = $('manual-coldkey').value.trim();
+    $('manual-error').textContent = ''; $('manual-get').disabled = true;
+    $('manual-coldkey').oninput();
+    try {
+      const { message } = await privateRequest('/api/operator/challenge', 'POST', { coldkey });
+      if ($('manual-coldkey').value.trim() !== coldkey) return;
+      manualChallenge = { coldkey, message };
+      $('manual-message').textContent = message;
+      const quoted = "'" + message.replaceAll("'", "'\\''") + "'";
+      $('manual-command').textContent = 'python3 -c \'import sys; from bittensor_wallet import Wallet; print(Wallet(name=sys.argv[1]).coldkey.sign(sys.argv[2].encode()).hex())\' miner ' + quoted;
+      $('manual-finish').classList.remove('hidden');
+    } catch (e) { $('manual-error').textContent = e.message; }
+    finally { $('manual-get').disabled = false; }
+  };
+  $('manual-finish').onsubmit = async event => {
+    event.preventDefault();
+    if (signing || !manualChallenge) return;
+    signing = true; event.submitter.disabled = true;
+    $('manual-error').textContent = '';
+    try {
+      await finishSignIn(manualChallenge.coldkey, manualChallenge.message, $('manual-signature').value.trim());
+      $('manual-coldkey').oninput();
+    } catch (e) { $('manual-error').textContent = e.message; }
+    finally { signing = false; event.submitter.disabled = false; }
+  };
+  $('operator-logout').onclick = async () => {
+    $('operator-logout').disabled = true;
+    try {
+      await privateRequest('/api/operator/session', 'DELETE');
+      ++operatorRevision; operator = null; clearApplication(); resetWallet();
+      $('operator-status').textContent = $('operator-error').textContent = '';
+      drawOperator();
+    } catch (e) { $('operator-error').textContent = e.message; }
+    finally { $('operator-logout').disabled = false; }
+  };
+  $('operator-retry').onclick = loadOperator;
+  $('operator-rows').onclick = async event => {
+    const button = event.target.closest('button[data-hotkey]');
+    if (!button || button.disabled || saving || !operator) return;
+    const enabled = button.getAttribute('aria-checked') !== 'true';
+    const hotkey = button.dataset.hotkey, label = button.getAttribute('aria-label');
+    saving = true;
+    $('operator-logout').disabled = true;
+    $('operator-rows').querySelectorAll('button').forEach(b => b.disabled = true);
+    $('operator-status').textContent = 'Saving…';
+    try {
+      await privateRequest('/api/operator/hotkeys/' + encodeURIComponent(hotkey) + '/zdr', 'PUT', { enabled });
+      $('operator-status').textContent = label + ' turned ' + (enabled ? 'on.' : 'off.');
+    } catch (e) { $('operator-status').textContent = e.message; }
+    finally {
+      saving = false; await loadOperator(); $('operator-logout').disabled = false;
+      Array.from($('operator-rows').querySelectorAll('button')).find(b => b.dataset.hotkey === hotkey)?.focus();
+    }
+  };
+  $('operator-agreement').onclick = async () => {
+    const revision = operatorRevision;
+    $('operator-status').textContent = ''; $('operator-agreement').disabled = true;
+    try {
+      const terms = await privateRequest('/api/operator/agreement', 'GET');
+      if (operatorRevision !== revision) return;
+      termsVersion = terms.version;
+      $('operator-terms-text').innerHTML = md(terms.text);
+      $('operator-terms').classList.remove('hidden');
+      $('operator-terms-text').focus();
+    } catch (e) { $('operator-status').textContent = e.message; }
+    finally { $('operator-agreement').disabled = false; }
+  };
+  $('operator-accept').onchange = () => { $('operator-submit-terms').disabled = !$('operator-accept').checked; };
+  $('operator-submit-terms').onclick = async () => {
+    if (!termsVersion || !$('operator-accept').checked) return;
+    $('operator-submit-terms').disabled = $('operator-logout').disabled = true;
+    try {
+      await privateRequest('/api/operator/agreement', 'POST', { version: termsVersion, accepted: true });
+      await loadOperator();
+      if (operator) $('operator-status').textContent = 'Agreement accepted.';
+    } catch (e) { $('operator-status').textContent = e.message; $('operator-submit-terms').disabled = false; }
+    finally { $('operator-logout').disabled = false; }
+  };
+
+  // A signed, in-progress submission can still upload after reload or upgrade.
+  // Application details and wallet signatures are kept in memory only.
+  const savedApplication = store.get('kp_apply');
+  const st = savedApplication?.app && savedApplication?.token
+    ? { app: savedApplication.app, token: savedApplication.token, coldkey: savedApplication.coldkey, step: 4 } : {};
+  const save = () => store.set('kp_apply', st.token ? { app: st.app, token: st.token, coldkey: st.coldkey, step: 4 } : null);
+  function clearApplication() {
+    for (const name of Object.keys(st)) delete st[name];
+    for (const field of FIELDS) $('f-' + field).value = '';
+    $('z-agreement').replaceChildren();
+    $('z-typed').value = ''; $('z-accept').checked = false;
+    for (const id of ['d-front','d-back','d-selfie']) $(id).value = '';
+    step(1);
+  }
+  function drawApplication() {
+    const o = operator, status = o?.verification_status;
+    if (o && st.coldkey && st.coldkey !== o.coldkey) clearApplication();
+    if (!o && [2,3].includes(st.step)) clearApplication();
+    const canApply = !!o && ['unverified','awaiting_id'].includes(status) && o.miners.length > 0;
+    $('z-signin').classList.toggle('hidden', !!o);
+    $('z-anchor').classList.toggle('hidden', !canApply);
+    $('z-dashboard').classList.toggle('hidden', !o || canApply);
+    const hint = !o ? 'Sign in with the coldkey that owns your miners on Subnet 132.'
+      : status === 'verified' ? 'This coldkey is already verified. Manage its hotkeys on your dashboard.'
+      : status === 'pending_review' ? verificationHints.pending_review
+      : status === 'revoked' ? verificationHints.revoked
+      : !o.miners.length ? 'Register a hotkey on Subnet 132 before applying.'
+      : 'Signed in as ' + o.coldkey;
+    $('z-session-hint').textContent = hint;
+    $('z-session-hint').classList.add('break-all');
+    $('z-hotkey').replaceChildren(...(o?.miners || []).map(m => new Option('UID ' + m.uid + ' · ' + m.hotkey, m.hotkey)));
+  }
   function step(n) {
     st.step = n; save();
     document.querySelectorAll('.step').forEach(s => s.classList.toggle('hidden', s.dataset.step != n));
@@ -415,28 +666,17 @@ kitani-miner --tier open --wallet miner --hotkey default \
   const FIELDS = ['legal_name', 'entity', 'registration_number', 'email', 'address', 'hosting_provider', 'models', 'signer_name', 'signer_title'];
   const details = () => Object.fromEntries(FIELDS.map(f => [f, $('f-' + f).value.trim()]));
 
-  $('z-msg-btn').onclick = async () => {
-    $('z-1-err').textContent = '';
-    try {
-      const hk = $('z-hotkey').value.trim();
-      const { message } = await api('/api/challenge?hotkey=' + encodeURIComponent(hk));
-      st.hotkey = hk; st.message = message; save();
-      $('z-msg').textContent = message;
-      $('z-py').textContent = `python3 -c "import bittensor as bt; w = bt.Wallet(name='miner', hotkey='default'); print(w.hotkey.sign(b'${message}').hex())"`;
-      $('z-btcli').textContent = `btcli wallet sign --wallet.name miner --wallet.hotkey default --use-hotkey --message "${message}"`;
-      $('z-sign').classList.remove('hidden');
-    } catch (e) { $('z-1-err').textContent = e.message; }
-  };
   $('z-1-next').onclick = () => {
-    const sig = $('z-sig').value.trim().replace(/^signature:\s*/i, '');
-    if (!/^(0x)?[0-9a-fA-F]{128}$/.test(sig)) { $('z-1-err').textContent = 'That is not a 64-byte hex signature.'; return; }
-    st.signature = sig; save(); $('z-1-err').textContent = ''; step(2);
+    if (!operator || !$('z-hotkey').value) return;
+    st.hotkey = $('z-hotkey').value;
+    st.coldkey = operator.coldkey;
+    step(2);
   };
   $('z-2-next').onclick = async () => {
     $('z-2-err').textContent = '';
     try {
-      const pv = await api('/api/agreement/preview', { method: 'POST', body: JSON.stringify({ hotkey: st.hotkey, ...details() }) });
-      st.details = details(); st.hash = pv.sha256; save();
+      const pv = await privateRequest('/api/agreement/preview', 'POST', { hotkey: st.hotkey, ...details() });
+      st.details = details(); st.hash = pv.sha256; st.version = pv.version; save();
       $('z-agreement').innerHTML = md(pv.text); $('z-hash').textContent = pv.sha256;
       $('z-typed').value = ''; $('z-accept').checked = false; step(3);
     } catch (e) { $('z-2-err').textContent = e.message; }
@@ -446,11 +686,13 @@ kitani-miner --tier open --wallet miner --hotkey default \
     const norm = s => s.trim().replace(/\s+/g, ' ').toLowerCase();
     if (norm($('z-typed').value) !== norm(st.details.signer_name)) { $('z-3-err').textContent = 'Type your name exactly as entered as signatory: ' + st.details.signer_name; return; }
     if (!$('z-accept').checked) { $('z-3-err').textContent = 'Tick the box to accept the agreement.'; return; }
+    $('z-3-next').disabled = true;
     try {
-      const r = await api('/api/applications', { method: 'POST', body: JSON.stringify({ hotkey: st.hotkey, message: st.message, signature: st.signature,
-        ...st.details, accept: true, agreement_version: config.agreement_version, agreement_sha256: st.hash }) });
+      const r = await privateRequest('/api/applications', 'POST', { hotkey: st.hotkey, ...st.details, accept: true,
+        agreement_version: st.version, agreement_sha256: st.hash });
       st.app = r.id; st.token = r.upload_token; save(); step(4);
     } catch (e) { $('z-3-err').textContent = e.message; }
+    finally { $('z-3-next').disabled = false; }
   };
   $('z-4-next').onclick = async () => {
     $('z-4-err').textContent = '';
@@ -460,8 +702,8 @@ kitani-miner --tier open --wallet miner --hotkey default \
     $('z-4-next').disabled = true; $('z-4-next').textContent = 'Uploading…';
     try {
       await api(`/api/applications/${st.app}/documents`, { method: 'POST', body: f });
-      $('z-done-acct').href = '#account?hotkey=' + encodeURIComponent(st.hotkey);
       delete st.token; save(); step(5);
+      await loadOperator();
     } catch (e) { $('z-4-err').textContent = e.message; }
     finally { $('z-4-next').disabled = false; $('z-4-next').textContent = 'Submit for review'; }
   };
@@ -482,11 +724,7 @@ kitani-miner --tier open --wallet miner --hotkey default \
     close(); return out;
   }
 
-  // Restore wizard progress after a reload
-  if (st.hotkey) $('z-hotkey').value = st.hotkey;
-  if (st.details) for (const f of FIELDS) $('f-' + f).value = st.details[f] || '';
-  step(st.step === 3 ? 2 : st.step || 1);
-  if (st.step === 1 && st.message) { $('z-msg-btn').click(); }
+  step(st.step || 1);
   show();
 })();
 </script>

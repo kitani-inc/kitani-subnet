@@ -8,7 +8,7 @@ import { PairChecks, registeredCapacitySlots } from './pair-checks';
 import { compareCapacity } from './capacity-canary';
 import { OpenDevicePilot } from './open-device-pilot';
 import { deviceClaimer } from './device-claims';
-import {DatabaseZdrPolicy} from './zdr';
+import { DatabaseZdrPolicy, readOwnerSnapshot } from './zdr';
 import { join } from 'node:path';
 import { database } from './lib/database';
 import { loadConfig } from './config';
@@ -81,7 +81,7 @@ if (!['off', 'observe', 'enforce'].includes(deviceMode)) throw new Error('Invali
 if (deviceMode !== 'off') await sql`SELECT device FROM subnet_device_claims LIMIT 0`;
 const pilotSetting = process.env.KITANI_OPEN_GPU_PILOT_KEYS || '';
 const pilotKeys = pilotSetting === 'all-approved' ? null : new Set(pilotSetting.split(',').map(k => k.trim()).filter(Boolean));
-const zdrPolicy = new DatabaseZdrPolicy(sql);
+const zdrPolicy = new DatabaseZdrPolicy(sql, () => readOwnerSnapshot(registryUrl, config.netuid));
 const gpuWorkModel = configureGpuWork(process.env);
 if (gpuWorkModel && (!fingerprints.has(gpuWorkModel) || !config.openTier)) throw Error('GPU work pilot needs a supported open-tier model');
 const hub = new Hub({
@@ -130,6 +130,25 @@ const minerUids = registryDisabled ? undefined : async () => {
 const deps = { minerUids, zdrPolicy, context, hub, epochs, spot, tokenizers, metrics, metricsToken: config.metricsToken, draining: false, trustProxy: config.trustProxy, defaultTier: config.defaultTier,
   limits: { handshakes: new RateLimiter(30, 30) }, supportToken:process.env.KITANI_SUPPORT_GATEWAY_TOKEN, internalKey: config.internalKey };
 const server = serve(deps, config.port);
+
+// A return to a previous coldkey must require a fresh opt-in after we observe an ownership change.
+let checkingZdrOwnership = false;
+async function reconcileZdrOwnership() {
+  if (checkingZdrOwnership || deps.draining) return;
+  checkingZdrOwnership = true;
+  try {
+    const disabled = await zdrPolicy.disableObsoleteBindings();
+    if (disabled) console.info(JSON.stringify({ event: 'zdr_obsolete_bindings_disabled', count: disabled }));
+  } catch (error) {
+    console.warn('ZDR ownership reconciliation unavailable:', error instanceof Error ? error.message : 'unknown error');
+  } finally {
+    checkingZdrOwnership = false;
+  }
+}
+if (!registryDisabled) {
+  void reconcileZdrOwnership();
+  setInterval(reconcileZdrOwnership, 60_000).unref();
+}
 
 // Graceful shutdown: stop new work, let in-flight streams finish (up to 60s), then move miners off.
 let stopping = false;

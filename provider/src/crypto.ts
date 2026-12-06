@@ -10,36 +10,18 @@ export function validHotkey(address: string) {
   try { return decodeAddress(address).length === 32; } catch { return false; }
 }
 
-/** sr25519 signature by `hotkey` over `message`. Accepts raw signing and the `<Bytes>...</Bytes>` wrapping
+/** Substrate account signature over a session challenge. Accepts raw signing and the `<Bytes>...</Bytes>` wrapping
  *  that browser wallets add. */
 export async function verifyHotkeySignature(hotkey: string, message: string, signature: string) {
   await ready;
   if (!validHotkey(hotkey) || typeof signature !== 'string') return false;
   const sig = signature.trim().replace(/^0x/, '');
-  if (!/^[0-9a-fA-F]{128}$/.test(sig)) return false;
+  if (!/^(?:0[01])?[0-9a-fA-F]{128}$/.test(sig)) return false;
   const pub = u8aToHex(decodeAddress(hotkey));
   for (const m of [message, `<Bytes>${message}</Bytes>`]) {
-    try { const r = signatureVerify(m, '0x' + sig, pub); if (r.isValid && r.crypto === 'sr25519') return true; } catch { /* next */ }
+    try { const r = signatureVerify(m, '0x' + sig, pub); if (r.isValid && (r.crypto === 'sr25519' || r.crypto === 'ed25519')) return true; } catch { /* next */ }
   }
   return false;
-}
-
-/** Short-lived, stateless challenges: the message carries its own expiry and an HMAC. */
-export class Challenges {
-  constructor(private key: Buffer, private now = () => Date.now(), private ttlMs = 30 * 60_000) {}
-  issue(hotkey: string) {
-    const expires = this.now() + this.ttlMs;
-    const body = `kitani-provider/v1/apply|${hotkey}|${expires}`;
-    return `${body}|${createHmac('sha256', this.key).update(body).digest('hex').slice(0, 32)}`;
-  }
-  check(hotkey: string, message: string) {
-    const parts = typeof message === 'string' ? message.split('|') : [];
-    if (parts.length !== 4 || parts[0] !== 'kitani-provider/v1/apply' || parts[1] !== hotkey) return false;
-    const body = parts.slice(0, 3).join('|');
-    const mac = createHmac('sha256', this.key).update(body).digest('hex').slice(0, 32);
-    if (!safeEqual(mac, parts[3])) return false;
-    return Number(parts[2]) >= this.now();
-  }
 }
 
 export function safeEqual(a: string, b: string) {

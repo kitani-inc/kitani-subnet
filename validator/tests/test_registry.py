@@ -47,3 +47,40 @@ def test_registration_and_ownership_publish_together_from_chain():
     assert reg.view.registration("a") == {"registered": True, "owner": "c2"}
     assert reg.view.registration("b") == {"registered": False}
     assert first.registration("a") == {"registered": True, "owner": "c1"}
+
+
+def test_private_owner_snapshot_reports_its_subnet_and_refuses_stale_evidence(monkeypatch):
+    import json
+    from http.server import ThreadingHTTPServer
+    from threading import Thread
+    from urllib.error import HTTPError
+    from urllib.request import urlopen
+
+    from kitani_validator.registry import handler
+
+    now = [1000]
+    monkeypatch.setattr("kitani_validator.registry.time.time", lambda: now[0])
+    reg = Registry(Mock(), 132)
+    reg.subtensor.subnets.metagraph.return_value = SimpleNamespace(
+        hotkeys=["hot"], coldkeys=["cold"], uids=[0], block=10,
+    )
+    with ThreadingHTTPServer(("127.0.0.1", 0), handler(reg)) as server:
+        worker = Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        url = f"http://127.0.0.1:{server.server_port}/v1/"
+        try:
+            with pytest.raises(HTTPError) as err:
+                urlopen(url + "owners")
+            assert err.value.code == 503
+            reg.sync()
+            with urlopen(url + "owners") as res:
+                assert json.load(res) == {"owners": {"hot": "cold"}, "uids": {"hot": 0}, "block": 10, "netuid": 132, "synced_at": now[0]}
+            now[0] += 600
+            reg.sync()  # A stuck chain head must not become fresh solely because the RPC answered.
+            for path in ("owners", "registered/hot"):
+                with pytest.raises(HTTPError) as err:
+                    urlopen(url + path)
+                assert err.value.code == 503
+        finally:
+            server.shutdown()
+            worker.join()

@@ -1,0 +1,11 @@
+# SN132 ZDR rollout
+
+The provider portal owns operator verification. The gateway reads the same PostgreSQL database and the internal registry on every ZDR selection. The registry must expose a fresh SN132 `/v1/owners` snapshot with owners, UIDs, block and sync time.
+
+1. Save the current service image IDs and back up the existing `subnet_zdr_providers` rows in a restricted location. Deploy the registry first. Verify its block advances and every UID has an owner.
+2. As the database owner, apply `gateway/schema/104-coldkey-zdr.sql`, then `provider/schema/104-provider-coldkeys.sql` in a transaction and `deploy/grant-zdr-coldkeys.sql`. The existing service login also needs its normal provider, audit sequence and gateway permissions. No new wallet or KYC credentials are required.
+3. Fetch fresh JSON directly from the internal registry. Run `psql -X -v snapshot="$SNAPSHOT" -f deploy/migrate-zdr-coldkeys.sql` for the dry run. Inspect the counts. Run the same command with `-v apply=true` to commit. The transaction records its decisions by hotkey and never resets a later switch choice. A former enabled key missing from the registry stays in the migration history. Review ownership before granting it or another coldkey any new privileges.
+4. Deploy the gateway with the new policy, then the portal and updated API admin controls. Verify health, a fresh model/owner snapshot, anonymous management access returning 401, and that the enabled registered hotkeys still match before/after. Confirm signature login and cross-owner rejection against test wallets in a disposable environment.
+5. For a portal problem, suspend self-service and retain its database records while rolling forward. Keep the ownership-aware routing check in place. Restoring the old gateway would bypass the new policy for TEE miners. Keep an audit of all changes made after migration before attempting database recovery.
+
+An approved coldkey alone has no enabled routes. Kitani records previously approved hotkeys under their registered coldkey, with the manual review source when one exists. A new hotkey stays off until its verified owner enables it. Once an ownership change or deregistration appears in a fresh snapshot, the previous owner’s consent stops applying. The current registry view is subject to on-chain sync latency. Historical approval does not prove who owns a key today.

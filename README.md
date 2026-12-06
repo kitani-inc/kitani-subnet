@@ -78,8 +78,10 @@ Owner hotkey: `5CSEvx7KDfj47iSkwQoNVaT1WWkfw3uDmJgmNZZsAMQaJpgs`.
 This is a public verification key, not a wallet or signing secret. Verify it against Kitani's
 published announcement before pinning it; do not trust a replacement key supplied in an epoch response.
 
-### Operator-approved ZDR providers
+### ZDR verification and hotkey switches
 
-Kitani admins manage no-retention provider approvals at **Admin → ZDR providers** using the provider's canonical SS58 hotkey. The shared `subnet_zdr_providers` table is installed with `gateway/schema/101-subnet-zdr.sql`. Approval is operational trust, not TEE attestation; providers must still pass normal registration and model verification.
+Operators sign in to the [provider portal](https://provider.kitani.ai/#account) with their coldkey. Kitani reviews identity once per coldkey. A verified operator accepts the hotkey management agreement and can enable or disable each currently registered SN132 hotkey they own. New registrations start off. Existing enabled hotkeys with a confirmed current owner keep their setting. Reviewer suspensions take precedence.
 
-API2 sends eligible ZDR traffic only to `/internal/v1/zdr/chat/completions`. The gateway reads enabled approvals on each dispatch and retry and also permits currently verified TEE providers. It fails closed when the policy is unavailable. Revocation excludes new dispatches; it does not cancel requests already in flight. ZDR requests are never replayed to spot-check peers or reference servers. No approved capacity returns 429 for API2's existing ZDR-capable fallback. Deploy the schema and gateway before enabling this endpoint in API2.
+API2 sends eligible ZDR requests to `/internal/v1/zdr/chat/completions`. For each dispatch and retry, the gateway checks the current registry ownership, the verified coldkey, the session owner and the hotkey switch, alongside the existing model and capacity checks. This also applies to TEE miners. Disabling a hotkey stops new ZDR dispatches. Requests in flight can finish. Without eligible capacity the gateway returns 429 to API2 for its existing ZDR-capable fallback.
+
+See the [migration and recovery procedure](deploy/ZDR.md).

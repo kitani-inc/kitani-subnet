@@ -1,0 +1,132 @@
+import { decodeAddress, encodeAddress } from '@polkadot/util-crypto';
+import { randomBytes } from 'node:crypto';
+import { sha256hex, validHotkey, verifyHotkeySignature } from './crypto';
+import type { Deps } from './app';
+import type { SQL } from 'bun';
+
+export class HttpError extends Error {
+  constructor(public status: number, message: string) { super(message); }
+}
+
+const cookieName = 'kp_operator';
+const cookie = (token: string, age: number) =>
+  `${cookieName}=${token}; Path=/api; HttpOnly; Secure; SameSite=Strict; Max-Age=${age}`;
+const sessionDigest = (r: Request) => {
+  const token = (r.headers.get('cookie') ?? '').split(';').map(s => s.trim()).find(s => s.startsWith(cookieName + '='))?.slice(cookieName.length + 1);
+  return token && /^[A-Za-z0-9_-]{43}$/.test(token) ? sha256hex(token) : null;
+};
+const norm = (value: unknown) => {
+  try {
+    if (typeof value !== 'string' || value.length > 100) throw Error();
+    const bytes = decodeAddress(value);
+    if (bytes.length !== 32) throw Error();
+    return encodeAddress(bytes, 42);
+  } catch { throw new HttpError(400, 'Choose a Substrate coldkey with a 32-byte public key.'); }
+};
+const registryUnavailable = () => new HttpError(503, 'The SN132 ownership registry is unavailable. Please retry shortly.');
+export const managementVersion = 'coldkey-v1';
+export type OperatorSession = {coldkey: string; message: string; signature: string};
+
+export function createOperator(deps: Deps) {
+  function checkWrite(r: Request) {
+    if (r.headers.get('x-kitani-operator') !== '1' || r.headers.get('origin') !== new URL(deps.baseUrl).origin)
+      throw new HttpError(403, 'Use the provider portal to manage this account.');
+  }
+
+  async function session(r: Request): Promise<OperatorSession> {
+    const digest = sessionDigest(r);
+    const [row] = digest ? await deps.sql`SELECT coldkey,message,signature FROM provider_operator_sessions
+      WHERE digest=${digest} AND expires_at > now()` : [];
+    if (!row) throw new HttpError(401, 'Sign in with your coldkey.');
+    return row as OperatorSession;
+  }
+
+  async function challenge(raw: unknown) {
+    const coldkey = norm(raw);
+    const message = [new URL(deps.baseUrl).origin, 'Sign in to manage Kitani SN132 ZDR hotkeys.',
+      'Coldkey: ' + coldkey, 'Nonce: ' + randomBytes(24).toString('base64url'), 'Valid for 5 minutes. No transaction is authorized.'].join('\n');
+    await deps.sql`INSERT INTO provider_operator_challenges(digest,coldkey,expires_at)
+      VALUES(${sha256hex(message)},${coldkey},now() + interval '5 minutes')`;
+    return {message};
+  }
+
+  async function login(body: any) {
+    const coldkey = norm(body?.coldkey), message = body?.message, signature = body?.signature;
+    if (typeof message !== 'string' || message.length > 1024 || typeof signature !== 'string' || signature.length > 132)
+      throw new HttpError(400, 'Invalid wallet proof.');
+    const digest = sha256hex(message);
+    const [issued] = await deps.sql`SELECT 1 FROM provider_operator_challenges WHERE digest=${digest} AND coldkey=${coldkey} AND expires_at>now()`;
+    if (!issued || !(await verifyHotkeySignature(coldkey, message, signature))) throw new HttpError(403, 'Invalid or expired wallet proof.');
+    const token = randomBytes(32).toString('base64url');
+    await deps.sql.begin(async tx => {
+      const [used] = await tx`DELETE FROM provider_operator_challenges WHERE digest=${digest} AND coldkey=${coldkey} AND expires_at>now() RETURNING digest`;
+      if (!used) throw new HttpError(403, 'The challenge has already been used or expired.');
+      await tx`INSERT INTO provider_operator_sessions(digest,coldkey,message,signature,expires_at)
+        VALUES(${sha256hex(token)},${coldkey},${message},${signature},now()+ interval '1 hour')`;
+    });
+    return {coldkey, cookie: cookie(token, 3600)};
+  }
+
+  async function ownerOf(hotkey: string): Promise<string | null> {
+    if (!deps.ownerOf) throw registryUnavailable();
+    try { return await deps.ownerOf(hotkey); } catch { throw registryUnavailable(); }
+  }
+  async function requireOwner(coldkey: string, hotkey: string) {
+    if (!validHotkey(hotkey)) throw new HttpError(400, 'Invalid hotkey.');
+    if (await ownerOf(hotkey) !== coldkey) throw new HttpError(403, 'This hotkey is not registered to the signed-in coldkey.');
+  }
+
+  async function dashboard(coldkey: string) {
+    if (!deps.ownedMiners) throw registryUnavailable();
+    const miners = await deps.ownedMiners(coldkey).catch(() => { throw registryUnavailable(); });
+    const [verification, agreement, pending, rows] = await Promise.all([
+      deps.sql`SELECT status FROM subnet_zdr_coldkeys WHERE coldkey=${coldkey}`,
+      deps.sql`SELECT 1 FROM provider_operator_agreements WHERE coldkey=${coldkey} AND version=${managementVersion}`,
+      deps.sql`SELECT 1 FROM provider_applications WHERE coldkey=${coldkey} AND status='pending_review' LIMIT 1`,
+      miners.length ? deps.sql`SELECT hotkey,coldkey,enabled,operator_blocked FROM subnet_zdr_providers WHERE hotkey = ANY(string_to_array(${miners.map(m => m.hotkey).join(',')}, ','))` : [],
+    ]);
+    const lookup = new Map(rows.map((row: any) => [row.hotkey, row]));
+    const status = verification[0]?.status ?? (pending.length ? 'pending_review' : 'unverified');
+    return {coldkey, verification_status: status, agreement_version: managementVersion, agreement_accepted: !!agreement.length,
+      miners: miners.map(m => {
+        const row: any = lookup.get(m.hotkey);
+        return {...m, enabled: status === 'verified' && row?.enabled === true && row?.coldkey === coldkey && !row.operator_blocked,
+          blocked: row?.operator_blocked === true};
+      })};
+  }
+  async function accept(tx: SQL, actor: OperatorSession) {
+    const text = deps.managementAgreement;
+    if (!text) throw new HttpError(503,'Hotkey terms are unavailable.');
+    const [verification] = await tx`SELECT status FROM subnet_zdr_coldkeys WHERE coldkey=${actor.coldkey}`;
+    if (verification?.status !== 'verified') throw new HttpError(403,'Your coldkey must be verified first.');
+    await tx`INSERT INTO provider_operator_agreements(coldkey,version,agreement_text,agreement_sha256,login_message,login_signature)
+      VALUES(${actor.coldkey},${managementVersion},${text},${sha256hex(text)},${actor.message},${actor.signature}) ON CONFLICT DO NOTHING`;
+  }
+  async function setEnabled(coldkey: string, hotkey: string, enabled: unknown) {
+    if (!validHotkey(hotkey) || typeof enabled !== 'boolean') throw new HttpError(400,'Choose a registered hotkey and a boolean switch value.');
+    await deps.sql.begin(async tx => {
+      const [verification] = await tx`SELECT status FROM subnet_zdr_coldkeys WHERE coldkey=${coldkey} FOR UPDATE`;
+      if (verification?.status !== 'verified') throw new HttpError(403,'Your coldkey must be verified.');
+      await requireOwner(coldkey, hotkey);
+      if (enabled) {
+        const [terms] = await tx`SELECT 1 FROM provider_operator_agreements WHERE coldkey=${coldkey} AND version=${managementVersion}`;
+        if (!terms) throw new HttpError(409,'Accept the hotkey management terms first.');
+        const [updated] = await tx`INSERT INTO subnet_zdr_providers(hotkey,coldkey,enabled) VALUES(${hotkey},${coldkey},true)
+          ON CONFLICT(hotkey) DO UPDATE SET coldkey=EXCLUDED.coldkey,enabled=true,updated_at=now(),
+          label=CASE WHEN subnet_zdr_providers.coldkey IS DISTINCT FROM EXCLUDED.coldkey THEN '' ELSE subnet_zdr_providers.label END
+          WHERE NOT subnet_zdr_providers.operator_blocked RETURNING hotkey`;
+        if (!updated) throw new HttpError(403,'Kitani has suspended this hotkey.');
+      } else {
+        await tx`UPDATE subnet_zdr_providers SET enabled=false,updated_at=now() WHERE hotkey=${hotkey} AND coldkey=${coldkey} AND enabled`;
+      }
+      await tx`INSERT INTO provider_audit(actor,action,detail) VALUES(${coldkey},${enabled ? 'zdr_enabled' : 'zdr_disabled'},${hotkey})`;
+    });
+    return {hotkey, enabled};
+  }
+  async function logout(r: Request) {
+    const digest = sessionDigest(r);
+    if (digest) await deps.sql`DELETE FROM provider_operator_sessions WHERE digest=${digest}`;
+    return cookie('',0);
+  }
+  return {session, checkWrite, challenge, login, dashboard, accept, ownerOf, requireOwner, setEnabled, logout};
+}

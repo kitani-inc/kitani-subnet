@@ -7,7 +7,7 @@
 <meta name="robots" content="noindex, nofollow">
 <title>Provider Review</title>
 <link rel="preload" href="/inter-variable.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="stylesheet" href="/portal.css?v=069f01d">
+<link rel="stylesheet" href="/portal.css?v=coldkey1">
 </head>
 <body>
 <header class="site-header"><div class="frame flex h-16 items-center gap-4">
@@ -23,9 +23,19 @@
     <div class="flex flex-wrap items-center justify-between gap-4"><h1 class="text-[28px] leading-tight font-medium tracking-tight">Applications</h1>
       <div class="flex flex-wrap items-center gap-2"><select id="filter" class="w-48" aria-label="Application status"><option value="">Open and decided</option><option value="pending_review">Under review</option><option value="awaiting_id">Waiting for ID</option><option value="approved">Approved</option><option value="rejected">Rejected</option><option value="withdrawn">Withdrawn</option></select>
       <button class="btn btn-secondary h-10" id="show-audit" type="button" aria-expanded="false" aria-controls="audit">Audit log</button></div></div>
-    <div class="table-wrap mt-6"><table class="data"><thead><tr><th>Submitted</th><th>Status</th><th>Operator</th><th>Hotkey</th><th>Host</th><th>ZDR</th></tr></thead><tbody id="rows"></tbody></table></div>
+    <div class="table-wrap mt-6"><table class="data"><thead><tr><th>Submitted</th><th>Status</th><th>Operator</th><th>Coldkey</th><th>Host</th><th>Application hotkey</th><th>Hotkey ZDR</th></tr></thead><tbody id="rows"></tbody></table></div>
     <div id="detail" class="mt-8 scroll-mt-20"></div>
     <div id="audit" class="reveal mt-10 hidden"></div>
+    <details class="mt-10 border-t border-line pt-5"><summary class="cursor-pointer text-sm text-ink-2">Revoke a coldkey’s verification</summary>
+      <form id="revoke-coldkey" class="panel mt-4 max-w-xl">
+        <label class="label" for="revoke-address">Operator coldkey</label>
+        <input id="revoke-address" class="input font-mono text-[13px]" required spellcheck="false" autocomplete="off" placeholder="5F…">
+        <label class="label mt-4" for="revoke-note">Reason</label>
+        <textarea id="revoke-note" class="input" required maxlength="2000"></textarea>
+        <button class="btn btn-danger mt-4" type="submit">Revoke verification</button>
+        <p class="mt-3 text-sm empty:hidden" id="revoke-result" role="status"></p>
+      </form>
+    </details>
   </div>
 </main>
 <dialog id="confirm" class="confirm" aria-labelledby="confirm-text">
@@ -95,9 +105,9 @@
     const applications = shown = more === true ? shown.concat(page) : page;
     $('rows').innerHTML = (applications.length ? applications.map(a => `<tr class="click" data-id="${a.id}" tabindex="0" aria-label="Open application from ${esc(a.legal_name)}"><td>${when(a.id_submitted_at || a.created_at)}</td>
       <td>${status(a.status)}</td><td><span class="text-ink">${esc(a.legal_name)}</span><div class="text-xs text-muted">${esc(a.email)}</div></td>
-      <td class="font-mono text-xs">${esc(a.hotkey.slice(0, 8))}…${esc(a.hotkey.slice(-4))}</td><td>${esc(a.hosting_provider)}</td><td>${a.zdr_enabled ? '<span class="status ok">On</span>' : '–'}</td></tr>`).join('')
-      : '<tr><td colspan="6" class="muted">No applications with this status.</td></tr>')
-      + (next_offset !== null && next_offset !== undefined ? '<tr><td colspan="6"><button type="button" id="more">Load more</button></td></tr>' : '');
+      <td class="font-mono text-xs">${a.coldkey ? esc(a.coldkey.slice(0, 8) + '…' + a.coldkey.slice(-4)) : 'Legacy application'}</td><td>${esc(a.hosting_provider)}</td><td class="font-mono text-xs">${esc(a.hotkey.slice(0,8) + '…' + a.hotkey.slice(-4))}</td><td>${a.zdr_enabled ? '<span class="status ok">On</span>' : 'Off'}</td></tr>`).join('')
+      : '<tr><td colspan="7" class="muted">No applications with this status.</td></tr>')
+      + (next_offset !== null && next_offset !== undefined ? '<tr><td colspan="7"><button type="button" id="more">Load more</button></td></tr>' : '');
     if ($('more')) $('more').onclick = () => list(true);
     document.querySelectorAll('tr.click').forEach(tr => {
       tr.onclick = () => open(tr.dataset.id);
@@ -120,13 +130,15 @@
     $('detail').innerHTML = `<div class="panel reveal">
       <div class="flex flex-wrap items-center justify-between gap-3"><h2 class="text-xl font-medium tracking-tight">${esc(a.legal_name)}</h2><span class="text-[13px]">${status(a.status)}</span></div>
       <dl class="meta mt-6">
-        <dt>Hotkey</dt><dd><code>${esc(a.hotkey)}</code> <a class="ml-1" href="https://subnet.kitani.ai/leaderboard" target="_blank" rel="noopener">Leaderboard ↗</a></dd>
+        <dt>Operator coldkey</dt><dd><code>${esc(a.coldkey) || 'Legacy application'}</code></dd>
+        ${!a.coldkey && a.status === 'pending_review' ? `<dt>Current registered coldkey</dt><dd><code>${esc(a.registered_coldkey) || 'Registry ownership unavailable'}</code></dd>` : ''}
+        <dt>Application hotkey</dt><dd><code>${esc(a.hotkey)}</code> <a class="ml-1" href="https://subnet.kitani.ai/leaderboard" target="_blank" rel="noopener">Leaderboard ↗</a></dd>
         <dt>Entity</dt><dd>${esc(a.entity)}</dd><dt>Registration no.</dt><dd>${esc(a.registration_number) || '–'}</dd>
         <dt>Address</dt><dd>${esc(a.address)}</dd><dt>Email</dt><dd><a href="mailto:${esc(a.email)}">${esc(a.email)}</a></dd>
         <dt>Host</dt><dd>${esc(a.hosting_provider)}</dd><dt>Models</dt><dd>${esc(a.models)}</dd>
         <dt>Signed by</dt><dd>${esc(a.signer_name)}, ${esc(a.signer_title)} · ${when(a.signed_at)} · IP ${esc(a.signed_ip)}</dd>
         <dt>Agreement</dt><dd>${esc(a.agreement_version)} · <code>${esc(a.agreement_sha256)}</code></dd>
-        <dt>Hotkey proof</dt><dd class="grid gap-1.5"><code class="w-fit">${esc(a.hotkey_message)}</code><code class="w-fit">${esc(a.hotkey_signature)}</code></dd>
+        <dt>Wallet proof</dt><dd class="grid gap-1.5"><code class="w-fit">${esc(a.coldkey_message || a.hotkey_message)}</code><code class="w-fit">${esc(a.coldkey_signature || a.hotkey_signature)}</code></dd>
         <dt>ID type</dt><dd>${esc(a.id_document_type || '–')} · uploaded ${when(a.id_submitted_at)}</dd>
         ${a.reviewed_at ? `<dt>Reviewed</dt><dd>${when(a.reviewed_at)} by ${esc(a.reviewed_by)}${a.review_note ? ' · ' + esc(a.review_note) : ''}</dd>` : ''}
       </dl>
@@ -136,16 +148,18 @@
       <h3 class="${h}">Signed agreement</h3><div class="agreement-raw" tabindex="0" role="region" aria-label="Signed agreement">${esc(a.agreement_text)}</div>
       <h3 class="${h}"><label for="note">Decision</label></h3>
       <textarea id="note" class="input font-sans! text-sm!" placeholder="Note (shown to the applicant if rejected)"></textarea>
+      ${!a.coldkey && a.status === 'pending_review' ? (a.registered_coldkey ? `<label class="mt-4 flex items-start gap-3 text-[13px] text-ink-2"><input class="checkbox" type="checkbox" id="check-owner"><span>I independently verified that this applicant controls the current registered coldkey <code class="break-all">${esc(a.registered_coldkey)}</code>.</span></label>` : '<p class="mt-4 text-sm text-warn">Current coldkey ownership is unavailable. Refresh before approving this legacy application.</p>') : ''}
       <div class="mt-4 flex flex-wrap gap-2">
-        ${a.status === 'pending_review' ? '<button class="btn btn-primary" data-d="approve" data-label="Approve for ZDR">Approve for ZDR</button>' : ''}
+        ${a.status === 'pending_review' ? `<button class="btn btn-primary" data-d="approve" data-label="Approve verification" ${!a.coldkey ? 'disabled' : ''}>Approve verification</button>` : ''}
         ${['pending_review', 'awaiting_id'].includes(a.status) ? '<button class="btn btn-secondary" data-d="reject" data-label="Reject">Reject</button>' : ''}
         ${a.status === 'approved' ? '<button class="btn btn-danger" data-d="revoke" data-label="Revoke approval">Revoke ZDR approval</button>' : ''}
         ${documents.some(d => !d.purged_at) ? '<button class="btn btn-secondary" id="purge">Delete ID documents now</button>' : ''}
       </div><p class="err-text empty:hidden" id="d-err" role="alert"></p></div>`;
+    if ($('check-owner')) $('check-owner').onchange = () => { document.querySelector('[data-d="approve"]').disabled = !$('check-owner').checked; };
     document.querySelectorAll('[data-d]').forEach(b => b.onclick = async () => {
-      const verb = { approve: 'Approve', reject: 'Reject', revoke: 'Revoke ZDR approval for' }[b.dataset.d];
-      if (!await ask(`${verb} ${a.legal_name} (${a.hotkey.slice(0, 8)}…)?`, { label: b.dataset.label, danger: b.dataset.d !== 'approve' })) return;
-      try { await api(`/api/admin/applications/${id}/decision`, { method: 'POST', body: JSON.stringify({ decision: b.dataset.d, note: $('note').value }) }); await list(); open(id); }
+      const verb = { approve: 'Verify the coldkey for', reject: 'Reject the application from', revoke: a.coldkey ? 'Revoke coldkey verification and disable every linked ZDR hotkey for' : 'Revoke ZDR for the legacy hotkey of' }[b.dataset.d];
+      if (!await ask(`${verb} ${a.legal_name} (${a.coldkey || (b.dataset.d === 'approve' && a.registered_coldkey) || a.hotkey})?`, { label: b.dataset.label, danger: b.dataset.d !== 'approve' })) return;
+      try { await api(`/api/admin/applications/${id}/decision`, { method: 'POST', body: JSON.stringify({ decision: b.dataset.d, note: $('note').value, ...(!a.coldkey && b.dataset.d === 'approve' && $('check-owner')?.checked ? { confirmed_coldkey: a.registered_coldkey } : {}) }) }); await list(); open(id); }
       catch (e) { $('d-err').textContent = e.message; }
     });
     if ($('purge')) $('purge').onclick = async () => {
@@ -155,6 +169,22 @@
     };
     $('detail').scrollIntoView({ behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
   }
+
+  $('revoke-coldkey').onsubmit = async event => {
+    event.preventDefault();
+    const coldkey = $('revoke-address').value.trim(), note = $('revoke-note').value.trim();
+    $('revoke-result').textContent = '';
+    if (!await ask('Revoke verification for ' + coldkey + '? Every linked ZDR hotkey for this coldkey will be disabled.', { label: 'Revoke verification', danger: true })) return;
+    event.submitter.disabled = true;
+    try {
+      const result = await api('/api/admin/coldkeys/' + encodeURIComponent(coldkey) + '/revoke', {method:'POST',body:JSON.stringify({note})});
+      $('revoke-coldkey').reset();
+      $('revoke-result').textContent = 'Verification revoked. Hotkeys disabled: ' + result.disabled + '.';
+      await list();
+      $('detail').replaceChildren();
+    } catch (e) { $('revoke-result').textContent = e.message; }
+    finally { event.submitter.disabled = false; }
+  };
 
   $('show-audit').onclick = async () => {
     const { audit } = await api('/api/admin/audit');

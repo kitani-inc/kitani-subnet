@@ -2,9 +2,11 @@ import { decodeAddress, encodeAddress } from '@polkadot/util-crypto';
 import type { SQL } from 'bun';
 import { randomBytes, randomUUID } from 'node:crypto';
 import type { Mailer } from './crypto';
-import { Challenges, LoginLinks, Sessions, Vault, safeEqual, sha256hex, validHotkey, verifyHotkeySignature } from './crypto';
+import { LoginLinks, Sessions, Vault, safeEqual, sha256hex, validHotkey } from './crypto';
 
-export const AGREEMENT_VERSION = 'v2';
+import { createOperator, HttpError, managementVersion } from './operator';
+
+export const AGREEMENT_VERSION = 'v3';
 const MAX_DOC_BYTES = 10 * 1024 * 1024;
 export const DOC_RETENTION_DAYS = 30;
 /** An application with ID submitted but never reviewed is withdrawn (and its documents purged) after this. */
@@ -16,7 +18,9 @@ export const ADMIN_PAGE = 100;
 export interface Deps {
   sql: SQL;
   agreement: string;                       // template with {{placeholders}}
-  challenges: Challenges;
+  managementAgreement?: string;
+  ownerOf?: (hotkey: string) => Promise<string | null>; // null means unregistered; throw on stale or unavailable data
+  ownedMiners?: (coldkey: string) => Promise<{hotkey:string; uid:number}[]>;
   vault: Vault;
   sessions: Sessions;
   links: LoginLinks;
@@ -31,7 +35,6 @@ export interface Deps {
   publicDir: string;
 }
 
-class HttpError extends Error { constructor(public status: number, message: string) { super(message); } }
 const bad = (m: string) => new HttpError(400, m);
 const json = (body: unknown, status = 200, headers: Record<string, string> = {}) =>
   new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json', 'cache-control': 'no-store', ...headers } });
@@ -55,7 +58,7 @@ function details(body: any): Details {
 
 const longDate = (d: Date) => d.toLocaleDateString('en-US', { timeZone: 'UTC', year: 'numeric', month: 'long', day: 'numeric' });
 
-export function renderAgreement(template: string, d: Details & { hotkey: string }, date: Date) {
+export function renderAgreement(template: string, d: Details & { hotkey: string; coldkey?: string }, date: Date) {
   const values: Record<string, string> = { ...d, registration_number: d.registration_number || 'none', date: longDate(date) };
   return template.replace(/\{\{(\w+)\}\}/g, (_, k) => {
     if (!(k in values)) throw new Error('agreement placeholder ' + k);
@@ -87,6 +90,8 @@ export class Limiter {
 }
 
 export function createApp(deps: Deps) {
+  const operator = createOperator(deps);
+  const operatorLogin = new Limiter(60, 600_000), challengeBudget = new Limiter(120,60_000), operatorWrites = new Limiter(120, 600_000);
   const now = deps.now ?? (() => new Date());
   const writes = new Limiter(30, 3600_000), admin = new Limiter(20, 600_000);
   // Behind our own Caddy: the last X-Forwarded-For hop is the one it added (earlier ones are client-supplied).
@@ -106,20 +111,20 @@ export function createApp(deps: Deps) {
 
   async function account(hotkey: string) {
     if (!validHotkey(hotkey)) throw bad('not a valid SS58 hotkey');
-    const [board, registered, checks, zdr, apps] = await Promise.all([
+    const [board, registered, checks, zdr] = await Promise.all([
       deps.gateway('/v1/subnet/leaderboard').catch(() => null),
       deps.registered(hotkey).catch(() => null),
       deps.sql`SELECT kind, model, ok, detail, created_at FROM subnet_checks
         WHERE hotkey=${hotkey} AND created_at > now() - interval '24 hours' AND kind <> 'liveness'
         ORDER BY created_at DESC LIMIT 50`,
-      deps.sql`SELECT enabled FROM subnet_zdr_providers WHERE hotkey=${hotkey}`,
-      deps.sql`SELECT status, created_at, id_submitted_at, reviewed_at, review_note FROM provider_applications
-        WHERE hotkey=${hotkey} ORDER BY created_at DESC LIMIT 1`,
+      deps.sql`SELECT z.enabled,z.coldkey,z.operator_blocked,k.status FROM subnet_zdr_providers z
+        LEFT JOIN subnet_zdr_coldkeys k ON k.coldkey=z.coldkey WHERE z.hotkey=${hotkey}`,
     ]);
     const liveness = await deps.sql`SELECT COUNT(*) FILTER (WHERE ok)::int AS ok, COUNT(*)::int AS n FROM subnet_checks
       WHERE hotkey=${hotkey} AND kind='liveness' AND created_at > now() - interval '24 hours'`;
     const m = board?.miners?.find((x: any) => x.hotkey === hotkey) ?? null;
-    const app = apps[0] ?? null;
+    const owner = zdr[0]?.enabled ? await operator.ownerOf(hotkey).catch(() => null) : null;
+    const enabled = !!owner && zdr[0]?.coldkey === owner && zdr[0]?.status === 'verified' && !zdr[0]?.operator_blocked;
     return {
       hotkey, registered,
       epoch: board?.epoch ?? null,
@@ -134,35 +139,37 @@ export function createApp(deps: Deps) {
           reason: c.ok ? null : reason, at: c.created_at,
           gates_epoch: !c.ok && !admission };
       }),
-      zdr: { approved: zdr[0]?.enabled === true,
-        application: app && { status: app.status, submitted: app.created_at, id_submitted: app.id_submitted_at, reviewed: app.reviewed_at,
-          note: app.status === 'rejected' ? app.review_note : '' } },
+      zdr: { approved: enabled, enabled },
     };
   }
 
   async function apply(r: Request, body: any) {
     const hotkey = String(body?.hotkey ?? '');
     if (!validHotkey(hotkey)) throw bad('not a valid SS58 hotkey');
-    if (!deps.challenges.check(hotkey, body?.message)) throw bad('the message to sign has expired or is wrong; get a new one');
-    if (!(await verifyHotkeySignature(hotkey, body.message, String(body?.signature ?? '')))) throw bad('signature does not match this hotkey');
-    // Only miners on the subnet apply: a fresh key costs nothing, a registration costs TAO.
-    const registered = await deps.registered(hotkey).catch(() => null);
-    if (registered === null) throw new HttpError(503, 'the miner registry is unavailable; try again shortly');
-    if (!registered) throw bad('this hotkey is not registered on the subnet; register it, then apply');
+    operator.checkWrite(r);
+    const actor = await operator.session(r);
+    await operator.requireOwner(actor.coldkey, hotkey);
     if (body?.accept !== true) throw bad('you must accept the agreement');
     if (body?.agreement_version !== AGREEMENT_VERSION) throw bad('the agreement changed; reload the page');
     const d = details(body);
-    const open = await deps.sql`SELECT status FROM provider_applications WHERE hotkey=${hotkey} AND status IN ('awaiting_id','pending_review','approved')`;
-    if (open.some((a: any) => a.status !== 'awaiting_id')) throw new HttpError(409, 'this hotkey already has an application under review or approved');
-    if (open.length) await deps.sql`UPDATE provider_applications SET status='withdrawn', upload_token_sha256=NULL WHERE hotkey=${hotkey} AND status='awaiting_id'`;
-    const signedAt = now(), text = renderAgreement(deps.agreement, { ...d, hotkey }, signedAt), hash = sha256hex(text);
-    if (body?.agreement_sha256 && body.agreement_sha256 !== hash) throw bad('the agreement you saw differs from the one being signed; review it again');
+    const signedAt = now(), text = renderAgreement(deps.agreement, { ...d, hotkey, coldkey: actor.coldkey }, signedAt), hash = sha256hex(text);
+    if (body?.agreement_sha256 !== hash) throw bad('the agreement you saw differs from the one being signed; review it again');
     const id = randomUUID(), token = randomBytes(32).toString('base64url');
-    await deps.sql`INSERT INTO provider_applications(id,hotkey,status,legal_name,entity,registration_number,address,email,hosting_provider,models,
-        signer_name,signer_title,agreement_version,agreement_text,agreement_sha256,signed_at,signed_ip,signed_user_agent,hotkey_message,hotkey_signature,upload_token_sha256)
-      VALUES(${id},${hotkey},'awaiting_id',${d.legal_name},${d.entity},${d.registration_number},${d.address},${d.email},${d.hosting_provider},${d.models},
-        ${d.signer_name},${d.signer_title},${AGREEMENT_VERSION},${text},${hash},${signedAt},${ip(r)},${(r.headers.get('user-agent') ?? '').slice(0, 300)},
-        ${body.message},${String(body.signature).replace(/^0x/, '')},${sha256hex(token)})`;
+    await deps.sql.begin(async tx => {
+      await tx`SELECT pg_advisory_xact_lock(hashtextextended(${actor.coldkey},0))`;
+      const [verified] = await tx`SELECT status FROM subnet_zdr_coldkeys WHERE coldkey=${actor.coldkey}`;
+      if (verified) throw new HttpError(409, 'This coldkey already has a verification decision. Contact the reviewer if needed.');
+      const [pending] = await tx`SELECT 1 FROM provider_applications WHERE status='pending_review'
+        AND (coldkey=${actor.coldkey} OR (coldkey IS NULL AND hotkey=${hotkey})) LIMIT 1`;
+      if (pending) throw new HttpError(409, 'There is already an application under review.');
+      await tx`UPDATE provider_applications SET status='withdrawn',upload_token_sha256=NULL
+        WHERE coldkey=${actor.coldkey} AND status='awaiting_id'`;
+      await tx`INSERT INTO provider_applications(id,coldkey,hotkey,status,legal_name,entity,registration_number,address,email,hosting_provider,models,
+          signer_name,signer_title,agreement_version,agreement_text,agreement_sha256,signed_at,signed_ip,signed_user_agent,coldkey_message,coldkey_signature,upload_token_sha256)
+        VALUES(${id},${actor.coldkey},${hotkey},'awaiting_id',${d.legal_name},${d.entity},${d.registration_number},${d.address},${d.email},${d.hosting_provider},${d.models},
+          ${d.signer_name},${d.signer_title},${AGREEMENT_VERSION},${text},${hash},${signedAt},${ip(r)},${(r.headers.get('user-agent') ?? '').slice(0,300)},
+          ${actor.message},${actor.signature},${sha256hex(token)})`;
+    });
     return { id, upload_token: token, agreement_sha256: hash, signed_at: signedAt.toISOString() };
   }
 
@@ -205,34 +212,64 @@ export function createApp(deps: Deps) {
     return { status: 'pending_review' };
   }
 
+  async function revokeColdkey(tx: SQL, coldkey: string) {
+    const [row] = await tx`UPDATE subnet_zdr_coldkeys SET status='revoked',updated_at=now() WHERE coldkey=${coldkey} RETURNING coldkey`;
+    if (!row) throw new HttpError(404,'No verification record for this coldkey.');
+    const disabled = await tx`UPDATE subnet_zdr_providers SET enabled=false,updated_at=now() WHERE coldkey=${coldkey} AND enabled RETURNING hotkey`;
+    return disabled.length;
+  }
+
   async function decide(r: Request, email: string, id: string, body: any) {
     const decision = body?.decision, note = typeof body?.note === 'string' ? body.note.slice(0, 2000) : '';
     if (!['approve', 'reject', 'revoke'].includes(decision)) throw bad('decision must be approve, reject or revoke');
-    const [app] = await deps.sql`SELECT hotkey, status, legal_name FROM provider_applications WHERE id=${id}`;
-    if (!app) throw new HttpError(404, 'no such application');
-    await deps.sql.begin(async tx => {
+    const app = await deps.sql.begin(async tx => {
+      const [app] = await tx`SELECT hotkey,coldkey,status,email,legal_name,agreement_version FROM provider_applications WHERE id=${id} FOR UPDATE`;
+      if (!app) throw new HttpError(404, 'no such application');
       if (decision === 'approve') {
         if (app.status !== 'pending_review') throw bad('only applications with ID submitted can be approved');
-        await tx`INSERT INTO subnet_zdr_providers(hotkey,label,enabled) VALUES(${app.hotkey},${String(app.legal_name).slice(0, 100)},true)
-          ON CONFLICT(hotkey) DO UPDATE SET enabled=true, label=EXCLUDED.label, updated_at=now()`;
-        await tx`UPDATE provider_applications SET status='approved', reviewed_at=now(), reviewed_by=${email}, review_note=${note} WHERE id=${id}`;
+        const coldkey = await operator.ownerOf(app.hotkey);
+        if (!coldkey || (app.coldkey && app.coldkey !== coldkey))
+          throw new HttpError(409,'The registered owner changed or the hotkey is no longer registered. Review it again with the correct wallet.');
+        if (!app.coldkey && app.agreement_version === 'v2' && body?.confirmed_coldkey !== coldkey)
+          throw new HttpError(409,'Verify the applicant controls the current coldkey before approving this legacy application.');
+        const [verified] = await tx`INSERT INTO subnet_zdr_coldkeys(coldkey,status,verification_method,verification_source,source_application_id)
+          VALUES(${coldkey},'verified','manual','portal_manual_review',${id})
+          ON CONFLICT(coldkey) DO UPDATE SET updated_at=now() WHERE subnet_zdr_coldkeys.status='verified' RETURNING coldkey`;
+        if (!verified) throw new HttpError(409,'This coldkey has a reviewer revocation. Resolve it before approval.');
+        // A pending v2 agreement already requested routing for this one named hotkey.
+        // v3 operators choose their enabled hotkeys after review.
+        if (app.agreement_version === 'v2') {
+          await tx`INSERT INTO subnet_zdr_providers(hotkey,coldkey,enabled) VALUES(${app.hotkey},${coldkey},true)
+            ON CONFLICT(hotkey) DO UPDATE SET coldkey=EXCLUDED.coldkey,enabled=true,updated_at=now()
+            WHERE NOT subnet_zdr_providers.operator_blocked AND (subnet_zdr_providers.coldkey IS NULL OR subnet_zdr_providers.coldkey=EXCLUDED.coldkey)`;
+        }
+        await tx`UPDATE provider_applications SET coldkey=${coldkey},status='approved',reviewed_at=now(),reviewed_by=${email},review_note=${note} WHERE id=${id}`;
       } else if (decision === 'reject') {
-        if (!['pending_review', 'awaiting_id'].includes(app.status)) throw bad('only open applications can be rejected');
-        await tx`UPDATE provider_applications SET status='rejected', reviewed_at=now(), reviewed_by=${email}, review_note=${note}, upload_token_sha256=NULL WHERE id=${id}`;
+        if (!['pending_review','awaiting_id'].includes(app.status)) throw bad('only open applications can be rejected');
+        await tx`UPDATE provider_applications SET status='rejected',reviewed_at=now(),reviewed_by=${email},review_note=${note},upload_token_sha256=NULL WHERE id=${id}`;
       } else {
         if (app.status !== 'approved') throw bad('only approved applications can be revoked');
-        await tx`UPDATE subnet_zdr_providers SET enabled=false, updated_at=now() WHERE hotkey=${app.hotkey}`;
-        await tx`UPDATE provider_applications SET status='rejected', reviewed_at=now(), reviewed_by=${email}, review_note=${note || 'approval revoked'} WHERE id=${id}`;
+        if (app.coldkey) {
+          const [source] = await tx`SELECT source_application_id FROM subnet_zdr_coldkeys WHERE coldkey=${app.coldkey} FOR UPDATE`;
+          if (!source || source.source_application_id !== id)
+            throw new HttpError(409,'This application is not the source of the current verification. Review the coldkey directly to revoke it.');
+          await revokeColdkey(tx, app.coldkey);
+        } else {
+          await tx`UPDATE subnet_zdr_providers SET enabled=false,operator_blocked=true,updated_at=now() WHERE hotkey=${app.hotkey} AND coldkey IS NULL`;
+        }
+        await tx`UPDATE provider_applications SET status='rejected',reviewed_at=now(),reviewed_by=${email},review_note=${note || 'approval revoked'} WHERE id=${id}`;
       }
+      const subject = app.coldkey || (decision === 'approve' ? body?.confirmed_coldkey : null) || app.hotkey;
+      await tx`INSERT INTO provider_audit(actor,action,application_id,detail,ip) VALUES(${email},${decision},${id},${subject + (note ? ' '+note : '')},${ip(r)})`;
+      return app;
     });
-    await audit(email, decision, id, note, r);
     if (deps.mail) {
-      const [a] = await deps.sql`SELECT email, hotkey FROM provider_applications WHERE id=${id}`;
+      const a = app;
       const text = decision === 'approve'
-        ? `Your ZDR provider application for hotkey ${a.hotkey} is approved. ZDR traffic is routed to it from its next connection; no restart is needed.\n\nStatus: ${deps.baseUrl}/#account?hotkey=${a.hotkey}`
+        ? `Your SN132 coldkey has been verified. Sign in with your coldkey to choose which registered hotkeys can receive ZDR traffic.\n\nStatus: ${deps.baseUrl}/#account?hotkey=${a.hotkey}`
         : decision === 'reject'
         ? `Your ZDR provider application for hotkey ${a.hotkey} was not approved.${note ? `\n\nReviewer's note: ${note}` : ''}\n\nQuestions: zdrp@kitani.ai`
-        : `ZDR approval for hotkey ${a.hotkey} has been revoked.${note ? `\n\nReason: ${note}` : ''}\n\nQuestions: zdrp@kitani.ai`;
+        : `Your ZDR approval has been revoked.${note ? `\n\nReason: ${note}` : ''}\n\nQuestions: zdrp@kitani.ai`;
       await deps.mail(a.email, decision === 'approve' ? 'Your Kitani ZDR application is approved' : 'Your Kitani ZDR application', text)
         .catch(e => console.error('decision email', e));
     }
@@ -241,6 +278,8 @@ export function createApp(deps: Deps) {
 
   /** Delete document ciphertext 30 days after a decision; withdraw applications left unreviewed for 60 days. */
   async function purgeExpired() {
+    await deps.sql`DELETE FROM provider_operator_challenges WHERE expires_at <= now()`;
+    await deps.sql`DELETE FROM provider_operator_sessions WHERE expires_at <= now()`;
     await deps.sql`UPDATE provider_applications SET status='withdrawn', upload_token_sha256=NULL,
         review_note='withdrawn: not reviewed within ' || ${PENDING_RETENTION_DAYS}::text || ' days'
       WHERE status='pending_review' AND id_submitted_at < now() - make_interval(days => ${PENDING_RETENTION_DAYS})`;
@@ -285,16 +324,45 @@ export function createApp(deps: Deps) {
     if (m === 'GET' && p === '/health') return new Response('ok');
     if (m === 'GET' && p === '/api/config') return json({ agreement_version: AGREEMENT_VERSION, email_login: !!deps.mail });
     if (m === 'GET' && p === '/api/account') return json(await account(url.searchParams.get('hotkey') ?? ''));
-    if (m === 'GET' && p === '/api/challenge') {
-      const hotkey = url.searchParams.get('hotkey') ?? '';
-      if (!validHotkey(hotkey)) throw bad('not a valid SS58 hotkey');
-      return json({ message: deps.challenges.issue(hotkey) });
+    if (p === '/api/operator' || p.startsWith('/api/operator/')) {
+      if (m !== 'GET') {
+        operator.checkWrite(r);
+        const limit = p === '/api/operator/challenge' || p === '/api/operator/session' ? operatorLogin : operatorWrites;
+        if (!limit.take(ip(r))) throw new HttpError(429, 'Too many attempts. Please try again later.');
+      }
+      if (m === 'POST' && p === '/api/operator/challenge') {
+        if (!challengeBudget.take('portal')) throw new HttpError(429,'Too many wallet sign-ins. Please retry shortly.');
+        return json(await operator.challenge((await r.json().catch(() => null))?.coldkey));
+      }
+      if (m === 'POST' && p === '/api/operator/session') {
+        const res = await operator.login(await r.json().catch(() => null));
+        return json({coldkey:res.coldkey},200,{'set-cookie':res.cookie});
+      }
+      if (m === 'DELETE' && p === '/api/operator/session') return json({ok:true},200,{'set-cookie':await operator.logout(r)});
+      const actor = await operator.session(r);
+      if (m === 'GET' && p === '/api/operator') return json(await operator.dashboard(actor.coldkey));
+      if (p === '/api/operator/agreement') {
+        if (m === 'GET') return json({version:managementVersion,text:deps.managementAgreement});
+        if (m === 'POST') {
+          const body = await r.json().catch(() => null);
+          if (body?.version !== managementVersion || body?.accepted !== true) throw bad('Review and accept the current terms.');
+          await operator.accept(deps.sql,actor);
+          return json({ok:true});
+        }
+      }
+      const toggle = p.match(/^\/api\/operator\/hotkeys\/([1-9A-HJ-NP-Za-km-z]{47,48})\/zdr$/);
+      if (m === 'PUT' && toggle) return json(await operator.setEnabled(actor.coldkey,toggle[1],(await r.json().catch(() => null))?.enabled));
+      throw new HttpError(404,'Not found.');
     }
     if (m === 'POST' && p === '/api/agreement/preview') {
+      if (!operatorWrites.take(ip(r))) throw new HttpError(429,'Too many previews. Try again shortly.');
       const body = await r.json().catch(() => null);
       const hotkey = String(body?.hotkey ?? '');
       if (!validHotkey(hotkey)) throw bad('not a valid SS58 hotkey');
-      const text = renderAgreement(deps.agreement, { ...details(body), hotkey }, now());
+      operator.checkWrite(r);
+      const actor = await operator.session(r);
+      await operator.requireOwner(actor.coldkey, hotkey);
+      const text = renderAgreement(deps.agreement, { ...details(body), hotkey, coldkey:actor.coldkey }, now());
       return json({ version: AGREEMENT_VERSION, text, sha256: sha256hex(text) });
     }
     if (m === 'POST' && p === '/api/applications') {
@@ -340,7 +408,7 @@ export function createApp(deps: Deps) {
       if (m === 'GET' && p === '/api/admin/applications') {
         const status = url.searchParams.get('status');
         const offset = Math.min(Math.max(Math.floor(Number(url.searchParams.get('offset') ?? 0)) || 0, 0), 1_000_000);
-        const rows = await deps.sql`SELECT a.id, a.hotkey, a.status, a.legal_name, a.email, a.hosting_provider, a.models, a.created_at, a.id_submitted_at,
+        const rows = await deps.sql`SELECT a.id, a.hotkey, a.coldkey, a.status, a.legal_name, a.email, a.hosting_provider, a.models, a.created_at, a.id_submitted_at,
             a.reviewed_at, z.enabled AS zdr_enabled
           FROM provider_applications a LEFT JOIN subnet_zdr_providers z ON z.hotkey=a.hotkey
           WHERE ${status ? deps.sql`a.status=${status}` : deps.sql`a.status <> 'withdrawn'`}
@@ -349,16 +417,31 @@ export function createApp(deps: Deps) {
         const more = rows.length > ADMIN_PAGE;
         return json({ applications: more ? rows.slice(0, ADMIN_PAGE) : rows, next_offset: more ? offset + ADMIN_PAGE : null });
       }
+      const revoke = p.match(/^\/api\/admin\/coldkeys\/([1-9A-HJ-NP-Za-km-z]{47,48})\/revoke$/);
+      if (m === 'POST' && revoke) {
+        if (!validHotkey(revoke[1])) throw bad('Invalid coldkey.');
+        const coldkey = revoke[1], body = await r.json().catch(() => null), note = String(body?.note ?? '').trim();
+        if (!note || note.length > 2000) throw bad('Provide a review note of 1 to 2,000 characters.');
+        const disabled = await deps.sql.begin(async tx => {
+          await tx`UPDATE provider_applications SET status='rejected',reviewed_at=now(),reviewed_by=${email},review_note=${note} WHERE coldkey=${coldkey} AND status='approved'`;
+          const disabled = await revokeColdkey(tx,coldkey);
+          await tx`INSERT INTO provider_audit(actor,action,detail,ip) VALUES(${email},'coldkey_revoked',${coldkey+' '+note},${ip(r)})`;
+          return disabled;
+        });
+        return json({ok:true,disabled});
+      }
       const one = p.match(/^\/api\/admin\/applications\/([0-9a-f-]{36})(\/decision)?$/);
       if (one && m === 'GET' && !one[2]) {
-        const [app] = await deps.sql`SELECT id, hotkey, status, legal_name, entity, registration_number, address, email, hosting_provider, models,
+        const [app] = await deps.sql`SELECT id, hotkey, coldkey, status, legal_name, entity, registration_number, address, email, hosting_provider, models,
             signer_name, signer_title, agreement_version, agreement_text, agreement_sha256, signed_at, signed_ip, signed_user_agent,
-            hotkey_message, hotkey_signature, id_document_type, id_submitted_at, reviewed_at, reviewed_by, review_note, created_at
+            coldkey_message, coldkey_signature, hotkey_message, hotkey_signature, id_document_type, id_submitted_at, reviewed_at, reviewed_by, review_note, created_at
           FROM provider_applications WHERE id=${one[1]}`;
         if (!app) throw new HttpError(404, 'no such application');
         const docs = await deps.sql`SELECT id, kind, mime, bytes, sha256, created_at, purged_at FROM provider_documents WHERE application_id=${one[1]} ORDER BY kind`;
         await audit(email, 'view_application', one[1], '', r);
-        return json({ application: app, documents: docs });
+        const registered_coldkey = !app.coldkey && app.status === 'pending_review'
+          ? await operator.ownerOf(app.hotkey).catch(() => null) : null;
+        return json({ application: {...app,registered_coldkey}, documents: docs });
       }
       if (one && m === 'POST' && one[2]) return json(await decide(r, email, one[1], await r.json().catch(() => null)));
       const doc = p.match(/^\/api\/admin\/documents\/([0-9a-f-]{36})$/);
@@ -390,7 +473,7 @@ export function createApp(deps: Deps) {
       try { return await handle(r); }
       catch (e) {
         if (e instanceof HttpError) return json({ error: e.message }, e.status);
-        console.error('provider error', e);
+        console.error('provider error', e instanceof Error ? e.name : 'unknown', (e as {errno?:string})?.errno ?? '');
         return json({ error: 'internal error' }, 500);
       }
     },

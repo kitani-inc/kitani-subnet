@@ -2,7 +2,7 @@ import { SQL } from 'bun';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createApp } from './app';
-import { Challenges, LoginLinks, Sessions, Vault, resendMailer } from './crypto';
+import { LoginLinks, Sessions, Vault, validHotkey, resendMailer } from './crypto';
 
 function secret(name: string) {
   const file = process.env[name + '_FILE'] ?? `/run/secrets/${name.toLowerCase()}`;
@@ -16,12 +16,18 @@ if (dbUrl.searchParams.get('sslmode') === 'verify-full' && !ca) throw new Error(
 dbUrl.searchParams.delete('sslmode'); dbUrl.searchParams.delete('connect_timeout');
 const sql = new SQL(dbUrl.toString(), { max: 10, connectionTimeout: 10, ...(ca ? { tls: { ca, rejectUnauthorized: true } } : {}) });
 
-try { await sql.unsafe(readFileSync(join(import.meta.dir, '../schema/103-provider.sql'), 'utf8')); }
-catch (e: any) {
-  if (e?.errno !== '42501') throw e;
-  await sql`SELECT 1 FROM provider_applications, provider_documents, provider_audit LIMIT 0`
-    .catch(() => { throw new Error('provider tables missing and this login cannot create them: apply provider/schema/103-provider.sql as the owner'); });
-}
+// Schema and grants are installed by the deployment owner. The web process never
+// creates tables or falls back to a more privileged connection.
+const missing = await sql`SELECT t.rel, privilege FROM (VALUES
+  ('subnet_zdr_coldkeys','SELECT INSERT UPDATE'),('subnet_zdr_providers','SELECT INSERT UPDATE'),
+  ('provider_operator_challenges','SELECT INSERT DELETE'),('provider_operator_sessions','SELECT INSERT DELETE'),
+  ('provider_operator_agreements','SELECT INSERT'),('provider_applications','SELECT INSERT UPDATE'),
+  ('provider_documents','SELECT INSERT UPDATE'),('provider_audit','SELECT INSERT'),('subnet_checks','SELECT')
+) AS t(rel,privileges) CROSS JOIN LATERAL unnest(string_to_array(t.privileges,' ')) AS p(privilege)
+WHERE NOT coalesce(has_table_privilege(current_user,to_regclass(t.rel),privilege),false)`;
+if (missing.length) throw new Error('Provider database schema or permissions missing: ' + missing.map((row: {rel:string;privilege:string}) => row.rel + ' ' + row.privilege).join(', '));
+await sql`SELECT a.coldkey,a.coldkey_signature,a.coldkey_message,z.coldkey,z.operator_blocked
+  FROM provider_applications a,subnet_zdr_providers z LIMIT 0`;
 
 const key = (name: string) => Buffer.from(required(name), 'hex');
 const gatewayUrl = process.env.KITANI_GATEWAY_URL ?? 'http://gateway:8090';
@@ -30,8 +36,8 @@ const resendKey = secret('KITANI_PROVIDER_RESEND_KEY');
 if (!resendKey) console.warn('no Resend key: admin sign-in and applicant emails are off');
 const app = createApp({
   sql,
-  agreement: readFileSync(join(import.meta.dir, '../agreement/v2.md'), 'utf8'),
-  challenges: new Challenges(key('KITANI_PROVIDER_SESSION_KEY')),
+  agreement: readFileSync(join(import.meta.dir, '../agreement/v3.md'), 'utf8'),
+  managementAgreement: readFileSync(join(import.meta.dir, '../agreement/coldkey-v1.md'), 'utf8'),
   vault: new Vault(key('KITANI_PROVIDER_DOCUMENT_KEY')),
   sessions: new Sessions(key('KITANI_PROVIDER_SESSION_KEY')),
   links: new LoginLinks(),
@@ -43,6 +49,25 @@ const app = createApp({
     const res = await fetch(registryUrl + '/v1/wallet/' + address, {signal: AbortSignal.timeout(5000)});
     if (!res.ok) throw Error('Registry unavailable');
     return (await res.json()).miners;
+  },
+  ownerOf: async hotkey => {
+    const r = await fetch(registryUrl + '/v1/registered/' + hotkey, {signal: AbortSignal.timeout(5000)});
+    if (!r.ok) throw Error('Registry unavailable');
+    const result = await r.json() as {registered:boolean; owner?:string};
+    if (result.registered === false) return null;
+    if (result.registered !== true || !validHotkey(result.owner ?? '')) throw Error('Invalid registry owner');
+    return result.owner!;
+  },
+  ownedMiners: async coldkey => {
+    const r = await fetch(registryUrl + '/v1/owners', {signal: AbortSignal.timeout(5000)});
+    if (!r.ok) throw Error('Registry unavailable');
+    const view = await r.json() as {netuid:number; owners:Record<string,string>; uids:Record<string,number>};
+    if (view.netuid !== 132 || !view.owners || !view.uids) throw Error('Invalid registry snapshot');
+    return Object.entries(view.owners).filter(([,owner]) => owner === coldkey).map(([hotkey]) => {
+      const uid = view.uids[hotkey];
+      if (!Number.isInteger(uid) || uid < 0) throw Error('Invalid registry UID');
+      return {hotkey, uid};
+    }).sort((a,b) => a.uid - b.uid);
   },
   registered: async hotkey => {
     const r = await fetch(`${registryUrl}/v1/registered/${hotkey}`, { signal: AbortSignal.timeout(5000) });

@@ -276,3 +276,22 @@
 @media (prefers-reduced-motion:reduce) {
   *, *::before, *::after { animation-duration:.01ms !important; animation-iteration-count:1 !important; transition-duration:.01ms !important; scroll-behavior:auto !important; }
 }
+
+/* Keep long SS58 addresses readable while leaving the ZDR control in view. */
+.data td.key-cell { white-space: normal; overflow-wrap: anywhere; }
+.zdr-switch {
+  display: inline-flex; align-items: center; flex-shrink: 0; width: 2.4rem; height: 1.4rem;
+  padding: 2px; border: 1px solid var(--color-line-hover); border-radius: 999px;
+  background: var(--color-field); cursor: pointer;
+}
+.zdr-switch span {
+  width: 1rem; height: 1rem; border-radius: 50%; background: var(--color-muted);
+  transition: transform .15s ease, background .15s ease;
+}
+.zdr-switch[aria-checked="true"] { background: var(--color-paper); border-color: var(--color-paper); }
+.zdr-switch[aria-checked="true"] span { transform: translateX(1rem); background: var(--color-field); }
+.zdr-switch:disabled { cursor: default; opacity: .5; }
+@media (prefers-reduced-motion: reduce) {
+  .zdr-switch span { transition: none; }
+  .btn:not(:disabled):is(:hover,:active) { transform: none; }
+}

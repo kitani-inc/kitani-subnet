@@ -532,7 +532,8 @@ export class Hub {
 
   tierOf(hotkey: string): Tier | undefined { return this.byHotkey.get(hotkey)?.tier; }
 
-  ownerOf(hotkey: string) { return this.byHotkey.get(hotkey)?.owner ?? hotkey; }
+  sessionOwner(hotkey: string) { return this.byHotkey.get(hotkey)?.owner; }
+  ownerOf(hotkey: string) { return this.sessionOwner(hotkey) ?? hotkey; }
 
   /** Other serving miners that could re-run a request for `model`: never the miner itself or anyone
    *  on the same IP. A private-tier request is only ever re-run inside another TEE. */

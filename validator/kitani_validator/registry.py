@@ -18,7 +18,7 @@ class RegistryView:
     synced_at: float = 0.0
 
     def fresh(self):
-        return self.synced_at > 0 and time.time() - self.synced_at < 600
+        return self.synced_at > 0 and 0 <= time.time() - self.synced_at < 600
 
     def registration(self, hotkey: str):
         if self.fresh() and hotkey in self.owners:
@@ -49,15 +49,30 @@ class Registry:
         wallet_miners = {address: [{"hotkey": h, "uid": u} for h, u in miners.items()]
                          for address, miners in wallets.items()}
         block = getattr(meta, "block", None)
+        block = int(block) if block is not None else None
+        if self.view.block is not None and block is not None:
+            if block < self.view.block:
+                raise ValueError("registry block regressed")
+            if block == self.view.block:
+                if owners != self.view.owners or uids != self.view.uids:
+                    raise ValueError("inconsistent registration at the same block")
+                # Repeated polling of a stuck RPC must not renew the freshness window.
+                return
         # Publish only after all fields have been built from the same metagraph.
-        self.view = RegistryView(uids, owners, wallet_miners, int(block) if block is not None else None, time.time())
+        self.view = RegistryView(uids, owners, wallet_miners, block, time.time())
 
 
 def handler(registry: Registry):
     class H(BaseHTTPRequestHandler):
         def do_GET(self):
             view = registry.view
-            if self.path.startswith("/v1/registered/"):
+            if self.path == "/v1/owners":
+                if not view.fresh() or view.block is None:
+                    self.send_error(503); return
+                body = {"owners": view.owners, "uids": view.uids, "netuid": registry.netuid, "block": view.block, "synced_at": view.synced_at}
+            elif self.path.startswith("/v1/registered/"):
+                if not view.fresh():
+                    self.send_error(503); return
                 body = view.registration(self.path.rsplit("/", 1)[1])
             elif self.path.startswith("/v1/wallet/"):
                 if not view.fresh():

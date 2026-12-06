@@ -11,7 +11,7 @@ import { OpenDevicePilot } from '../src/open-device-pilot';
 import { Hub, OPEN } from '../src/hub';
 import { Epochs } from '../src/scoring';
 import { serve, type AppDeps } from '../src/app';
-import { DatabaseZdrPolicy } from '../src/zdr';
+import { DatabaseZdrPolicy, readOwnerSnapshot } from '../src/zdr';
 import { SpotChecker } from '../src/spot';
 import { toyGenerate } from './fake-miner';
 import { RateLimiter } from '../src/limits';
@@ -568,31 +568,133 @@ test('leaderboard: online miners, this epoch\'s traffic and the last epoch, noth
 });
 
 const zdrChat=(key=INTERNAL)=>fetch(base+'/internal/v1/zdr/chat/completions',{method:'POST',headers:{authorization:`Bearer ${key}`,'content-type':'application/json','x-kitani-job-id':'zdr_'+ ++jobSeq},body:JSON.stringify(msg)});
-test('ZDR requires approval, takes effect immediately, revokes immediately, and never implies TEE',async()=>{
- const {m}=await join_(open);await join_(open);
- deps.zdrPolicy=new DatabaseZdrPolicy(sql);
- expect((await zdrChat('wrong')).status).toBe(401);
- expect((await zdrChat()).status).toBe(429);
- await sql`INSERT INTO subnet_zdr_providers(hotkey,label) VALUES(${m.hotkey},'Approved test provider')`;
- let replays=0;deps.spot={maybe:()=>{replays++;}} as any;
- const r=await zdrChat();expect(r.status).toBe(200);expect(r.headers.get('x-kitani-tier')).toBe('open');expect(r.headers.get('x-kitani-zdr')).toBe('true');await r.json();
- await Bun.sleep(50);
- expect(replays).toBe(0);
- expect((await sql`SELECT hotkey FROM subnet_served`).map((x:any)=>x.hotkey)).toEqual([m.hotkey]);
- expect(hub.teeVerified(m.hotkey)).toBe(false);
- await sql`UPDATE subnet_zdr_providers SET enabled=false WHERE hotkey=${m.hotkey}`;
- expect((await zdrChat()).status).toBe(429);
- expect((await chat(msg,INTERNAL,'open')).status).toBe(200);
+const owner = '5' + 'A'.repeat(47), nextOwner = '5' + 'B'.repeat(47);
+async function joinZdr(profile: typeof honest | typeof open, coldkey = owner) {
+  const original = hub['o'].isRegistered;
+  hub['o'].isRegistered = () => ({ owner: coldkey });
+  try { return await join_(profile); } finally { hub['o'].isRegistered = original; }
+}
+
+async function enableZdr(hotkey: string, coldkey: string) {
+  await sql`INSERT INTO subnet_zdr_coldkeys(coldkey, status, verification_method, verification_source)
+    VALUES (${coldkey}, 'verified', 'manual', 'portal_manual_review') ON CONFLICT DO NOTHING`;
+  await sql`INSERT INTO subnet_zdr_providers(hotkey, coldkey, enabled) VALUES (${hotkey}, ${coldkey}, true)
+    ON CONFLICT (hotkey) DO UPDATE SET coldkey = EXCLUDED.coldkey, enabled = true, updated_at = now()`;
+}
+
+test('ZDR checks ownership, coldkey verification, blocks and per-hotkey consent on each dispatch', async () => {
+  const { m } = await joinZdr(open);
+  const { m: sibling } = await joinZdr(open);
+  const owners = { [m.hotkey]: owner, [sibling.hotkey]: owner };
+  const policy = new DatabaseZdrPolicy(sql, async () => ({ owners, block: 100, synced_at: Date.now() / 1000 }));
+  deps.zdrPolicy = policy;
+  expect((await zdrChat('wrong')).status).toBe(401);
+  expect((await zdrChat()).status).toBe(429);
+  await enableZdr(m.hotkey, owner);
+  expect([...await policy.approvedHotkeys()]).toEqual([m.hotkey]);
+
+  let replays = 0;
+  deps.spot = { maybe: () => { replays++; } } as any;
+  const r = await zdrChat();
+  expect(r.status).toBe(200);
+  expect(r.headers.get('x-kitani-tier')).toBe('open');
+  expect(r.headers.get('x-kitani-zdr')).toBe('true');
+  await r.json();
+  await Bun.sleep(50);
+  expect(replays).toBe(0);
+  expect((await sql`SELECT hotkey FROM subnet_served`).map((row: any) => row.hotkey)).toEqual([m.hotkey]);
+
+  await sql`UPDATE subnet_zdr_coldkeys SET status = 'revoked' WHERE coldkey = ${owner}`;
+  expect((await zdrChat()).status).toBe(429);
+  await sql`UPDATE subnet_zdr_coldkeys SET status = 'verified' WHERE coldkey = ${owner}`;
+  await sql`UPDATE subnet_zdr_providers SET operator_blocked = true WHERE hotkey = ${m.hotkey}`;
+  expect((await zdrChat()).status).toBe(429);
+  await sql`UPDATE subnet_zdr_providers SET operator_blocked = false, enabled = false WHERE hotkey = ${m.hotkey}`;
+  expect((await zdrChat()).status).toBe(429);
+  expect((await chat(msg, INTERNAL, 'open')).status).toBe(200);
 });
+
+test('a transferred key loses the old grant and its old socket cannot use a new grant', async () => {
+  const { m } = await joinZdr(open);
+  const owners = { [m.hotkey]: owner };
+  let observedAt = Date.now() / 1000 - 60;
+  const policy = new DatabaseZdrPolicy(sql, async () => ({ owners, synced_at: observedAt, block: 100 }));
+  deps.zdrPolicy = policy;
+  await enableZdr(m.hotkey, owner);
+  owners[m.hotkey] = nextOwner;
+  expect((await zdrChat()).status).toBe(429);
+  expect(await policy.disableObsoleteBindings()).toBe(0); // The grant is newer than this snapshot.
+  observedAt = Date.now() / 1000 + 1;
+  expect(await policy.disableObsoleteBindings()).toBe(1);
+  expect(await policy.disableObsoleteBindings()).toBe(0);
+  owners[m.hotkey] = owner;
+  expect((await zdrChat()).status).toBe(429);
+
+  owners[m.hotkey] = nextOwner;
+  await enableZdr(m.hotkey, nextOwner);
+  expect((await policy.approvedHotkeys()).has(m.hotkey)).toBe(true);
+  expect((await zdrChat()).status).toBe(429); // Socket still belongs to its old registration.
+});
+
+test('support reports effective consent read-only; dispatch persists a newly observed transfer', async () => {
+  const { m } = await joinZdr(open);
+  await enableZdr(m.hotkey, owner);
+  const owners = { [m.hotkey]: nextOwner };
+  const policy = new DatabaseZdrPolicy(sql, async () => ({ owners, block: 101, synced_at: Date.now() / 1000 + 0.5 }));
+  deps.zdrPolicy = policy;
+  const supportToken = 'synthetic-support-token-32-characters';
+  const api = serve({ ...deps, supportToken }, 0);
+  try {
+    const url = new URL('/support/miner', api.url);
+    url.searchParams.set('hotkey', m.hotkey);
+    const response = await fetch(url, { headers: { authorization: 'Bearer ' + supportToken } });
+    expect(response.status).toBe(200);
+    expect((await response.json()).flag).toBe(false);
+    expect((await sql`SELECT enabled FROM subnet_zdr_providers WHERE hotkey = ${m.hotkey}`)[0].enabled).toBe(true);
+    expect((await zdrChat()).status).toBe(429);
+    expect((await sql`SELECT enabled FROM subnet_zdr_providers WHERE hotkey = ${m.hotkey}`)[0].enabled).toBe(false);
+    owners[m.hotkey] = owner;
+    expect((await zdrChat()).status).toBe(429);
+  } finally { api.stop(true); }
+});
+
 test('ZDR fails closed when the policy is missing or unavailable',async()=>{
  await join_(open);expect((await zdrChat()).status).toBe(429);
  deps.zdrPolicy={approvedHotkeys:async()=>{throw new Error('database unavailable')}};
  expect((await zdrChat()).status).toBe(429);
 });
-test('genuinely attested miners remain eligible for ZDR without operator approval',async()=>{
- const {m}=await join_(honest);deps.zdrPolicy=new DatabaseZdrPolicy(sql);
- expect(hub.teeVerified(m.hotkey)).toBe(true);
- const r=await zdrChat();expect(r.status).toBe(200);expect(r.headers.get('x-kitani-tier')).toBe('private');await r.json();
+
+test('a genuinely attested miner also needs current ZDR consent', async () => {
+  const { m } = await joinZdr(honest);
+  deps.zdrPolicy = new DatabaseZdrPolicy(sql, async () => ({ owners: { [m.hotkey]: owner }, block: 100, synced_at: Date.now() / 1000 }));
+  expect(hub.teeVerified(m.hotkey)).toBe(true);
+  expect((await zdrChat()).status).toBe(429);
+  await enableZdr(m.hotkey, owner);
+  const r = await zdrChat();
+  expect(r.status).toBe(200);
+  expect(r.headers.get('x-kitani-tier')).toBe('private');
+  await r.json();
+  await sql`UPDATE subnet_zdr_providers SET enabled = false WHERE hotkey = ${m.hotkey}`;
+  expect((await zdrChat()).status).toBe(429);
+});
+
+test('ZDR refuses missing, stale, wrong-subnet or malformed registry snapshots', async () => {
+  const snapshot = { owners: { [owner]: nextOwner }, uids: { [owner]: 0 }, block: 100, netuid: 132, synced_at: Date.now() / 1000 };
+  let result: Response;
+  const registry = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => result });
+  try {
+    for (const body of [null, { ...snapshot, block: null }, { ...snapshot, netuid: 99 }, { ...snapshot, synced_at: snapshot.synced_at - 601 },
+      { ...snapshot, owners: { [owner]: null } }, { ...snapshot, owners: {}, uids: {} },
+      { ...snapshot, uids: {} }, { ...snapshot, owners: {} }, { ...snapshot, uids: { [nextOwner]: 0 } },
+      { ...snapshot, owners: { [owner]: owner, [nextOwner]: owner }, uids: { [owner]: 0, [nextOwner]: 0 } }]) {
+      result = Response.json(body);
+      await expect(readOwnerSnapshot(String(registry.url).replace(/\/$/, ''), 132)).rejects.toThrow();
+    }
+    result = new Response(null, { status: 503 });
+    await expect(readOwnerSnapshot(String(registry.url).replace(/\/$/, ''), 132)).rejects.toThrow();
+    result = Response.json(snapshot);
+    expect((await readOwnerSnapshot(String(registry.url).replace(/\/$/, ''), 132)).owners[owner]).toBe(nextOwner);
+  } finally { registry.stop(true); }
 });
 test('ZDR retries recheck approval and cannot fall through to an unapproved miner',async()=>{
  const dying:any={...open};const {m}=await join_(dying);await join_(open);dying.dieAfter=0;

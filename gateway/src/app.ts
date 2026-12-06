@@ -170,13 +170,12 @@ export async function chat(deps: AppDeps, request: Request, zdr=false): Promise<
     row[field]++;
   };
   const pick = async (exclude?: ReadonlySet<string>) => {
-    let allowed: Set<string>|undefined;
+    let allowed: ReadonlySet<string>|undefined;
     if(zdr){
       // Missing policy/database errors fail closed before sending any prompt.
       if(!deps.zdrPolicy)throw unavailable('ZDR routing is unavailable.');
-      try {allowed=new Set(await deps.zdrPolicy.approvedHotkeys());}
+      try {allowed=await deps.zdrPolicy.approvedHotkeys(hotkey => deps.hub.sessionOwner(hotkey), true);}
       catch {throw unavailable('ZDR approvals are unavailable.');}
-      for(const hotkey of deps.hub.hotkeys())if(deps.hub.teeVerified(hotkey))allowed.add(hotkey);
     }
     return deps.hub.pick(body.model,tiers,exclude,allowed,affinityKey(body),fastest,window && !exclude ? hot=>count(hot,'eligible') : undefined);
   };
@@ -402,8 +401,11 @@ export function serve(deps: AppDeps, port: number) {
           if (!deps.supportToken || !token || !sameKey(token,deps.supportToken)) return new Response(null,{status:404});
           const hotkey=url.searchParams.get('hotkey') ?? '';
           if (!/^[1-9A-HJ-NP-Za-km-z]{48}$/.test(hotkey)) return new Response(null,{status:400});
+          const miner = deps.hub.supportState(hotkey);
+          // Offline keys may have a valid consent. Connected keys must also belong to the owner at admission.
+          const allowed = await deps.zdrPolicy?.approvedHotkeys(miner ? h => deps.hub.sessionOwner(h) : undefined).catch(() => null);
           return Response.json({observed_at:new Date().toISOString(),draining:!!deps.draining,
-            flag:deps.zdrPolicy?(await deps.zdrPolicy.approvedHotkeys()).has(hotkey):null,miner:deps.hub.supportState(hotkey),window:deps.supportWindow && {since:deps.supportWindow.since,zdrPicks:deps.supportWindow.zdrPicks,
+            flag:allowed?.has(hotkey) ?? null,miner,window:deps.supportWindow && {since:deps.supportWindow.since,zdrPicks:deps.supportWindow.zdrPicks,
               pair:deps.supportWindow.pairs.get(hotkey+'|'+url.searchParams.get('model')) ??
                 (deps.supportWindow.overflow?null:{eligible:0,picked:0,served:0})}},{headers:{'cache-control':'no-store'}});
         }
