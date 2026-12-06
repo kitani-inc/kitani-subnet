@@ -97,3 +97,23 @@ pair returns to routing after that wait. Otherwise the hold spans both test
 directions and ends on completion, cancellation, disconnect, or the 55-second
 deadline. If a customer needs the pair as its last eligible route, the audit ends
 immediately. Stock 0.2.2 reports no probe capability and remains in rotation.
+
+For stock miners, the private socket also accepts `POST /observe` with
+`{"groups":[{"keys":["<hotkey A>","<hotkey B>"],"models":["<model ID>"]}]}`.
+Use up to two IP groups, ten distinct hotkeys per group, four models per group
+and 512 directed comparisons total. A 55-second observation waits for naturally
+routed, non-ZDR streaming requests. Each comparison follows one target request.
+The gateway counts its delivered tokens from first output to peer dispatch,
+from the peer's first output to completion, and from completion to recovery.
+Results include token counts, elapsed milliseconds and tokens per second.
+No customer text, request identifiers or token sequences enter the report.
+
+Before overlap the gateway routes normally. During measurement it holds new
+assignments to just the two selected hotkeys for at most ten seconds. Existing
+requests finish. Only one pair can hold routing at a time, with a 30-second
+cooldown on each participating hotkey. The last eligible route, cancellation,
+another dispatch, and disconnect release the hold immediately. A valid sample
+requires at least 750 ms per phase and eight tokens in both baseline and
+recovery. Zero during-overlap tokens are measurable. Other statuses withhold
+rates. Coverage describes this gateway's traffic. Other gateways and workloads
+on the host are outside its view. This observation does not alter miner scores.

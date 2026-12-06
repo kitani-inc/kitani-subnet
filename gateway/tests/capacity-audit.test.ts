@@ -17,3 +17,17 @@ test('private audit socket distinguishes offline peers and limits targeted tests
     expect((await post('/pair',{keys,model})).status).toBe(429);
   } finally { await server.stop(true); rmSync(dir,{recursive:true,force:true}); }
 });
+
+test('passive watches expand only within nominated groups, validate keys, and share the private rate limit',async()=>{
+  const dir=mkdtempSync(join(tmpdir(),'passive-audit-')), socket=join(dir,'gateway.sock');
+  const a='5'.repeat(48), b='6'.repeat(48), c='7'.repeat(48), d='8'.repeat(48);
+  const server=startCapacityAudit(()=>null,async()=>null,socket,async pairs=>pairs);
+  const send=(groups:unknown)=>fetch('http://localhost/observe',{unix:socket,method:'POST',body:JSON.stringify({groups})});
+  try {
+    expect((await send([{keys:[a,a],models:['m/test']}])).status).toBe(400);
+    expect((await send([{keys:[a,b],models:['m/test']},{keys:[b,c],models:['m/test']}])).status).toBe(400);
+    const rows=await (await send([{keys:[a,b],models:['m/test']},{keys:[c,d],models:['m/test']}])).json();
+    expect(rows.map((r:{keys:string[]})=>r.keys)).toEqual([[a,b],[b,a],[c,d],[d,c]]);
+    expect((await send([{keys:[a,b],models:['m/test']}])).status).toBe(429);
+  } finally {await server.stop(true);rmSync(dir,{recursive:true,force:true});}
+});

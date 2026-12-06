@@ -205,6 +205,7 @@ if (probeKeys.length || automaticPairs) {
   const targets = hasTargets ? {firstMs,perTokenMs} : undefined;
   let probing = false;
   const runRound = async (target?: AuditPair, signal?: AbortSignal) => {
+    if (target?.profile === 'live-stream') return hub.observeStreamPair(target.keys,target.model,signal);
     if (target?.profile === 'cat-essay') {
       const tokenizer = tokenizers.get(target.model);
       return tokenizer ? runEssayPair(hub,target,tokenizer,() => stopping,signal) : {status:'tokenizer_unavailable'};
@@ -311,7 +312,8 @@ if (probeKeys.length || automaticPairs) {
     finally { probing = false; }
   };
   if (automaticPairs && existsSync('/run/kitani-audit')) {
-    startCapacityAudit(hotkey => hub.auditPeer(hotkey), probeRound);
+    startCapacityAudit(hotkey => hub.auditPeer(hotkey), probeRound, undefined, async (pairs,signal) =>
+      stopping ? {status:'gateway_draining'} : Promise.all(pairs.map(p=>hub.observeStreamPair(p.keys,p.model,signal))));
   }
   const schedule = () => probeRound().catch(() => console.warn('capacity_schedule_unavailable'));
   if (automaticPairs) setTimeout(schedule, 75_000);

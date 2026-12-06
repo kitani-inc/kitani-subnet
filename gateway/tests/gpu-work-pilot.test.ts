@@ -158,6 +158,54 @@ test('held pair yields synchronously when it is the only allowed route; unsuppor
   for (const p of [a,b]) expect(hub['sessions'].get(p.socket)!.essayAudit).toBeUndefined();
 });
 
+test('stock miner pair returns a same-stream measurement, releases routing and sends zero audit frames',async()=>{
+  const {hub,session}=rig();
+  const a=session('a',false,0,'0.2.2'), b=session('b',false,0,'0.2.2');
+  session('alternative',false,0,'0.2.2');
+  for(const p of [a,b]) hub['sessions'].get(p.socket)!.ip='shared';
+  const observation=hub.observeStreamPair(['a','b'],'m');
+  const timing=(meter:()=>number)=>({first(){},draining:()=>false,promptTokens:32,passiveTokens:meter});
+  let count=2;
+  const stream=hub.serve('a',{model:'m'},undefined,timing(()=>count)); let next=stream.next();
+  const id=a.frames.at(-1)!.id;
+  const chunk=(id:string)=>JSON.stringify({type:'chunk',id,data:{choices:[{delta:{content:'output'}}]}});
+  await hub.message(a.socket,chunk(id)); await next; next=stream.next();
+  await Bun.sleep(800);
+  count=82;await hub.message(a.socket,chunk(id));await next;next=stream.next();
+  const peer=hub.serve('b',{model:'m'},undefined,timing(()=>3)); let pn=peer.next();
+  const pid=b.frames.at(-1)!.id;
+  expect(hub.pick('m',OPEN)).toBe('alternative');
+  await hub.message(b.socket,chunk(pid)); await pn; pn=peer.next();
+  await Bun.sleep(800);
+  count=114;await hub.message(a.socket,chunk(id));await next;next=stream.next();
+  await hub.message(b.socket,chunk(pid));await pn;pn=peer.next();
+  await hub.message(b.socket,JSON.stringify({type:'done',id:pid}));await pn;
+  await Bun.sleep(800);
+  count=194;await hub.message(a.socket,chunk(id));await next;next=stream.next();
+  const measured=await observation;
+  expect(measured).toMatchObject({status:'measured',before:{tokens:80},during:{tokens:32},after:{tokens:80}});
+  expect(hub.pick('m',OPEN,undefined,new Set(['b']))).toBe('b');
+  await hub.message(a.socket,JSON.stringify({type:'done',id}));await next;
+  for(const p of [a,b]){
+    expect(p.frames.filter(f=>f.type==='serve')).toHaveLength(1);
+    expect(p.frames.some(f=>f.capacity_probe || f.type==='cancel')).toBe(false);
+    expect(hub['sessions'].get(p.socket)!.observers).toBeUndefined();
+  }
+});
+
+test('watching is read-only until overlap and operator cancellation and disconnect release every reference',async()=>{
+  const {hub,session}=rig();
+  const a=session('a',false,0,'0.2.2'),b=session('b',false,0,'0.2.2');
+  for(const p of [a,b]) hub['sessions'].get(p.socket)!.ip='shared';
+  const operator=new AbortController(), first=hub.observeStreamPair(['a','b'],'m',operator.signal);
+  expect(hub.pick('m',OPEN,undefined,new Set(['a']))).toBe('a');
+  operator.abort();
+  expect((await first).status).toBe('operator_cancelled');
+  const second=hub.observeStreamPair(['a','b'],'m');hub.close(b.socket);
+  expect((await second).status).toBe('session_changed');
+  expect(hub['sessions'].get(a.socket)!.observers).toBeUndefined();
+});
+
 test('capability opt-in is signed and old transcripts remain compatible', async () => {
   await ready;
   const pair = sr25519PairFromSeed(new Uint8Array(32).fill(23)), nonce='c'.repeat(64);

@@ -1,4 +1,5 @@
 import { isBlockedMiner } from './miner-bans';
+import { PassivePair, type StreamTap } from './passive-pair';
 import { CAPACITY_PILOT_VERSION, type GpuWorkPilot } from './gpu-work-pilot';
 import type { CapacitySlot } from './pair-checks';
 import { RouteHealth, generatedDelta, decodeRate, median } from './route-health';
@@ -59,7 +60,7 @@ const LIVENESS_PROMPTS = ['What is the capital of Portugal?', 'Write a haiku abo
 export const PRIVATE: ReadonlySet<Tier> = new Set(['private']);
 export const OPEN: ReadonlySet<Tier> = new Set(['open']);
 export const ALL: ReadonlySet<Tier> = new Set(['private', 'open']);
-interface DispatchTiming { promptTokens: number; first: () => void; draining: () => boolean; firstTokens?: (chunk: unknown) => number; delivered?: () => number }
+interface DispatchTiming { promptTokens: number; first: () => void; draining: () => boolean; firstTokens?: (chunk: unknown) => number; delivered?: () => number; passiveTokens?: () => number | null }
 interface Stream {
   generated?: (chunk: unknown) => void;
   hotkey: string; chunks: unknown[]; done: boolean; error?: string;
@@ -77,6 +78,8 @@ interface Session {
   ip: string; tier: Tier; owner?: string;
   draining?: boolean; ordinaryStarts?: number;
   essayAudit?: { controller: AbortController; pauseRouting: boolean };
+  observers?: Set<{meter: PassivePair; active: () => number; stop: (reason:string)=>void; signal: AbortSignal}>;
+  nextStreamHold?: number;
   hello?: Hello; attestedAt?: number; verdict?: Verdict; servingSince?: number;
   models: Map<string, { max: number; active: number; verified: boolean; holding?: boolean; starts?: number; customerStarts?: number }>;
 }
@@ -90,6 +93,7 @@ export class Hub {
   private sessions = new Map<Socket, Session>();
   private byHotkey = new Map<string, Session>();
   private streams = new Map<string, Stream>();
+  private activeStreamHold?: AbortController;
   private seq = 0;
   private now: () => number;
   constructor(private o: HubOptions) { this.now = o.now ?? Date.now; }
@@ -105,6 +109,7 @@ export class Hub {
   close(socket: Socket) {
     const s = this.sessions.get(socket);
     if (!s) return;
+    for (const watch of s.observers ?? []) watch.stop('session_changed');
     s.essayAudit?.controller.abort('session_changed');
     this.o.gpuWorkPilot?.interrupt(socket);
     s.state = 'closed';
@@ -128,6 +133,7 @@ export class Hub {
       case 'chunk': case 'done': case 'error': return this.streamFrame(s, f, raw.length);
       case 'drain':
         if (s.state === 'serving') {
+          for (const watch of s.observers ?? []) watch.stop('miner_draining');
           s.essayAudit?.controller.abort('miner_draining');
           this.o.gpuWorkPilot?.interrupt(socket);
           s.draining = true;
@@ -511,6 +517,61 @@ export class Hub {
     return idle;
   }
 
+  async observeStreamPair(keys: [string,string], model: string, signal?: AbortSignal) {
+    const [target,peer]=keys;
+    const result=(status:string,reading?:PassivePair['reading'])=>({profile:'live-stream',target,peer,model,status,
+      observed_at:new Date().toISOString(),...(reading ?? {})});
+    const a=this.byHotkey.get(target), b=this.byHotkey.get(peer);
+    if (!a || !b || a===b || !a.ip || a.ip==='unknown' || a.ip!==b.ip) return result('offline_or_peer_group_changed');
+    const pair=[a,b];
+    if (pair.some(s=>s.state!=='serving' || s.tier!=='open' || s.draining || !s.models.get(model)?.verified))
+      return result('model_or_route_ineligible');
+    if (pair.some(s=>s.essayAudit || (s.observers?.size ?? 0)>=80)) return result('routes_busy');
+    if (signal?.aborted) return result('operator_cancelled');
+    const controller=new AbortController();
+    const stop=(reason:string)=>controller.abort(reason);
+    const cancel=()=>stop('operator_cancelled');
+    let holdTimer: ReturnType<typeof setTimeout> | undefined;
+    const meter=new PassivePair(target,model,()=>{
+      if (this.activeStreamHold || pair.some(s=>s.essayAudit || (s.nextStreamHold ?? 0)>this.now())) return false;
+      this.activeStreamHold=controller;
+      for (const s of pair) {
+        for (const watch of s.observers ?? []) if (watch.meter!==meter) watch.meter.release();
+        s.essayAudit=lease;
+      }
+      holdTimer=setTimeout(()=>stop('hold_deadline'),10_000);
+      return true;
+    },stop);
+    const active=()=>{
+      let n=0;
+      for (const s of pair) for (const m of s.models.values()) {
+        if (m.holding) return Infinity;
+        n+=m.active;
+      }
+      return n;
+    };
+    const lease={controller,pauseRouting:true};
+    const watch={meter,active,stop,signal:controller.signal};
+    const wait=setTimeout(()=>stop('no_complete_overlap'),55_000);
+    return new Promise<ReturnType<typeof result>>(resolve=>{
+      controller.signal.addEventListener('abort',()=>{
+        for (const s of pair) {
+          if (s.essayAudit===lease) { delete s.essayAudit; s.nextStreamHold=this.now()+30_000; }
+          s.observers?.delete(watch);
+          if (!s.observers?.size) delete s.observers;
+        }
+        if (this.activeStreamHold===controller) this.activeStreamHold=undefined;
+        clearTimeout(wait); clearTimeout(holdTimer);
+        signal?.removeEventListener('abort',cancel);
+        meter.release();
+        resolve(Object.assign(result(controller.signal.reason,meter.reading), {eligible_target_starts:meter.eligibleTargetStarts,
+          eligible_peer_starts:meter.eligiblePeerStarts,held_pair:meter.held}));
+      },{once:true});
+      for (const s of pair) (s.observers ??= new Set()).add(watch);
+      signal?.addEventListener('abort',cancel,{once:true});
+    });
+  }
+
   supportState(hotkey: string) {
     const s=this.byHotkey.get(hotkey);
     if (!s) return null;
@@ -624,6 +685,12 @@ export class Hub {
     if (slot.active >= slot.max - (capacityProbe ? 1 : 0)) throw new Error('miner_busy');
     // A customer already selected before the hold, or a scheduled integrity check, gets priority.
     if (!capacityProbe) s.essayAudit?.controller.abort('ordinary_work_started');
+    let taps: {tap:StreamTap; signal:AbortSignal}[] | undefined;
+    if (s.observers) for (const watch of s.observers) {
+      if (s.essayAudit && s.essayAudit.controller.signal!==watch.signal) { watch.meter.release(); continue; }
+      const tap=watch.meter.start(s.hello!.hotkey,body.model,timing?.passiveTokens,watch.active());
+      if (tap) (taps ??= []).push({tap,signal:watch.signal});
+    }
     this.o.gpuWorkPilot?.interrupt(s.socket);
     const id = `srv_${++this.seq}_${Math.random().toString(36).slice(2, 10)}`;
     // A chunk carries at least one token; allow some extra (role, finish, empty keep-alive chunks).
@@ -654,7 +721,13 @@ export class Hub {
       s.socket.send(JSON.stringify({ type: 'serve', id, body, ...mark }));
       dispatched = true;
       while (true) {
-        if (st.chunks.length) { st.queued -= st.sizes.shift() ?? 0; yield st.chunks.shift(); continue; }
+        if (st.chunks.length) {
+          st.queued -= st.sizes.shift() ?? 0;
+          const chunk=st.chunks.shift();
+          yield chunk;
+          if (taps && generatedDelta(chunk)) for (const t of taps) if (!t.signal.aborted) t.tap.output();
+          continue;
+        }
         if (st.done) { if (st.error) throw new Error(st.error); finished = true; return; }
         await new Promise<void>(resolve => {
           st.wake = resolve;
@@ -663,6 +736,7 @@ export class Hub {
         clearTimeout(st.idle); st.wake = undefined;
       }
     } finally {
+      if (taps) for (const t of taps) if (!t.signal.aborted) t.tap.end(finished && !st.error && !signal?.aborted);
       if (timing && dispatched && st.done && !signal?.aborted && !timing.draining()) {
         const timeout = st.error === 'miner_timeout' || st.error === 'stream_deadline';
         const error = st.error === 'miner_disconnected' || st.error?.startsWith('miner_error:') || st.error === 'bad_chunk' || st.error === 'stream_limit';
