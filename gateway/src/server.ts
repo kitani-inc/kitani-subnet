@@ -2,6 +2,7 @@ import { randomBytes, randomInt } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { CAPACITY_PILOT_VERSION, configureGpuWork, GpuWorkPilot } from './gpu-work-pilot';
 import { gpuShadowReporter } from './gpu-work-shadow';
+import { startCapacityAudit, type AuditPair } from './capacity-audit';
 import { CapacityReviewQueue } from './capacity-review';
 import { Database } from 'bun:sqlite';
 import { PairChecks, registeredCapacitySlots } from './pair-checks';
@@ -202,15 +203,15 @@ if (probeKeys.length || automaticPairs) {
     throw new Error('Capacity canary requires both positive latency targets');
   const targets = hasTargets ? {firstMs,perTokenMs} : undefined;
   let probing = false;
-  const probeRound = async () => {
-    if (stopping || probing) return;
-    useVolunteers = !useVolunteers;
-    const automatic = automaticPairs && (!probeKeys.length || !useVolunteers);
+  const runRound = async (target?: AuditPair) => {
+    if (!target) useVolunteers = !useVolunteers;
+    const automatic = !target && automaticPairs && (!probeKeys.length || !useVolunteers);
     if (automatic && !pairChecks) return;
     // Re-read chain ownership independently of the admission cache. Unavailable registry data skips a route.
     const slots = automatic ? await registeredCapacitySlots(() => hub.idleCapacitySlots(), registry, registryDisabled) : [];
     const pair = automatic ? pairChecks!.next(slots,gpuWorkModel) : undefined;
-    const keys = pair?.keys ?? (automatic ? [] : probeKeys);
+    const guarded = !!(pair || target);
+    const keys = target?.keys ?? pair?.keys ?? (automatic ? [] : probeKeys);
     const model = automatic ? pair?.model : volunteerModel;
     if (!keys.length || !model) {
       if (automaticPairs) console.info(JSON.stringify({event:'pair_check_idle',
@@ -223,31 +224,33 @@ if (probeKeys.length || automaticPairs) {
     };
     const sampled = pair?.mode === 'sampled_inference_pair';
     const states = keys.map(key => hub.capacityObservation(key));
-    const uncontended = () => !pair || states.every(state => state?.uninterrupted());
-    const depth = pair ? Math.min(2, ...keys.map(k => (slotFor(k)?.max ?? 0) - 1))
+    const uncontended = () => !guarded || states.every(state => state?.uninterrupted());
+    const depth = guarded ? Math.min(2, ...keys.map(k => (slotFor(k)?.max ?? 0) - 1))
       : Math.min(1 + randomInt(2), ...keys.map(k => slotFor(k)?.max ?? 0));
     const sampledSessions = sampled ? keys.map(k => hub.supportState(k)) : [];
     const ready = () => !stopping && uncontended() && depth > 0 && keys.every(k => {
       const slot = slotFor(k);
-      return slot?.verified && !slot.holding && slot.active === 0 && slot.max >= depth + (pair ? 1 : 0) &&
-        (!pair || hub.supportState(k)?.models.every(m => m.active === 0 && !m.holding));
+      return slot?.verified && !slot.holding && slot.active === 0 && slot.max >= depth + (guarded ? 1 : 0) &&
+        (!guarded || hub.supportState(k)?.models.every(m => m.active === 0 && !m.holding));
     });
+    if (target && !keys.every(k => hub.idleCapacitySlots().some(s => s.hotkey === k && s.model === model))) return {status:"routes_not_idle_or_ineligible"};
     if (!ready()) {
+      if (target) return {status:"routes_not_ready"};
       if (sampled) console.info(JSON.stringify({event:'pair_check_idle', model, mode:pair.mode, reason:'routes_no_longer_idle'}));
       return;
     }
     if (pair?.mode === 'automatic_pair') console.info(JSON.stringify({event:'capacity_check_queued',model,match:pair.match,schedule_reason:pair.schedule_reason,hotkeys:pair.keys}));
-    probing = true;
     try {
       const comparison = await compareCapacity(keys, depth, ready, async hotkey => {
-        const phrase = randomBytes(pair ? 48 : 16).toString('hex');
-        const padding = pair ? 'Read this context before the instruction. '+randomBytes(768).toString('hex')+'\n' : '';
+        const phrase = randomBytes(guarded ? 48 : 16).toString('hex');
+        const padding = guarded ? 'Read this context before the instruction. '+randomBytes(768).toString('hex')+'\n' : '';
         const start = performance.now();
         let first: number | null = null, last = 0, firstChunk = '', text = '', finished = false;
+        let streamError = false;
         try {
-          const body = {model, stream: true, messages: [{role:'user',content:padding+'Reply with exactly this string: '+phrase}], max_tokens:pair ? 192 : 96};
+          const body = {model, stream: true, messages: [{role:'user',content:padding+'Reply with exactly this string: '+phrase}], max_tokens:guarded ? 192 : 96};
           if (!slotFor(hotkey)) throw new Error('capacity_session_changed');
-          const stream = pair ? hub.serveCapacityProbe(hotkey, body, AbortSignal.timeout(20_000))
+          const stream = guarded ? hub.serveCapacityProbe(hotkey, body, AbortSignal.timeout(20_000))
             : hub.serve(hotkey, body, AbortSignal.timeout(12_000));
           for await (const chunk of stream) {
             const choice = (chunk as {choices?: {delta?: {content?: string}; finish_reason?: string}[]}).choices?.[0];
@@ -260,15 +263,16 @@ if (probeKeys.length || automaticPairs) {
             }
             if (choice?.finish_reason === 'stop') finished = true;
           }
-        } catch { finished = false; }
+        } catch { streamError = true; finished = false; }
         const completed = finished && text.trim() === phrase;
         const tokenizer = tokenizers.get(model);
         const tokens = completed && tokenizer ? tokenizer.count(text) : null;
         const afterFirst = tokens !== null && tokenizer ? tokens - tokenizer.count(firstChunk) : 0;
-        return {completed, tokens, decode_ms_per_token:afterFirst > 0 && first !== null && last > first ? (last-first)/afterFirst : null,
+        return {completed, tokens, reason:streamError ? "stream_error" : !finished ? "missing_stop" : !completed ? "response_mismatch" : !tokens ? "token_count_unavailable" : null, decode_ms_per_token:afterFirst > 0 && first !== null && last > first ? (last-first)/afterFirst : null,
           first_content_ms:first, elapsed_ms:performance.now()-start};
       }, randomInt(2) === 0, performance.now.bind(performance), targets);
       if (!uncontended()) { comparison.ratio=null; comparison.retained_rates=null; comparison.status='interrupted'; }
+      if (target) return comparison;
       let outcome:string | undefined;
       if (pair) {
         const evidence = {...comparison, observed_at:new Date().toISOString(), match:pair.match, endpoints:keys.map((hotkey,i)=>({
@@ -293,9 +297,17 @@ if (probeKeys.length || automaticPairs) {
           tested_gpu_work_capable:sampledSessions.filter(s => s?.supportsGpuWork).length,
           tested_without_gpu_work_capability:sampledSessions.filter(s => s && !s.supportsGpuWork).length,
           tested_client_preemptible:sampledSessions.filter(s => s?.supportsServingProbe).length, credited:false} : {})}));
-    } catch { console.warn('Capacity canary unavailable'); }
+    } catch { console.warn('Capacity canary unavailable'); return {status:'probe_error'}; }
+  };
+  const probeRound = async (target?: AuditPair) => {
+    if (stopping || probing) return {status:'gateway_busy'};
+    probing = true;
+    try { return await runRound(target); }
     finally { probing = false; }
   };
+  if (automaticPairs && existsSync('/run/kitani-audit')) {
+    startCapacityAudit(hotkey => hub.auditPeer(hotkey), probeRound);
+  }
   const schedule = () => probeRound().catch(() => console.warn('capacity_schedule_unavailable'));
   if (automaticPairs) setTimeout(schedule, 75_000);
   setInterval(schedule, 900_000);

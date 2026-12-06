@@ -470,6 +470,11 @@ export class Hub {
   }
 
   /** Public view of connected miners for the leaderboard: no IPs, no internal state. */
+  auditPeer(hotkey: string) {
+    const session = this.byHotkey.get(hotkey);
+    return session?.state === "serving" && session.ip !== "unknown" ? session.ip : null;
+  }
+
   supportState(hotkey: string) {
     const s=this.byHotkey.get(hotkey);
     if (!s) return null;

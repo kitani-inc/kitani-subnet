@@ -64,3 +64,28 @@ and `/v1/subnet/epochs/latest` older than two epochs.
 `e2e/compose.sh` builds every image and runs the stack with `compose.dev.yml` (own Postgres, self-signed
 TLS on :8443, no TEE, no chain), then tests a Python miner over `wss://`, completions over `https://`,
 that `/metrics` is not public, and a graceful drain.
+
+### Operator capacity audits
+
+With automatic pair checks enabled, the gateway container exposes a private Unix
+socket at `/run/kitani-audit/gateway.sock`. From a Docker administrator shell,
+use the following command with the two full registered hotkeys and a model ID.
+
+```sh
+docker exec kitani-subnet-gateway-1 bun -e '
+  const [a,b,model] = process.argv.slice(1);
+  const r = await fetch("http://localhost/pair", {
+    unix:"/run/kitani-audit/gateway.sock", method:"POST",
+    body:JSON.stringify({keys:[a,b],model})
+  });
+  console.log(r.status, await r.text())' "$HOTKEY_A" "$HOTKEY_B" "$MODEL"
+```
+
+Use `/peers` with `{"keys":[...]}` to inspect up to 32 currently observed
+connection addresses. A null peer means no known serving connection. Addresses
+may belong to a NAT or proxy. Keep the output private. The socket has no TCP
+listener. Targeted tests accept two distinct keys, reserve normal serving
+capacity, and yield to customer traffic. A busy or interrupted result is
+inconclusive. Test requests are limited to one per minute and share the
+automatic checker's concurrency limit. Results are returned to the operator
+and do not change review history or emissions.
