@@ -7,7 +7,7 @@ import type { OpenDevicePilot } from './open-device-pilot';
 import { RECOMMENDED_MINER_VERSION, Challenges, verifyHello, type Hello, type Tier } from './identity';
 import { confirmedAttestationFailure, type Attestor, type AttestationFrame, type Verdict } from './attestation';
 import { adoptPrimary, awaitingFirstHost, usableAsReference, minerRequest, chunkPositions, probeBody, realisticMaxTokens, scoreAny, nearPrimary, referenceCount, MAX_SEEDED_PER_GPU, gpuType, seededThresholds, MAX_SEEDED_PER_MODEL, type Fingerprint, type Position, type Score } from './verify';
-import { versionEvidence } from './version-weights';
+import { readinessEvidence } from './reward-readiness';
 
 /** One log line per model test, so a failed admission can be diagnosed from the gateway side. */
 function logScore(when: string, hotkey: string, model: string, r: Score | { pass: false; reason: string }) {
@@ -343,13 +343,46 @@ export class Hub {
     if (!s || s.state !== 'serving' || s.draining) return;
     const model = [...s.models].find(([, m]) => m.verified)?.[0];
     let ok = false;
-    if (model) try {
-      // Shaped like customer traffic; one chunk is enough.
-      const prompt = LIVENESS_PROMPTS[Math.floor(Math.random() * LIVENESS_PROMPTS.length)];
-      for await (const _ of this.run(s, minerRequest({ model, messages: [{ role: 'user', content: prompt }] }, realisticMaxTokens(1)))) { ok = true; break; }
-    } catch { ok = false; }
+    let firstMs: number | undefined;
+    if (model) {
+      const controller = new AbortController();
+      // Repeated role/keepalive frames cannot extend the original probe timeout.
+      const deadline = setTimeout(() => controller.abort(), this.o.requestTimeoutMs ?? 120_000);
+      try {
+        const prompt = LIVENESS_PROMPTS[Math.floor(Math.random() * LIVENESS_PROMPTS.length)];
+        const body = minerRequest({ model, messages: [{ role: 'user', content: prompt }] }, realisticMaxTokens(1));
+        const start = performance.now();
+        for await (const chunk of this.run(s, body, controller.signal)) {
+          // The legacy verdict needs one frame. The readiness reward requires generated output.
+          ok = true;
+          if (generatedDelta(chunk)) {
+            firstMs = Math.round(performance.now() - start);
+            break;
+          }
+        }
+      } catch {
+        // Preserve a legacy success if a frame arrived before the stream failed.
+      } finally {
+        clearTimeout(deadline);
+      }
+    }
     if (s.draining) return;
-    await this.o.events.check(hotkey, 'liveness', ok, model, versionEvidence(s.hello?.version));
+    // A live session can outlast a registration transfer. A lookup outage is missing evidence.
+    let owner: string | undefined;
+    let ownerChanged = false;
+    if (s.owner) {
+      try {
+        const registered = await this.o.isRegistered(hotkey);
+        if (typeof registered === 'object' && registered.owner) {
+          ownerChanged = registered.owner !== s.owner;
+          if (!ownerChanged) owner = s.owner;
+        }
+      } catch {
+        // Registry availability is independent of the legacy liveness verdict.
+      }
+    }
+    if (s.draining) return;
+    await this.o.events.check(hotkey, 'liveness', ok, model, readinessEvidence(owner, firstMs, s.hello?.version, ownerChanged));
   }
 
   /** Attestation expires: the miner must reconnect and re-attest. */

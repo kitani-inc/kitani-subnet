@@ -7,6 +7,7 @@ export interface CapacityWindow {
   eligible: number;
   attempted: number;
   usable: boolean;
+  partialVerified?: boolean;
   rates: Record<string, number>;
 }
 
@@ -105,8 +106,11 @@ export class RewardCapacity {
       started: r.started,
       eligible: r.eligible,
       attempted: r.attempted,
-      rates: r.rates,
+      // Low coverage can still contain sound simultaneous evidence. A local verifier
+      // failure, measurement ceiling or dispatch skew compromises the whole sample.
+      rates: r.localFailure || verified < 2 ? {} : r.rates,
       usable: !r.localFailure && verified >= 2 && verified * 3 >= r.eligible * 2,
+      ...(!r.localFailure && verified >= 2 && verified * 3 < r.eligible * 2 && { partialVerified: true }),
     });
   }
 }

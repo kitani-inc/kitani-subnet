@@ -22,7 +22,9 @@ export function countVersionSamples(checks: Sample[]) {
   for (const c of checks) {
     if (c.kind !== 'liveness' || !c.ok) continue;
     const counts = samples.get(c.hotkey) ?? { outdated: 0, current: 0, unknown: 0 };
-    const version = c.detail?.startsWith('miner_version=') ? c.detail.slice('miner_version='.length) : '';
+    // Read both historical version-only details and the gateway's appended readiness observations.
+    const field = c.detail?.split(';readiness_v1=', 1)[0];
+    const version = field?.startsWith('miner_version=') ? field.slice('miner_version='.length) : '';
     if (!release.test(version)) counts.unknown++;
     else if (Bun.semver.order(version, MINIMUM_REWARD_VERSION) < 0) counts.outdated++;
     else counts.current++;

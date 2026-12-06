@@ -56,7 +56,7 @@ catch(e:any){
 const activation = process.env.KITANI_FAIR_FROM_EPOCH;
 if (activation && !/^[1-9]\d{0,8}$/.test(activation)) throw new Error('Invalid KITANI_FAIR_FROM_EPOCH');
 const registryUrl = process.env.KITANI_SUBNET_REGISTRY_URL ?? 'http://127.0.0.1:8092';
-const rewards = rewardMode(process.env.KITANI_REWARDS_MODE, process.env.KITANI_REWARDS_FROM_EPOCH);
+const rewards = rewardMode(process.env.KITANI_REWARDS_MODE, process.env.KITANI_REWARDS_FROM_EPOCH, process.env.KITANI_REWARDS_TRANSITION_FROM_EPOCH);
 const epochMs = config.epochBlocks * 12_000;
 if (rewards) {
   if (config.netuid !== 132 || !config.ownerHotkey) throw Error('Capacity rewards require SN132 and its burn hotkey');
@@ -67,8 +67,9 @@ if (rewards) {
   setInterval(update, 60_000).unref();
 }
 const epochs = new Epochs(sql, config.epochSigningKey, config.netuid, config.epochBlocks, config.ownerHotkey, Date.now, activation ? Number(activation) : Infinity, config.livenessSeconds, rewards);
-epochs.versionPolicy = versionPolicy(process.env.KITANI_MINER_VERSION_FROM_EPOCH, async () =>
-  verifyBurnDestination(config.ownerHotkey, config.netuid, await readOwnerSnapshot(registryUrl, config.netuid)));
+epochs.verifyRewardBurn = async () =>
+  verifyBurnDestination(config.ownerHotkey, config.netuid, await readOwnerSnapshot(registryUrl, config.netuid));
+epochs.versionPolicy = versionPolicy(process.env.KITANI_MINER_VERSION_FROM_EPOCH, epochs.verifyRewardBurn);
 const registryDisabled = process.env.KITANI_SUBNET_REGISTRY === 'off' && !config.production;
 const registry = registryDisabled
   ? async () => true

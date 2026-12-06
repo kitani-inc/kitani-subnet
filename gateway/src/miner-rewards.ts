@@ -1,6 +1,8 @@
 import type { SQL } from 'bun';
 import type { VersionCounts } from './version-weights';
 import type { CapacityWindow } from './reward-capacity';
+import { readinessShares } from './reward-readiness';
+import { transitionCapacity, type RewardWindowRow } from './reward-transition';
 
 export interface RewardInput {
   hotkey: string;
@@ -16,20 +18,22 @@ interface RewardAccount {
   recovered: bigint;
   debt: bigint;
 }
-export type RewardMode = { from: number; shadow: boolean };
-export function rewardMode(setting?: string, from?: string): RewardMode | undefined {
+export type RewardMode = { from: number; shadow: boolean; transitionFrom?: number };
+export function rewardMode(setting?: string, from?: string, transition?: string): RewardMode | undefined {
+  if (transition && (setting !== 'active' || !/^[1-9]\d{0,8}$/.test(transition) || !from || Number(transition) < Number(from)))
+    throw Error('Reward transition needs a valid earning epoch at or after reward activation');
   if (!setting || setting === 'off') {
     if (from) throw Error('Reward activation epoch set while disabled');
     return;
   }
   if (setting === 'shadow' && !from) return { from: Infinity, shadow: true };
   if (setting === 'active' && from && /^[1-9]\d{0,8}$/.test(from))
-    return { from: Number(from), shadow: false };
+    return { from: Number(from), shadow: false, ...(transition ? {transitionFrom: Number(transition)} : {}) };
   throw Error('Set KITANI_REWARDS_MODE=shadow or active with KITANI_REWARDS_FROM_EPOCH');
 }
 
 // Integer microdollars until the final signed weight conversion. Never scale the usage award up.
-export function allocateRewards(pool: bigint, inputs: RewardInput[], owner: string, samples = new Map<string, VersionCounts>()) {
+export function allocateRewards(pool: bigint, inputs: RewardInput[], owner: string, samples = new Map<string, VersionCounts>(), capacityScale?: number) {
   if (pool <= 0n || pool > BigInt(Number.MAX_SAFE_INTEGER) || !owner)
     throw Error('Invalid miner pool or burn destination');
   const capacityBudget = (pool * 75n) / 100n,
@@ -54,12 +58,16 @@ export function allocateRewards(pool: bigint, inputs: RewardInput[], owner: stri
     totalDue += due;
     return { ...i, score, due };
   });
+  // An explicit denominator reserves unearned readiness for burn. Never renormalize the measured subset.
+  if (capacityScale !== undefined && (!Number.isSafeInteger(capacityScale) || capacityScale <= 0 || BigInt(capacityScale) < totalScore))
+    throw Error('Invalid capacity denominator');
+  const denominator = capacityScale === undefined ? totalScore : BigInt(capacityScale);
   let burned = pool;
   let withheld = 0n;
   const weights: { hotkey: string; weight: number }[] = [];
   const accounts: RewardAccount[] = [];
   for (const i of shares) {
-    let base = totalScore ? (capacityBudget * i.score) / totalScore : 0n;
+    let base = denominator ? (capacityBudget * i.score) / denominator : 0n;
     let usage = totalDue > usageBudget ? (i.due * usageBudget) / totalDue : i.due;
     const counts = samples.get(i.hotkey);
     if (counts?.outdated) {
@@ -84,8 +92,9 @@ export function allocateRewards(pool: bigint, inputs: RewardInput[], owner: stri
 
 export async function storeCapacityWindow(sql: SQL, w: CapacityWindow, epochMs: number) {
   const slot = Math.floor(w.started / (epochMs / 4));
+  const evidence = !w.usable && w.partialVerified ? { format: 'joint-partial-v1', rates: w.rates } : w.rates;
   await sql`INSERT INTO subnet_capacity_rounds(slot,observed_at,eligible,attempted,verified,usable,rates)
-    VALUES(${slot},${new Date(w.started)},${w.eligible},${w.attempted},${Object.keys(w.rates).length},${w.usable},${JSON.stringify(w.rates)}::text::jsonb)
+    VALUES(${slot},${new Date(w.started)},${w.eligible},${w.attempted},${Object.keys(w.rates).length},${w.usable},${JSON.stringify(evidence)}::text::jsonb)
     ON CONFLICT(slot) DO NOTHING`;
 }
 
@@ -152,25 +161,41 @@ export async function rewardSettlement(
   stats: EpochStats,
   apply: boolean,
   samples = new Map<string, VersionCounts>(),
+  transition?: { from: number; checks: Parameters<typeof readinessShares>[0] },
 ) {
   const start = new Date(epoch * epochMs),
     end = new Date((epoch + 1) * epochMs);
   const [quote] = await sql`SELECT * FROM subnet_reward_quotes WHERE epoch=${epoch} AND quoted_at<${start}
     AND quoted_at>=${new Date(start.getTime() - 600000)}`;
   if (!quote) throw Error('reward_pool_quote_unavailable');
-  const windows = await sql`SELECT rates FROM subnet_capacity_rounds WHERE slot>=${(epoch - 1) * 4}
-    AND slot<${epoch * 4} AND usable ORDER BY slot`;
-  if (windows.length < 2) throw Error('reward_capacity_coverage_unavailable');
-  const scores = new Map<string, { rate: number; n: number }>();
-  for (const w of windows)
-    for (const [key, rate] of Object.entries(w.rates as Record<string, number>)) {
-      if (!Number.isFinite(rate) || rate <= 0) throw Error('invalid_verified_capacity');
-      const s = scores.get(key) ?? { rate: 0, n: 0 };
-      s.rate += rate;
-      s.n++;
-      scores.set(key, s);
-    }
-  if (![...scores.values()].some((s) => s.n >= 2)) throw Error('reward_capacity_coverage_unavailable');
+  const windows: RewardWindowRow[] = await sql`SELECT slot,eligible,attempted,verified,usable,rates FROM subnet_capacity_rounds
+    WHERE slot>=${(epoch - 1) * 4} AND slot<${epoch * 4} ORDER BY slot`;
+  const usable = windows.filter(w => w.usable);
+  const capacity = new Map<string, number>();
+  let scale: number | undefined;
+  let provisional: { readiness_groups: number; measured_miners: number; measured_windows: number; measured_fraction_of_capacity: number } | undefined;
+  if (transition && epoch >= transition.from) {
+    const { shares, groups } = readinessShares(transition.checks, stats, owner);
+    const blend = transitionCapacity({epoch, from: transition.from, epochMs, readiness: shares, stats, windows, owner});
+    scale = blend.scale;
+    for (const [key, score] of blend.scores) capacity.set(key, score);
+    provisional = {readiness_groups: groups, measured_miners: blend.measuredMiners, measured_windows: blend.measuredWindows, measured_fraction_of_capacity: blend.measuredFraction};
+  } else {
+    if (usable.length < 2) throw Error('reward_capacity_coverage_unavailable');
+    const scores = new Map<string, { rate: number; n: number }>();
+    for (const w of usable)
+      for (const [key, rate] of Object.entries(w.rates as Record<string, number>)) {
+        if (!Number.isFinite(rate) || rate <= 0) throw Error('invalid_verified_capacity');
+        const s = scores.get(key) ?? { rate: 0, n: 0 };
+        s.rate += rate;
+        s.n++;
+        scores.set(key, s);
+      }
+    if (![...scores.values()].some((s) => s.n >= 2)) throw Error('reward_capacity_coverage_unavailable');
+    for (const [k, s] of scores)
+      if (stats[k] && !stats[k].gated && s.n >= 2)
+        capacity.set(k, Math.floor((s.rate / usable.length) * stats[k].uptime * 1e6));
+  }
   const [prior] = apply
     ? await sql`SELECT epoch FROM subnet_epochs WHERE payload::jsonb->>'scoring'='capacity_v3' ORDER BY epoch DESC LIMIT 1`
     : [];
@@ -194,9 +219,7 @@ export async function rewardSettlement(
     }
     return i;
   }
-  for (const [k, s] of scores)
-    if (stats[k] && !stats[k].gated && s.n >= 2)
-      input(k).capacity = Math.floor((s.rate / windows.length) * stats[k].uptime * 1e6);
+  for (const [key, score] of capacity) input(key).capacity = score;
   for (const m of money) {
     const i = input(m.hotkey);
     if (stats[m.hotkey] && !stats[m.hotkey].gated) i.cash = BigInt(m.cash);
@@ -208,7 +231,7 @@ export async function rewardSettlement(
     for (const d of debts) input(d.hotkey).debit += BigInt(d.debt_micro_usd);
   }
   const pool = BigInt(quote.pool_micro_usd),
-    result = allocateRewards(pool, [...inputs.values()], owner, samples);
+    result = allocateRewards(pool, [...inputs.values()], owner, samples, scale);
   if (apply && result.accounts.length) {
     const rows = result.accounts.map((a) => ({
       epoch,
@@ -236,7 +259,8 @@ export async function rewardSettlement(
       recovered_micro_usd: Number(totals.recovered),
       burn_micro_usd: Number(result.burned),
       version_withheld_micro_usd: Number(result.withheld),
-      capacity_windows: windows.length,
+      capacity_windows: usable.length,
+      ...(provisional ? { allocation_basis: 'readiness_to_measured_v1', ...provisional } : {}),
       capacity_epoch: epoch - 1,
       quoted_at: new Date(quote.quoted_at).toISOString(),
     },
