@@ -3,6 +3,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { CAPACITY_PILOT_VERSION, configureGpuWork, GpuWorkPilot } from './gpu-work-pilot';
 import { gpuShadowReporter } from './gpu-work-shadow';
 import { startCapacityAudit, type AuditPair } from './capacity-audit';
+import { runEssayPair } from './essay-audit';
 import { CapacityReviewQueue } from './capacity-review';
 import { Database } from 'bun:sqlite';
 import { PairChecks, registeredCapacitySlots } from './pair-checks';
@@ -203,7 +204,11 @@ if (probeKeys.length || automaticPairs) {
     throw new Error('Capacity canary requires both positive latency targets');
   const targets = hasTargets ? {firstMs,perTokenMs} : undefined;
   let probing = false;
-  const runRound = async (target?: AuditPair) => {
+  const runRound = async (target?: AuditPair, signal?: AbortSignal) => {
+    if (target?.profile === 'cat-essay') {
+      const tokenizer = tokenizers.get(target.model);
+      return tokenizer ? runEssayPair(hub,target,tokenizer,() => stopping,signal) : {status:'tokenizer_unavailable'};
+    }
     if (!target) useVolunteers = !useVolunteers;
     const automatic = !target && automaticPairs && (!probeKeys.length || !useVolunteers);
     if (automatic && !pairChecks) return;
@@ -299,10 +304,10 @@ if (probeKeys.length || automaticPairs) {
           tested_client_preemptible:sampledSessions.filter(s => s?.supportsServingProbe).length, credited:false} : {})}));
     } catch { console.warn('Capacity canary unavailable'); return {status:'probe_error'}; }
   };
-  const probeRound = async (target?: AuditPair) => {
+  const probeRound = async (target?: AuditPair, signal?: AbortSignal) => {
     if (stopping || probing) return {status:'gateway_busy'};
     probing = true;
-    try { return await runRound(target); }
+    try { return await runRound(target,signal); }
     finally { probing = false; }
   };
   if (automaticPairs && existsSync('/run/kitani-audit')) {

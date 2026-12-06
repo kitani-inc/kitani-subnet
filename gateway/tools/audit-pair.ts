@@ -1,5 +1,8 @@
 // On the gateway host: docker exec -i kitani-subnet-gateway-1 bun - MODEL UID_A UID_B < audit-pair.ts
-const [model, ...uids] = process.argv.slice(2);
+// Optional final argument: cat-essay measures each endpoint before, during and after its peer generates.
+const [model, uidA, uidB, profile, ...extra] = process.argv.slice(2);
+const uids = [uidA, uidB];
+if (extra.length || (profile !== undefined && profile !== 'cat-essay')) throw new Error('Unknown audit profile');
 if (!model || !/^[\w.-]+\/[\w.-]+$/.test(model) || model.length > 180 ||
     uids.length !== 2 || uids[0] === uids[1] || !uids.every(id => /^(0|[1-9]\d{0,4})$/.test(id) && Number(id) <= 65535)) {
   throw new Error('Expected MODEL UID_A UID_B with two distinct subnet UIDs');
@@ -18,7 +21,7 @@ const participants = uids.map(id => {
 });
 const result = await fetch('http://localhost/pair', {
   unix:'/run/kitani-audit/gateway.sock', method:'POST', signal:AbortSignal.timeout(85000),
-  body:JSON.stringify({model,keys:participants.map(p => p.hotkey)}),
+  body:JSON.stringify({model,keys:participants.map(p => p.hotkey),profile}),
 });
 if (!result.ok) throw new Error('Gateway audit returned HTTP ' + result.status);
 console.log(JSON.stringify({registry_block:registry.block, model, participants, result:await result.json()}));
