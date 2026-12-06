@@ -212,7 +212,7 @@ if (probeKeys.length || automaticPairs) {
     const pair = automatic ? pairChecks!.next(slots,gpuWorkModel) : undefined;
     const guarded = !!(pair || target);
     const keys = target?.keys ?? pair?.keys ?? (automatic ? [] : probeKeys);
-    const model = automatic ? pair?.model : volunteerModel;
+    const model = target?.model ?? (automatic ? pair?.model : volunteerModel);
     if (!keys.length || !model) {
       if (automaticPairs) console.info(JSON.stringify({event:'pair_check_idle',
         reason:gpuWorkModel ? 'no_due_nomination_or_two_idle_routes' : 'no_due_eligible_pair', model:gpuWorkModel}));
