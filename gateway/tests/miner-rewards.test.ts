@@ -196,3 +196,59 @@ test('only finalized chain deposits back the paying account across API keys and 
     { job_id: 'off-subnet', amount: '3000000' },
   ]);
 });
+
+test('a missing quote during the transition cannot sign usage-only work_v2 weights', async () => {
+  const epoch = 900000, ms = 360 * 12000;
+  const mode = rewardMode('active', String(epoch - 1), String(epoch));
+  const epochs = new Epochs(sql, '42'.repeat(32), 132, 360, 'owner', () => (epoch + 1) * ms, Infinity, 300, mode);
+  await expect(epochs.close(epoch)).rejects.toThrow('reward_pool_quote_unavailable');
+  expect(await sql`SELECT epoch FROM subnet_epochs WHERE epoch=${epoch}`).toHaveLength(0);
+  expect(() => rewardMode('shadow', undefined, String(epoch))).toThrow();
+  expect(() => rewardMode('active', String(epoch), String(epoch - 1))).toThrow();
+});
+
+test('first transition close with no joint GPU samples pays readiness, caps usage and persists a single signed ledger', async () => {
+  const epoch = 910001, ms = 4320000;
+  const e = new Epochs(sql, '42'.repeat(32), 132, 360, 'burn', () => (epoch + 1) * ms, 1, 300,
+    { from: epoch - 1, transitionFrom: epoch, shadow: false });
+  const ownerA = '5' + 'a'.repeat(47), ownerB = '5' + 'b'.repeat(47);
+  for (const [miner, owner, time] of [['a1', ownerA, '500'], ['a2', ownerA, '1000'], ['b1', ownerB, '10000']]) {
+    await sql`INSERT INTO subnet_checks(hotkey,epoch,kind,ok,detail)
+      SELECT ${miner},${epoch},'liveness',true,${'miner_version=0.2.5;readiness_v1=' + owner + ',' + time} FROM generate_series(1,13)`;
+  }
+  await sql`INSERT INTO subnet_reward_quotes VALUES(${epoch},100000000,${new Date(epoch * ms - 12000)},100,20)`;
+  // Cash in a different epoch, without GPU evidence, still has an absolute revenue ceiling.
+  await sql`INSERT INTO users VALUES('trans-buyer',100000000,0)`;
+  await sql`INSERT INTO api_keys VALUES('trans-key','trans-buyer')`;
+  await sql`INSERT INTO jobs(id,api_key_id,status) VALUES('trans-job','trans-key','claimed')`;
+  await sql`INSERT INTO subnet_served(job_id,hotkey,model,epoch,usd) VALUES('trans-job','a1','model',${epoch},0)`;
+  await sql`UPDATE jobs SET status='completed',charged_cost_usd=10 WHERE id='trans-job'`;
+  await sql`INSERT INTO subnet_funding_events(job_id,delta,funded_at,occurred_at)
+    VALUES('trans-job',10000000,${new Date(epoch * ms + 1000)},${new Date(epoch * ms + 1000)})`;
+  await expect(e.close(epoch)).rejects.toThrow('burn_destination_unverified');
+  expect(await sql`SELECT epoch FROM subnet_reward_accounts WHERE epoch=${epoch}`).toHaveLength(0);
+  e.verifyRewardBurn = async () => 100;
+  const [first, second] = await Promise.all([e.close(epoch), e.close(epoch)]);
+  expect(first).toEqual(second);
+  const result=JSON.parse(first.payload);
+  expect(result.scoring).toBe('capacity_v3');
+  expect(result.rewards).toMatchObject({allocation_basis:'readiness_to_measured_v1',readiness_groups:2,
+    measured_fraction_of_capacity:0,capacity_micro_usd:56250000,usage_micro_usd:7000000,burn_micro_usd:36750000});
+  expect(result.weights.find((w:any)=>w.hotkey==='a1').weight).toBeCloseTo(0.2575);
+  expect(result.weights.find((w:any)=>w.hotkey==='a2').weight).toBeCloseTo(0.1875);
+  expect(await sql`SELECT epoch FROM subnet_reward_accounts WHERE epoch=${epoch}`).toHaveLength(3);
+});
+
+test('partial rounds survive the database round trip, unmarked raw partials never earn', async () => {
+  const epoch = 920001, ms = 4320000, from = epoch - 200;
+  await sql`INSERT INTO subnet_reward_quotes VALUES(${epoch},100000000,${new Date(epoch * ms - 12000)},100,20)`;
+  for (let slot = 0; slot < 3; slot++) {
+    await storeCapacityWindow(sql, { started:(epoch-1)*ms+slot*ms/4+100, eligible:8,attempted:4,
+      usable:false, partialVerified:slot<2, rates:slot<2 ? {a:1,b:3} : {a:10,b:1} }, ms);
+  }
+  const payout = await rewardSettlement(sql, epoch, ms, 'owner', {a:{uptime:1,gated:false},b:{uptime:1,gated:false}}, false,
+    new Map(), {from, checks:[]});
+  expect(payout.summary).toMatchObject({measured_miners:2,measured_windows:2,capacity_windows:0,measured_fraction_of_capacity:1});
+  expect(payout.weights.find(x=>x.hotkey==='a')?.weight).toBeCloseTo(0.1875);
+  expect(payout.weights.find(x=>x.hotkey==='b')?.weight).toBeCloseTo(0.5625);
+});

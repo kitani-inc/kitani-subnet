@@ -114,6 +114,7 @@ export function computeWeights(
 
 export class Epochs {
   versionPolicy?: VersionPolicy;
+  verifyRewardBurn?: () => Promise<number>;
   private signer;
   constructor(private sql: SQL, seedHex: string, private netuid: number, private epochBlocks: number, private ownerHotkey: string,
     private now = () => Date.now(), private workFromEpoch = Infinity, private livenessSeconds = 300, private rewards?: RewardMode) { this.signer = signingKey(seedHex); }
@@ -190,7 +191,9 @@ export class Epochs {
       if (this.rewards) {
         const apply = epoch >= this.rewards.from;
         if (apply || this.rewards.shadow) {
-          const settle = (db: SQL) => rewardSettlement(db, epoch, this.epochBlocks * 12000, this.ownerHotkey, stats, apply, samples);
+          const from = this.rewards.transitionFrom;
+          const transition = from !== undefined && epoch >= from ? { from, checks } : undefined;
+          const settle = (db: SQL) => rewardSettlement(db, epoch, this.epochBlocks * 12000, this.ownerHotkey, stats, apply, samples, transition);
           if (apply) {
             try {
               const payout = await tx.savepoint(sp => settle(sp as unknown as SQL));
@@ -199,6 +202,8 @@ export class Epochs {
               result.rewards = payout.summary;
             } catch (error) {
               if (!(error instanceof Error) || !['reward_pool_quote_unavailable','reward_capacity_coverage_unavailable'].includes(error.message)) throw error;
+              // A missing prerequisite can defer settlement once the transition starts.
+              if (epoch >= (this.rewards.transitionFrom ?? Infinity)) throw error;
               const [previous] = await tx`SELECT 1 FROM subnet_epochs WHERE payload::jsonb->>'scoring'='capacity_v3' LIMIT 1`;
               if (previous) throw error;
               result.reward_preview = {unavailable: error.message};
@@ -212,6 +217,12 @@ export class Epochs {
             }
           }
         }
+      }
+      if (!policy && result.rewards?.allocation_basis) {
+        try {
+          if (!this.verifyRewardBurn) throw Error('Missing SN132 burn verifier');
+          await this.verifyRewardBurn();
+        } catch (cause) { throw new Error('version_burn_destination_unverified', { cause }); }
       }
       if (policy) {
         const adjustment = result.rewards
