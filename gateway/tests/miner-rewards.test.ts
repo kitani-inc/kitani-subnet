@@ -247,7 +247,8 @@ test('partial rounds survive the database round trip, unmarked raw partials neve
       usable:false, partialVerified:slot<2, rates:slot<2 ? {a:1,b:3} : {a:10,b:1} }, ms);
   }
   const payout = await rewardSettlement(sql, epoch, ms, 'owner', {a:{uptime:1,gated:false},b:{uptime:1,gated:false}}, false,
-    new Map(), {from, checks:[]});
+    new Map(), {from, checks:['a','b'].map(key => ({hotkey:key,kind:'liveness',ok:true,
+      detail:'miner_version=0.2.5;readiness_v1=5'+key.repeat(47)+',500'}))});
   expect(payout.summary).toMatchObject({measured_miners:2,measured_windows:2,capacity_windows:0,measured_fraction_of_capacity:1});
   expect(payout.weights.find(x=>x.hotkey==='a')?.weight).toBeCloseTo(0.1875);
   expect(payout.weights.find(x=>x.hotkey==='b')?.weight).toBeCloseTo(0.5625);

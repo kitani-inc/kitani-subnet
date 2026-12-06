@@ -173,13 +173,13 @@ export async function rewardSettlement(
   const usable = windows.filter(w => w.usable);
   const capacity = new Map<string, number>();
   let scale: number | undefined;
-  let provisional: { readiness_groups: number; measured_miners: number; measured_windows: number; measured_fraction_of_capacity: number } | undefined;
+  let provisional: { readiness_groups: number; measured_groups: number; measured_miners: number; measured_windows: number; measured_fraction_of_capacity: number } | undefined;
   if (transition && epoch >= transition.from) {
-    const { shares, groups } = readinessShares(transition.checks, stats, owner);
-    const blend = transitionCapacity({epoch, from: transition.from, epochMs, readiness: shares, stats, windows, owner});
+    const { shares, groups, owners } = readinessShares(transition.checks, stats, owner);
+    const blend = transitionCapacity({epoch, from: transition.from, epochMs, readiness: shares, owners, stats, windows, owner});
     scale = blend.scale;
     for (const [key, score] of blend.scores) capacity.set(key, score);
-    provisional = {readiness_groups: groups, measured_miners: blend.measuredMiners, measured_windows: blend.measuredWindows, measured_fraction_of_capacity: blend.measuredFraction};
+    provisional = {readiness_groups: groups, measured_groups: blend.measuredGroups, measured_miners: blend.measuredMiners, measured_windows: blend.measuredWindows, measured_fraction_of_capacity: blend.measuredFraction};
   } else {
     if (usable.length < 2) throw Error('reward_capacity_coverage_unavailable');
     const scores = new Map<string, { rate: number; n: number }>();
