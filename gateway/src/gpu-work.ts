@@ -15,6 +15,7 @@ export type GpuWorkOutbound =
   | { type: 'gpu_work_open'; nonce: string; rows: number[][] };
 export interface GpuWorkResult {
   nonce: string;
+  localFailure?: boolean;
   batch: number;
   status: 'verified' | 'unavailable' | 'invalid' | 'timeout';
   products: number;
@@ -67,6 +68,8 @@ export class GpuWorkVerifier<Peer extends object = object> {
     onResult: (peer: Peer, result: GpuWorkResult) => void;
     now?: () => number;
     batch?: number;
+    maxPeers?: number;
+    verificationMs?: number;
   }) {
     this.now = options.now ?? (() => performance.now());
     this.batch = options.batch ?? GPU_WORK_BATCH;
@@ -74,7 +77,7 @@ export class GpuWorkVerifier<Peer extends object = object> {
   }
 
   begin(peer: Peer, send: (frame: GpuWorkOutbound) => void): string | null {
-    if (this.active.has(peer) || this.active.size >= GPU_WORK_MAX_PEERS) return null;
+    if (this.active.has(peer) || this.active.size >= (this.options.maxPeers ?? GPU_WORK_MAX_PEERS)) return null;
     const nonce = randomBytes(32).toString('hex'), start = this.now();
     const timer = setTimeout(() => this.finish(peer, 'timeout'), COMMIT_MS);
     timer.unref();
@@ -86,15 +89,19 @@ export class GpuWorkVerifier<Peer extends object = object> {
     return nonce;
   }
 
-  cancel(peer: Peer): void { this.finish(peer, 'unavailable'); }
+  cancel(peer: Peer): string | undefined {
+    const nonce = this.active.get(peer)?.nonce;
+    this.finish(peer, 'unavailable');
+    return nonce;
+  }
 
-  private finish(peer: Peer, status: GpuWorkResult['status']): void {
+  private finish(peer: Peer, status: GpuWorkResult['status'], localFailure=false): void {
     const round = this.active.get(peer);
     if (!round) return;
     clearTimeout(round.timer);
     this.active.delete(peer);
     round.checking?.abort();
-    this.options.onResult(peer, { nonce: round.nonce, status, batch: this.batch,
+    this.options.onResult(peer, { nonce: round.nonce, status, ...(localFailure && {localFailure}), batch: this.batch,
       products: status === 'verified' ? round.openings!.roots.length : 0,
       elapsedMs: round.openings?.elapsedMs ?? Math.max(GPU_WORK_MS, this.now() - round.start) });
   }
@@ -111,7 +118,7 @@ export class GpuWorkVerifier<Peer extends object = object> {
     const round = this.active.get(peer);
     if (!round || f.nonce !== round.nonce) return true;
     const now = this.now();
-    if (now >= round.deadline) { this.finish(peer, round.checking ? 'unavailable' : 'timeout'); return true; }
+    if (now >= round.deadline) { this.finish(peer, round.checking ? 'unavailable' : 'timeout', !!round.checking); return true; }
     if (round.checking) return true;
     const fields = f.type === 'gpu_work_row' ? ['product', 'row', 'data', 'path'] : f.type === 'gpu_work_commit' ? ['roots'] : [];
     if (Object.keys(f).some(k => k !== 'nonce' && k !== 'type' && !fields.includes(k))) {
@@ -144,13 +151,14 @@ export class GpuWorkVerifier<Peer extends object = object> {
     if (open.checks.length === open.roots.length * ROWS) {
       // All transmitted openings arrived on time. Local CPU delay cannot make a miner late.
       clearTimeout(round.timer);
-      round.deadline = this.now() + 60_000;
-      round.timer = setTimeout(() => this.finish(peer, 'unavailable'), 60_000);
+      const verificationMs = this.options.verificationMs ?? 60_000;
+      round.deadline = this.now() + verificationMs;
+      round.timer = setTimeout(() => this.finish(peer, 'unavailable',true), verificationMs);
       round.timer.unref();
       round.checking = new AbortController();
-      void checkGpuWork({ nonce: round.nonce, batch: this.batch, checks: open.checks }, round.checking.signal).then(valid => {
+      void checkGpuWork({ nonce: round.nonce, batch: this.batch, checks: open.checks }, round.checking.signal, this.options.maxPeers).then(valid => {
         if (this.active.get(peer) === round)
-          this.finish(peer, valid === null || this.now() >= round.deadline ? 'unavailable' : valid ? 'verified' : 'invalid');
+          this.finish(peer, valid === null || this.now() >= round.deadline ? 'unavailable' : valid ? 'verified' : 'invalid', valid===null || this.now()>=round.deadline);
       });
     }
     return true;

@@ -67,8 +67,8 @@ async function drain() {
   } finally { busy = false; }
 }
 
-export function checkGpuWork(job: Job, signal: AbortSignal): Promise<boolean | null> {
-  if (waiting.length >= 32 || signal.aborted) return Promise.resolve(null);
+export function checkGpuWork(job: Job, signal: AbortSignal, maxPending=32): Promise<boolean | null> {
+  if (waiting.length >= Math.min(maxPending,256) || signal.aborted) return Promise.resolve(null);
   return new Promise(resolve => {
     waiting.push({ job, signal, resolve });
     void drain();

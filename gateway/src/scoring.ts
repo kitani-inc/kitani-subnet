@@ -1,4 +1,5 @@
 import { countVersionSamples, MINIMUM_REWARD_VERSION, OUTDATED_FACTOR, versionAdjustment, type VersionPolicy, type VersionCounts } from './version-weights';
+import { rewardSettlement, type RewardMode } from './miner-rewards';
 import { isBlockedMiner } from './miner-bans';
 import { ApiError } from './lib/errors';
 import type { SQL } from 'bun';
@@ -16,8 +17,10 @@ export function signingKey(seedHex: string) {
 
 export interface EpochResult {
   protocol: 'kitani-subnet/v1/epoch'; netuid: number; epoch: number;
-  scoring?: 'legacy' | 'work_v2';
   version_policy?: { from_epoch: number; minimum: string; outdated_factor: number; burn_hotkey: string; burn_registry_block: number | null; withheld_weight: number; samples: Record<string, VersionCounts> };
+  scoring?: 'legacy' | 'work_v2' | 'capacity_v3';
+  rewards?: Awaited<ReturnType<typeof rewardSettlement>>['summary'];
+  reward_preview?: Awaited<ReturnType<typeof rewardSettlement>> | {unavailable:string};
   preview_weights?: { hotkey: string; weight: number }[];
   weights: { hotkey: string; weight: number }[];   // sums to 1 (or burns to owner)
   stats: Record<string, { uptime: number; usd: number; gated: boolean }>;
@@ -113,7 +116,7 @@ export class Epochs {
   versionPolicy?: VersionPolicy;
   private signer;
   constructor(private sql: SQL, seedHex: string, private netuid: number, private epochBlocks: number, private ownerHotkey: string,
-    private now = () => Date.now(), private workFromEpoch = Infinity, private livenessSeconds = 300) { this.signer = signingKey(seedHex); }
+    private now = () => Date.now(), private workFromEpoch = Infinity, private livenessSeconds = 300, private rewards?: RewardMode) { this.signer = signingKey(seedHex); }
 
   get publicKey() { return this.signer.publicHex; }
   current() { return epochOf(this.now(), this.epochBlocks); }
@@ -177,23 +180,57 @@ export class Epochs {
     const fair = computeWeights(checks as any, served, this.ownerHotkey, work, true, expected);
     const active = epoch >= this.workFromEpoch;
     const result: EpochResult = { protocol: 'kitani-subnet/v1/epoch', netuid: this.netuid, epoch, weights: active ? fair.weights : weights, stats, scoring: active ? 'work_v2' : 'legacy', preview_weights: fair.weights };
-    if (this.versionPolicy && epoch >= this.versionPolicy.from) {
-      const samples = countVersionSamples(checks as any);
-      const adjustment = versionAdjustment(result.weights, samples, this.ownerHotkey);
-      let block: number | null = null;
-      if (adjustment.withheld) {
-        try { block = await this.versionPolicy.verifyBurn(); }
-        catch (cause) { throw new Error('version_burn_destination_unverified', { cause }); }
+    // Commit the signature and refund carry together, in epoch order.
+    return this.sql.begin(async tx => {
+      await tx`SELECT pg_advisory_xact_lock(132031, 0)`;
+      const [winner] = await tx`SELECT payload,signature FROM subnet_epochs WHERE epoch=${epoch}`;
+      if (winner) return {payload: String(winner.payload), signature: String(winner.signature)};
+      const policy = this.versionPolicy && epoch >= this.versionPolicy.from ? this.versionPolicy : undefined;
+      const samples = policy ? countVersionSamples(checks as any) : new Map<string, VersionCounts>();
+      if (this.rewards) {
+        const apply = epoch >= this.rewards.from;
+        if (apply || this.rewards.shadow) {
+          const settle = (db: SQL) => rewardSettlement(db, epoch, this.epochBlocks * 12000, this.ownerHotkey, stats, apply, samples);
+          if (apply) {
+            try {
+              const payout = await tx.savepoint(sp => settle(sp as unknown as SQL));
+              result.scoring = 'capacity_v3';
+              result.weights = payout.weights;
+              result.rewards = payout.summary;
+            } catch (error) {
+              if (!(error instanceof Error) || !['reward_pool_quote_unavailable','reward_capacity_coverage_unavailable'].includes(error.message)) throw error;
+              const [previous] = await tx`SELECT 1 FROM subnet_epochs WHERE payload::jsonb->>'scoring'='capacity_v3' LIMIT 1`;
+              if (previous) throw error;
+              result.reward_preview = {unavailable: error.message};
+            }
+          } else {
+            try {
+              result.reward_preview = await tx.savepoint(sp => settle(sp as unknown as SQL));
+            } catch (err) {
+              const message = err instanceof Error ? err.message : '';
+              result.reward_preview = { unavailable: ['reward_pool_quote_unavailable', 'reward_capacity_coverage_unavailable'].includes(message) ? message : 'reward_preview_unavailable' };
+            }
+          }
+        }
       }
-      result.weights = adjustment.weights;
-      result.version_policy = { from_epoch: this.versionPolicy.from, minimum: MINIMUM_REWARD_VERSION, outdated_factor: OUTDATED_FACTOR,
-        burn_hotkey: this.ownerHotkey, burn_registry_block: block, withheld_weight: adjustment.withheld, samples: Object.fromEntries(samples) };
-    }
-    const payload = JSON.stringify(result);
-    const signature = sign(null, Buffer.from(payload), this.signer.key).toString('hex');
-    await this.sql`INSERT INTO subnet_epochs(epoch,payload,signature) VALUES(${epoch},${payload},${signature}) ON CONFLICT(epoch) DO NOTHING`;
-    const [row] = await this.sql`SELECT payload,signature FROM subnet_epochs WHERE epoch=${epoch}`;
-    return { payload: row.payload as string, signature: row.signature as string };
+      if (policy) {
+        const adjustment = result.rewards
+          ? {weights: result.weights, withheld: result.rewards.version_withheld_micro_usd / result.rewards.pool_micro_usd}
+          : versionAdjustment(result.weights, samples, this.ownerHotkey);
+        let block: number | null = null;
+        if (adjustment.withheld || result.rewards) {
+          try { block = await policy.verifyBurn(); }
+          catch (cause) { throw new Error('version_burn_destination_unverified', { cause }); }
+        }
+        result.weights = adjustment.weights;
+        result.version_policy = { from_epoch: policy.from, minimum: MINIMUM_REWARD_VERSION, outdated_factor: OUTDATED_FACTOR,
+          burn_hotkey: this.ownerHotkey, burn_registry_block: block, withheld_weight: adjustment.withheld, samples: Object.fromEntries(samples) };
+      }
+      const payload = JSON.stringify(result);
+      const signature = sign(null, Buffer.from(payload), this.signer.key).toString('hex');
+      await tx`INSERT INTO subnet_epochs(epoch,payload,signature) VALUES(${epoch},${payload},${signature})`;
+      return {payload, signature};
+    });
   }
 
   /** Live view of the current epoch: requests served and USD charged so far per miner. */
@@ -211,10 +248,13 @@ export class Epochs {
   async latest(graceMs = 10 * 60_000) {
     const closable = epochOf(this.now() - graceMs, this.epochBlocks) - 1;
     if (closable >= 0) {
-      try { await this.close(closable); }
-      catch (error) {
-        if (!(error instanceof Error) || error.message !== 'version_burn_destination_unverified') throw error;
-        console.warn('epoch_signing_deferred', closable, error.message);
+      try {
+        await this.close(closable);
+      } catch (error) {
+        if (!(error instanceof Error) || (error.message !== 'version_burn_destination_unverified' && (!this.rewards || closable < this.rewards.from ||
+            !['reward_pool_quote_unavailable','reward_capacity_coverage_unavailable'].includes(error.message)))) throw error;
+        // Validators retain their last authentic signature and apply their own freshness checks.
+        console.warn('reward_epoch_skipped', closable, error.message);
       }
     }
     const [row] = await this.sql`SELECT epoch,payload,signature FROM subnet_epochs ORDER BY epoch DESC LIMIT 1`;

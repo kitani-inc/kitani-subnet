@@ -4,7 +4,7 @@ import type { GpuRoundReport } from './gpu-work-pilot';
 import type { EpochResult } from './scoring';
 
 export interface GpuEpochComparison {
-  source: 'signed_gateway_epoch_weights'; netuid: number; epoch: number; scoring: 'legacy' | 'work_v2' | 'unspecified';
+  source: 'signed_gateway_epoch_weights'; netuid: number; epoch: number; scoring: 'legacy' | 'work_v2' | 'capacity_v3' | 'unspecified';
   epoch_model_scope: 'all_models'; normalization: 'same_tested_hotkeys'; unit: 'fraction';
   epoch_recipients: number; tested_hotkeys: number; tested_positive_recipients: number;
   tested_fraction_of_subnet_epoch_weight: number;
@@ -20,7 +20,7 @@ function comparison(round: GpuRoundReport, row: ClosedRow, publicKey: KeyObject,
   const doc = JSON.parse(row.payload) as EpochResult;
   if (doc.protocol !== 'kitani-subnet/v1/epoch' || doc.netuid !== netuid || !Number.isSafeInteger(doc.epoch) ||
       doc.epoch !== Number(row.epoch) || !Array.isArray(doc.weights) || !doc.stats || typeof doc.stats !== 'object' ||
-      Array.isArray(doc.stats) || (doc.scoring !== undefined && doc.scoring !== 'legacy' && doc.scoring !== 'work_v2')) return;
+      Array.isArray(doc.stats) || (doc.scoring !== undefined && doc.scoring !== 'legacy' && doc.scoring !== 'work_v2' && doc.scoring !== 'capacity_v3')) return;
   const weights = new Map<string, number>();
   let network = 0, recipients = 0;
   for (const w of doc.weights) {

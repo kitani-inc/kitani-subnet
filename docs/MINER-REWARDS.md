@@ -1,0 +1,61 @@
+# SN132 capacity and usage rewards
+
+This gateway release adds an optional scoring mode, `capacity_v3`. Its default is off. The validator reads the usual signed `weights` array. A miner can earn capacity through its existing native `gpu_work_v1` protocol. There is no booking list or per-GPU hourly rate.
+
+## What earns weight
+
+| Allocation | Calculation for each epoch |
+| --- | --- |
+| Measured capacity, 75% | Divide this budget in proportion to each eligible miner’s verified matrix products per second multiplied by its measured uptime. |
+| Paid usage, up to 25% | Credit each eligible miner up to 70% of the cash-backed price of requests it served. If those credits exceed the usage budget, scale them down by the same factor. |
+| Burn | Assign all remaining weight, including rounding and recovered refunds, to the subnet owner’s registered UID 0. The quote requires the SN132 burn setting. |
+
+For a miner holding its capacity score fixed, a $10 self-purchase can increase its modeled usage reward by at most $7. Buying requests earns no capacity score. Miner shares and dilution depend on the entire eligible fleet. A payout in alpha can realize a different USD value as prices, network emissions and validator consensus change.
+
+### Capacity observations
+
+One gateway samples its admitted fleet together in four jittered windows per epoch. Each connected hotkey enters once across all models and receives a fresh nonce. The gateway times the commitment and verifies sampled results. Product rate measures work on this benchmark. It does not identify physical cards or guarantee equivalent inference throughput across architectures.
+
+A miner needs successful proofs in at least two usable windows of the preceding epoch. The sum of its verified rates divided by the number of usable fleet windows gives its average. The earning epoch supplies uptime and existing integrity gates. Windows need at least two successful miners and two-thirds of the eligible roster. Local verifier failure, a saturated benchmark, or excessive start skew makes a window unusable. The roster limit is 256. The gateway skips busy sessions and interrupts work when a customer needs the miner. Busy miners can therefore have fewer usable samples. Use shadow results to check that effect across traffic levels before activation.
+
+### Cash backing and reversals
+
+Confirmed PayPal captures and finalized Bittensor payments fund credit lots. Completed positive charges on all of an account’s API keys consume those lots oldest first. Each job can consume each lot once. A discounted top-up earns on the amount paid. Promotional and internal credit create no lot. Only an eligible subnet job with no separate provider payout earns usage weight. The historical cutover uses cumulative debits to avoid reusing spent deposits. Cash backing is tracked before processor fees.
+
+A refund reduces the relevant cash basis. After an epoch is signed, its refunds are offset against the same hotkey’s future rewards at the proportion actually credited. Unrecovered amounts carry forward. A miner that leaves can have outstanding debt. Prior on-chain distributions are final.
+
+## Deploy and compare
+
+1. On the shared API PostgreSQL primary, run the following commands once with a database owner. The funding migration installs triggers on the existing billing tables and bootstraps existing deposits in a single transaction. Schedule it during a low-write period and check the runtime on a snapshot first. A lock timeout rolls back the transaction.
+2. Supply the gateway’s existing database login as `GATEWAY_DB_ROLE`. It needs only the additional grants below. Keep the funding lots, uses, and trigger functions owned by the database owner. Check default privileges for other logins.
+3. Deploy the gateway with `KITANI_REWARDS_MODE=shadow` and an empty `KITANI_REWARDS_FROM_EPOCH`. Use one collecting gateway with a view of the entire fleet. Multiple gateways covering partial fleets would produce incomparable samples. Allow outbound HTTPS to the two quote sources and check connectivity to the local metagraph registry.
+4. Compare complete shadow epochs. Review network coverage, idle versus busy miners, newer versus older hardware, one GPU split across multiple keys and two independent GPUs. Reconcile captured, refunded and separately compensated jobs against billing. Compare the proposed weights to the active weights and compare estimated pool USD against realized miner emissions.
+5. When ready, announce a future Kitani **gateway epoch** and set `KITANI_REWARDS_MODE=active`, `KITANI_REWARDS_FROM_EPOCH=<epoch>`. Keep `OWNER_HOTKEY` pointing at the registered UID 0 and keep the subnet on burn. Verify the first signed document says `capacity_v3` and the validator accepts it. To return to the previous scoring policy for future closes, set mode to `off`, clear the activation epoch and restart the gateway. Preserve the funding records, immutable signatures and refund carry.
+
+Run in the repository root with the connection string and actual login supplied through the environment.
+
+```sh
+psql "$OWNER_DATABASE_URL" -X -v ON_ERROR_STOP=1 --single-transaction -f gateway/schema/105-rewards.sql
+psql "$OWNER_DATABASE_URL" -X -v ON_ERROR_STOP=1 -f deploy/reward-funding.sql
+psql "$OWNER_DATABASE_URL" -X -v ON_ERROR_STOP=1 -v gateway_role="$GATEWAY_DB_ROLE" -f deploy/grant-rewards.sql
+```
+
+### Monitor
+
+```sql
+SELECT slot, observed_at, eligible, attempted, verified, usable
+FROM subnet_capacity_rounds ORDER BY slot DESC LIMIT 12;
+
+SELECT epoch, quoted_at, pool_micro_usd, tao_usd, daily_miner_tao
+FROM subnet_reward_quotes ORDER BY epoch DESC LIMIT 6;
+
+SELECT epoch, payload::jsonb->>'scoring' AS scoring,
+       payload::jsonb->'reward_preview'->'unavailable' AS preview_error,
+       coalesce(payload::jsonb->'rewards',
+                payload::jsonb->'reward_preview'->'summary') AS allocation
+FROM subnet_epochs ORDER BY epoch DESC LIMIT 6;
+```
+
+The gateway pins an estimate in the ten minutes before each epoch using the last 24 hours of SN132 gross miner emissions in TAO and the Coinbase TAO/USD trade price. It checks quote freshness, the reported burn setting, and the fresh metagraph mapping of the configured owner hotkey to UID 0. When the version rule applies, successful liveness checks below v0.2.5 reduce the attributable capacity and usage by half, prorated across all successful checks. Refund accounting uses the usage amount actually awarded. The withheld portion is included in burn and reported separately in `version_withheld_micro_usd`. Each signed result reconciles as capacity plus usage minus recovered refunds plus burn equals pool. The public check is `GET /v1/subnet/epochs/latest`.
+
+Before the first capacity payout, a missing quote or insufficient fleet evidence keeps the established weights and version rule in effect for that epoch. The signed document reports the reason under `reward_preview.unavailable`. After the first capacity payout, a missing quote or insufficient evidence leaves that epoch unsigned. The endpoint serves the last signed result if available. Watch epoch age as well as HTTP status. Validators keep their usual freshness checks and previously applied on-chain weights can persist. The next healthy close resumes automatically. It carries outstanding refund adjustments forward and only awards usage for its own window. In shadow mode a failed preview is labeled unavailable and the established scoring policy continues.
