@@ -206,6 +206,38 @@ test('watching is read-only until overlap and operator cancellation and disconne
   expect(hub['sessions'].get(a.socket)!.observers).toBeUndefined();
 });
 
+test('two overlapping pairs can hold only one pair and the last eligible customer route releases it immediately',async()=>{
+  const {hub,session}=rig(), keys=['a','b','c','d'];
+  const nodes=keys.map((key,i)=>{
+    const node=session(key,false,0,'0.2.2');
+    hub['sessions'].get(node.socket)!.ip=i<2?'first-site':'second-site';
+    return node;
+  });
+  const operator=new AbortController();
+  const first=hub.observeStreamPair(['a','b'],'m',operator.signal);
+  const second=hub.observeStreamPair(['c','d'],'m',operator.signal);
+  let count=1;
+  const streams=nodes.map((_,i)=>hub.serve(keys[i],{model:'m'},undefined,
+    {promptTokens:1,first(){},draining:()=>false,passiveTokens:()=>count}));
+  const pending=new Map<number,ReturnType<typeof streams[number]['next']>>();
+  const start=(i:number)=>pending.set(i,streams[i].next());
+  const output=async(i:number)=>{
+    await hub.message(nodes[i].socket,JSON.stringify({type:'chunk',id:nodes[i].frames.at(-1)!.id,data:{choices:[{delta:{content:'x'}}]}}));
+    await pending.get(i); pending.set(i,streams[i].next());
+  };
+  start(0);start(2);await output(0);await output(2);await Bun.sleep(800);count=41;
+  start(1);start(3);
+  expect(nodes.map(n=>!!hub['sessions'].get(n.socket)!.essayAudit?.pauseRouting)).toEqual([true,true,false,false]);
+  expect(hub.pick('m',OPEN,undefined,new Set(['b']))).toBe('b');
+  expect((await first).status).toBe('customer_needs_route');
+  expect(nodes.some(n=>hub['sessions'].get(n.socket)!.essayAudit?.pauseRouting)).toBe(false);
+  operator.abort();expect((await second).status).toBe('operator_cancelled');
+  for(let i=0;i<nodes.length;i++){
+    await hub.message(nodes[i].socket,JSON.stringify({type:'done',id:nodes[i].frames.at(-1)!.id}));
+    await pending.get(i);
+  }
+});
+
 test('capability opt-in is signed and old transcripts remain compatible', async () => {
   await ready;
   const pair = sr25519PairFromSeed(new Uint8Array(32).fill(23)), nonce='c'.repeat(64);
