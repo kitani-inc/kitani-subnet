@@ -11,7 +11,7 @@ interface OwnerSnapshot {
 }
 
 const addressPattern = /^[1-9A-HJ-NP-Za-km-z]{48}$/;
-export async function readOwnerSnapshot(registryUrl: string, netuid: number): Promise<OwnerSnapshot> {
+export async function readOwnerSnapshot(registryUrl: string, netuid: number): Promise<OwnerSnapshot & {uids: Record<string, number>}> {
   const response = await fetch(registryUrl + '/v1/owners', { signal: AbortSignal.timeout(2000) });
   if (!response.ok) throw new Error('ZDR ownership registry unavailable');
   const snapshot = await response.json();

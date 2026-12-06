@@ -4,6 +4,8 @@ Deploy the updated gateway and provider portal first. With default settings the 
 
 Under work_v2 each eligible hotkey receives uptime multiplied by its 95% capped settled usage share plus its 5% verifier-work share, then weights normalize across eligible keys. Failed integrity checks still gate a miner. When nobody qualifies with positive work, the existing owner fallback applies. Splitting the same work and reliability across more keys creates no extra uptime allocation. Use the same future `KITANI_FAIR_FROM_EPOCH` on all gateways when ready. Roll back to legacy for subsequent unclosed epochs by unsetting it on all gateways.
 
+For the optional 75% measured-capacity policy and its shadow rollout, see [SN132 capacity and usage rewards](MINER-REWARDS.md).
+
 ## Volunteer canary
 
 Configure one gateway with up to five consenting hotkeys in `KITANI_CAPACITY_CANARY_KEYS` and their model in `KITANI_CAPACITY_CANARY_MODEL`. Every 15 minutes it compares each endpoint alone with the whole group serving simultaneously. Phase order varies. Each key gets one or two simultaneous synthetic streams, bounded by its advertised slots. The gateway checks idle capacity before each phase and discards the comparison if interrupted. No synthetic job is billed or credited. Inspect `capacity_canary` events for content correctness, first-token latency, elapsed time, output tokens per wall second and the overlap rate divided by the sum of solo rates. A missing tokenizer, unsuccessful sample or interrupted phase leaves the ratio unknown. Set both `KITANI_CAPACITY_CANARY_MAX_TTFT_MS` and `KITANI_CAPACITY_CANARY_MAX_TPOT_MS` to per-model targets to also measure useful tokens per wall second delivered within those targets. Missing chunk timing leaves that metric unknown.

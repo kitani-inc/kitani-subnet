@@ -1,3 +1,4 @@
+import { rewardSettlement, type RewardMode } from './miner-rewards';
 import { isBlockedMiner } from './miner-bans';
 import { ApiError } from './lib/errors';
 import type { SQL } from 'bun';
@@ -15,7 +16,9 @@ export function signingKey(seedHex: string) {
 
 export interface EpochResult {
   protocol: 'kitani-subnet/v1/epoch'; netuid: number; epoch: number;
-  scoring?: 'legacy' | 'work_v2';
+  scoring?: 'legacy' | 'work_v2' | 'capacity_v3';
+  rewards?: Awaited<ReturnType<typeof rewardSettlement>>['summary'];
+  reward_preview?: Awaited<ReturnType<typeof rewardSettlement>> | {unavailable:string};
   preview_weights?: { hotkey: string; weight: number }[];
   weights: { hotkey: string; weight: number }[];   // sums to 1 (or burns to owner)
   stats: Record<string, { uptime: number; usd: number; gated: boolean }>;
@@ -110,7 +113,7 @@ export function computeWeights(
 export class Epochs {
   private signer;
   constructor(private sql: SQL, seedHex: string, private netuid: number, private epochBlocks: number, private ownerHotkey: string,
-    private now = () => Date.now(), private workFromEpoch = Infinity, private livenessSeconds = 300) { this.signer = signingKey(seedHex); }
+    private now = () => Date.now(), private workFromEpoch = Infinity, private livenessSeconds = 300, private rewards?: RewardMode) { this.signer = signingKey(seedHex); }
 
   get publicKey() { return this.signer.publicHex; }
   current() { return epochOf(this.now(), this.epochBlocks); }
@@ -174,11 +177,35 @@ export class Epochs {
     const fair = computeWeights(checks as any, served, this.ownerHotkey, work, true, expected);
     const active = epoch >= this.workFromEpoch;
     const result: EpochResult = { protocol: 'kitani-subnet/v1/epoch', netuid: this.netuid, epoch, weights: active ? fair.weights : weights, stats, scoring: active ? 'work_v2' : 'legacy', preview_weights: fair.weights };
-    const payload = JSON.stringify(result);
-    const signature = sign(null, Buffer.from(payload), this.signer.key).toString('hex');
-    await this.sql`INSERT INTO subnet_epochs(epoch,payload,signature) VALUES(${epoch},${payload},${signature}) ON CONFLICT(epoch) DO NOTHING`;
-    const [row] = await this.sql`SELECT payload,signature FROM subnet_epochs WHERE epoch=${epoch}`;
-    return { payload: row.payload as string, signature: row.signature as string };
+    // Commit the signature and refund carry together, in epoch order.
+    return this.sql.begin(async tx => {
+      await tx`SELECT pg_advisory_xact_lock(132031, 0)`;
+      const [winner] = await tx`SELECT payload,signature FROM subnet_epochs WHERE epoch=${epoch}`;
+      if (winner) return {payload: String(winner.payload), signature: String(winner.signature)};
+      if (this.rewards) {
+        const apply = epoch >= this.rewards.from;
+        if (apply || this.rewards.shadow) {
+          const settle = (db: SQL) => rewardSettlement(db, epoch, this.epochBlocks * 12000, this.ownerHotkey, stats, apply);
+          if (apply) {
+            const payout = await settle(tx as unknown as SQL);
+            result.scoring = 'capacity_v3';
+            result.weights = payout.weights;
+            result.rewards = payout.summary;
+          } else {
+            try {
+              result.reward_preview = await tx.savepoint(sp => settle(sp as unknown as SQL));
+            } catch (err) {
+              const message = err instanceof Error ? err.message : '';
+              result.reward_preview = { unavailable: ['reward_pool_quote_unavailable', 'reward_capacity_coverage_unavailable'].includes(message) ? message : 'reward_preview_unavailable' };
+            }
+          }
+        }
+      }
+      const payload = JSON.stringify(result);
+      const signature = sign(null, Buffer.from(payload), this.signer.key).toString('hex');
+      await tx`INSERT INTO subnet_epochs(epoch,payload,signature) VALUES(${epoch},${payload},${signature})`;
+      return {payload, signature};
+    });
   }
 
   /** Live view of the current epoch: requests served and USD charged so far per miner. */
@@ -195,7 +222,16 @@ export class Epochs {
   /** Jobs finishing just after an epoch ends settle in api2 a little later: wait before closing it. */
   async latest(graceMs = 10 * 60_000) {
     const closable = epochOf(this.now() - graceMs, this.epochBlocks) - 1;
-    if (closable >= 0) await this.close(closable);
+    if (closable >= 0) {
+      try {
+        await this.close(closable);
+      } catch (error) {
+        if (!(error instanceof Error) || !this.rewards || closable < this.rewards.from ||
+            !['reward_pool_quote_unavailable','reward_capacity_coverage_unavailable'].includes(error.message)) throw error;
+        // Validators retain their last authentic signature and apply their own freshness checks.
+        console.warn('reward_epoch_skipped', closable, error.message);
+      }
+    }
     const [row] = await this.sql`SELECT epoch,payload,signature FROM subnet_epochs ORDER BY epoch DESC LIMIT 1`;
     if (!row) throw new ApiError(503, 'No epoch has closed yet.', 'service_unavailable');
     return { epoch: Number(row.epoch), payload: row.payload as string, signature: row.signature as string, public_key: this.publicKey };

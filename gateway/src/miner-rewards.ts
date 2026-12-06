@@ -1,0 +1,230 @@
+import type { SQL } from 'bun';
+import type { CapacityWindow } from './reward-capacity';
+
+export interface RewardInput {
+  hotkey: string;
+  capacity: number;
+  cash: bigint;
+  debit: bigint;
+}
+interface RewardAccount {
+  hotkey: string;
+  gross: bigint;
+  base: bigint;
+  usage: bigint;
+  recovered: bigint;
+  debt: bigint;
+}
+export type RewardMode = { from: number; shadow: boolean };
+export function rewardMode(setting?: string, from?: string): RewardMode | undefined {
+  if (!setting || setting === 'off') {
+    if (from) throw Error('Reward activation epoch set while disabled');
+    return;
+  }
+  if (setting === 'shadow' && !from) return { from: Infinity, shadow: true };
+  if (setting === 'active' && from && /^[1-9]\d{0,8}$/.test(from))
+    return { from: Number(from), shadow: false };
+  throw Error('Set KITANI_REWARDS_MODE=shadow or active with KITANI_REWARDS_FROM_EPOCH');
+}
+
+// Integer microdollars until the final signed weight conversion. Never scale the usage award up.
+export function allocateRewards(pool: bigint, inputs: RewardInput[], owner: string) {
+  if (pool <= 0n || pool > BigInt(Number.MAX_SAFE_INTEGER) || !owner)
+    throw Error('Invalid miner pool or burn destination');
+  const capacityBudget = (pool * 75n) / 100n,
+    usageBudget = pool - capacityBudget;
+  let totalScore = 0n,
+    totalDue = 0n;
+  const seen = new Set<string>();
+  const shares = inputs.map((i) => {
+    if (
+      !i.hotkey ||
+      seen.has(i.hotkey) ||
+      !Number.isSafeInteger(i.capacity) ||
+      i.capacity < 0 ||
+      i.cash < 0n ||
+      i.debit < 0n
+    )
+      throw Error('Invalid reward inputs');
+    seen.add(i.hotkey);
+    const score = i.hotkey === owner ? 0n : BigInt(i.capacity);
+    const due = i.hotkey === owner ? 0n : (i.cash * 7n) / 10n;
+    totalScore += score;
+    totalDue += due;
+    return { ...i, score, due };
+  });
+  let burned = pool;
+  const weights: { hotkey: string; weight: number }[] = [];
+  const accounts: RewardAccount[] = [];
+  for (const i of shares) {
+    const base = totalScore ? (capacityBudget * i.score) / totalScore : 0n;
+    const usage = totalDue > usageBudget ? (i.due * usageBudget) / totalDue : i.due;
+    const recovered = i.debit < base + usage ? i.debit : base + usage;
+    const paid = base + usage - recovered;
+    accounts.push({ hotkey: i.hotkey, gross: i.cash, base, usage, recovered, debt: i.debit - recovered });
+    if (paid) weights.push({ hotkey: i.hotkey, weight: Number(paid) / Number(pool) });
+    burned -= paid;
+  }
+  if (burned) weights.push({ hotkey: owner, weight: Number(burned) / Number(pool) });
+  weights.sort((a, b) => a.hotkey.localeCompare(b.hotkey));
+  return { weights, accounts, burned };
+}
+
+export async function storeCapacityWindow(sql: SQL, w: CapacityWindow, epochMs: number) {
+  const slot = Math.floor(w.started / (epochMs / 4));
+  await sql`INSERT INTO subnet_capacity_rounds(slot,observed_at,eligible,attempted,verified,usable,rates)
+    VALUES(${slot},${new Date(w.started)},${w.eligible},${w.attempted},${Object.keys(w.rates).length},${w.usable},${JSON.stringify(w.rates)}::text::jsonb)
+    ON CONFLICT(slot) DO NOTHING`;
+}
+
+export function minerPoolQuote(market: any, ticker: any, now: number, epochMs: number) {
+  const fresh = (time: string, limit: number) =>
+    Number.isFinite(Date.parse(time)) && now - Date.parse(time) >= -30000 && now - Date.parse(time) <= limit;
+  const daily = Number(market.emissions?.miner_emissions_24h_tao),
+    price = Number(ticker.price);
+  if (
+    market.netuid !== 132 ||
+    market.subnet_data?.incentive_burn_mode !== 'burn' ||
+    !fresh(market.warehouse_as_of_time, 900000) ||
+    !fresh(ticker.time, 300000) ||
+    !Number.isFinite(daily) ||
+    !Number.isFinite(price) ||
+    daily <= 0 ||
+    price <= 0
+  )
+    throw Error('Stale or invalid SN132 miner pool quote');
+  const pool = Math.floor((daily * price * 1e6 * epochMs) / 86400000);
+  if (!Number.isSafeInteger(pool) || pool <= 0) throw Error('Invalid pool valuation');
+  return { daily, price, pool, owner: market.subnet_data.owner_coldkey };
+}
+
+// Pin the valuation before the earning epoch. Replays never consult a new market price.
+export async function quoteNextEpoch(
+  sql: SQL,
+  epochMs: number,
+  owner: string,
+  readRegistry: () => Promise<{ uids: Record<string, number>; owners: Record<string, string> }>,
+) {
+  const now = Date.now(),
+    epoch = Math.floor(now / epochMs) + 1,
+    start = epoch * epochMs;
+  if (start - now > 600000) return;
+  const [exists] = await sql`SELECT 1 FROM subnet_reward_quotes WHERE epoch=${epoch}`;
+  if (exists) return;
+  const fetchJSON = async (url: string) => {
+    const response = await fetch(url, {
+      signal: AbortSignal.timeout(5000),
+      headers: { 'User-Agent': 'Kitani-SN132/1.0' },
+    });
+    if (!response.ok) throw Error('Quote service HTTP ' + response.status);
+    return response.json();
+  };
+  const [market, ticker, registry] = await Promise.all([
+    fetchJSON('https://api.tao.com/data/v1/bittensor/subnets/132'),
+    fetchJSON('https://api.exchange.coinbase.com/products/TAO-USD/ticker'),
+    readRegistry(),
+  ]);
+  const q = minerPoolQuote(market, ticker, Date.now(), epochMs);
+  if (registry.uids[owner] !== 0 || registry.owners[owner] !== q.owner)
+    throw Error('Burn destination must be the registered SN132 owner UID 0');
+  await sql`INSERT INTO subnet_reward_quotes(epoch,pool_micro_usd,quoted_at,tao_usd,daily_miner_tao)
+    SELECT ${epoch},${q.pool},clock_timestamp(),${q.price},${q.daily} WHERE clock_timestamp()<${new Date(start)} ON CONFLICT(epoch) DO NOTHING`;
+}
+
+type EpochStats = Record<string, { uptime: number; gated: boolean }>;
+export async function rewardSettlement(
+  sql: SQL,
+  epoch: number,
+  epochMs: number,
+  owner: string,
+  stats: EpochStats,
+  apply: boolean,
+) {
+  const start = new Date(epoch * epochMs),
+    end = new Date((epoch + 1) * epochMs);
+  const [quote] = await sql`SELECT * FROM subnet_reward_quotes WHERE epoch=${epoch} AND quoted_at<${start}
+    AND quoted_at>=${new Date(start.getTime() - 600000)}`;
+  if (!quote) throw Error('reward_pool_quote_unavailable');
+  const windows = await sql`SELECT rates FROM subnet_capacity_rounds WHERE slot>=${(epoch - 1) * 4}
+    AND slot<${epoch * 4} AND usable ORDER BY slot`;
+  if (windows.length < 2) throw Error('reward_capacity_coverage_unavailable');
+  const scores = new Map<string, { rate: number; n: number }>();
+  for (const w of windows)
+    for (const [key, rate] of Object.entries(w.rates as Record<string, number>)) {
+      if (!Number.isFinite(rate) || rate <= 0) throw Error('invalid_verified_capacity');
+      const s = scores.get(key) ?? { rate: 0, n: 0 };
+      s.rate += rate;
+      s.n++;
+      scores.set(key, s);
+    }
+  if (![...scores.values()].some((s) => s.n >= 2)) throw Error('reward_capacity_coverage_unavailable');
+  const [prior] = apply
+    ? await sql`SELECT epoch FROM subnet_epochs WHERE payload::jsonb->>'scoring'='capacity_v3' ORDER BY epoch DESC LIMIT 1`
+    : [];
+  if (prior && Number(prior.epoch) >= epoch) throw Error('reward_epoch_superseded');
+  const reversalStart = prior ? new Date((Number(prior.epoch) + 1) * epochMs) : start;
+  // Price a reversal at the fraction actually credited in its original signed epoch.
+  const money = await sql`WITH amounts AS (
+    SELECT s.hotkey,f.delta,floor(extract(epoch FROM f.funded_at)*1000/${epochMs})::bigint original_epoch
+    FROM subnet_funding_events f JOIN subnet_served s ON s.job_id=f.job_id JOIN jobs j ON j.id=f.job_id
+    WHERE f.occurred_at>=${reversalStart} AND f.occurred_at<${end} AND j.status='completed' AND coalesce(j.provider_earnings_usd,0)=0
+  ) SELECT a.hotkey,coalesce(sum(a.delta) FILTER(WHERE original_epoch=${epoch}),0)::text cash,
+    round(coalesce(sum(-a.delta::numeric*p.usage_value/nullif(p.gross_cash,0)) FILTER(WHERE a.delta<0 AND original_epoch<${epoch}),0))::text AS reversal
+    FROM amounts a LEFT JOIN subnet_reward_accounts p ON p.hotkey=a.hotkey AND p.epoch=a.original_epoch
+    GROUP BY a.hotkey`;
+  const inputs = new Map<string, RewardInput>();
+  function input(hotkey: string) {
+    let i = inputs.get(hotkey);
+    if (!i) {
+      i = { hotkey, capacity: 0, cash: 0n, debit: 0n };
+      inputs.set(hotkey, i);
+    }
+    return i;
+  }
+  for (const [k, s] of scores)
+    if (stats[k] && !stats[k].gated && s.n >= 2)
+      input(k).capacity = Math.floor((s.rate / windows.length) * stats[k].uptime * 1e6);
+  for (const m of money) {
+    const i = input(m.hotkey);
+    if (stats[m.hotkey] && !stats[m.hotkey].gated) i.cash = BigInt(m.cash);
+    i.debit = BigInt(m.reversal);
+  }
+  if (prior) {
+    const debts =
+      await sql`SELECT hotkey,debt_micro_usd FROM subnet_reward_accounts WHERE epoch=${prior.epoch} AND debt_micro_usd>0`;
+    for (const d of debts) input(d.hotkey).debit += BigInt(d.debt_micro_usd);
+  }
+  const pool = BigInt(quote.pool_micro_usd),
+    result = allocateRewards(pool, [...inputs.values()], owner);
+  if (apply && result.accounts.length) {
+    const rows = result.accounts.map((a) => ({
+      epoch,
+      hotkey: a.hotkey,
+      gross_cash: a.gross.toString(),
+      usage_value: a.usage.toString(),
+      debt_micro_usd: a.debt.toString(),
+    }));
+    await sql`INSERT INTO subnet_reward_accounts ${sql(rows)}`;
+  }
+  const totals = result.accounts.reduce(
+    (t, a) => ({
+      capacity: t.capacity + a.base,
+      usage: t.usage + a.usage,
+      recovered: t.recovered + a.recovered,
+    }),
+    { capacity: 0n, usage: 0n, recovered: 0n },
+  );
+  return {
+    weights: result.weights,
+    summary: {
+      pool_micro_usd: Number(pool),
+      capacity_micro_usd: Number(totals.capacity),
+      usage_micro_usd: Number(totals.usage),
+      recovered_micro_usd: Number(totals.recovered),
+      burn_micro_usd: Number(result.burned),
+      capacity_windows: windows.length,
+      capacity_epoch: epoch - 1,
+      quoted_at: new Date(quote.quoted_at).toISOString(),
+    },
+  };
+}

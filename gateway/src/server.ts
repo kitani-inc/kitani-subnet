@@ -1,3 +1,5 @@
+import { RewardCapacity } from './reward-capacity';
+import { rewardMode, quoteNextEpoch, storeCapacityWindow } from './miner-rewards';
 import { randomBytes, randomInt } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { CAPACITY_PILOT_VERSION, configureGpuWork, GpuWorkPilot } from './gpu-work-pilot';
@@ -52,8 +54,18 @@ catch(e:any){
 
 const activation = process.env.KITANI_FAIR_FROM_EPOCH;
 if (activation && !/^[1-9]\d{0,8}$/.test(activation)) throw new Error('Invalid KITANI_FAIR_FROM_EPOCH');
-const epochs = new Epochs(sql, config.epochSigningKey, config.netuid, config.epochBlocks, config.ownerHotkey, Date.now, activation ? Number(activation) : Infinity, config.livenessSeconds);
 const registryUrl = process.env.KITANI_SUBNET_REGISTRY_URL ?? 'http://127.0.0.1:8092';
+const rewards = rewardMode(process.env.KITANI_REWARDS_MODE, process.env.KITANI_REWARDS_FROM_EPOCH);
+const epochMs = config.epochBlocks * 12_000;
+if (rewards) {
+  if (config.netuid !== 132 || !config.ownerHotkey) throw Error('Capacity rewards require SN132 and its burn hotkey');
+  await sql`SELECT 1 FROM subnet_capacity_rounds, subnet_reward_quotes, subnet_reward_accounts, subnet_funding_events LIMIT 0`;
+  const update = () => quoteNextEpoch(sql, epochMs, config.ownerHotkey, () => readOwnerSnapshot(registryUrl, config.netuid))
+    .catch(error => console.error('reward_quote_unavailable', error.message));
+  void update();
+  setInterval(update, 60_000).unref();
+}
+const epochs = new Epochs(sql, config.epochSigningKey, config.netuid, config.epochBlocks, config.ownerHotkey, Date.now, activation ? Number(activation) : Infinity, config.livenessSeconds, rewards);
 const registryDisabled = process.env.KITANI_SUBNET_REGISTRY === 'off' && !config.production;
 const registry = registryDisabled
   ? async () => true
@@ -87,7 +99,9 @@ const zdrPolicy = new DatabaseZdrPolicy(sql, () => readOwnerSnapshot(registryUrl
 const gpuWorkModel = configureGpuWork(process.env);
 if (gpuWorkModel && (!fingerprints.has(gpuWorkModel) || !config.openTier)) throw Error('GPU work pilot needs a supported open-tier model');
 const hub = new Hub({
-  gpuWorkPilot: gpuWorkModel ? new GpuWorkPilot(gpuWorkModel,
+  gpuWorkPilot: rewards ? new RewardCapacity(window => {
+    void storeCapacityWindow(sql, window, epochMs).catch(error => console.error('reward_capacity_store_failed', error.message));
+  }) : gpuWorkModel ? new GpuWorkPilot(gpuWorkModel,
     gpuShadowReporter(sql, config.netuid, epochs.publicKey, () => epochs.current())) : undefined,
   openDevicePilot: (pilotKeys === null || pilotKeys.size > 0) ? new OpenDevicePilot(pilotKeys, () => zdrPolicy.approvedHotkeys(), async (nonce, evidence) => {
     const r = await fetch(config.attestUrl + '/v1/open-gpu', { method: 'POST', headers: { 'content-type': 'application/json' },
@@ -163,7 +177,19 @@ for (const signal of ['SIGTERM', 'SIGINT'] as const) process.on(signal, async ()
 });
 
 // Independent randomized intervals make benchmark bursts infrequent. Any normal serve/probe interrupts a trial.
-if (gpuWorkModel) {
+if (rewards) {
+  // One network-wide opportunity per quarter epoch, with jitter independent of customer traffic.
+  const width = epochMs / 4;
+  const schedule = () => {
+    const delay = width - Date.now() % width + randomInt(Math.max(1, Math.floor(width / 3)));
+    setTimeout(() => {
+      if (stopping) return;
+      hub.sampleGpuWork();
+      schedule();
+    }, delay).unref();
+  };
+  schedule();
+} else if (gpuWorkModel) {
   const sample = () => {
     if (stopping) return;
     hub.sampleGpuWork();

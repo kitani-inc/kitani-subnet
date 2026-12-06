@@ -37,7 +37,7 @@ export interface HubOptions {
   deviceClaim?: (device: string, model: string, hotkey: string, expires: Date) => Promise<boolean>;
   enforceDeviceClaim?: boolean;
   openDevicePilot?: OpenDevicePilot;
-  gpuWorkPilot?: GpuWorkPilot;
+  gpuWorkPilot?: Pick<GpuWorkPilot, 'model' | 'start' | 'interrupt' | 'receive'>;
   attestationTtlMs: number;
   /** Accept miners without a TEE ('open' tier). Their traffic is only sent to customers who opt in. */
   openTier?: boolean;
@@ -583,11 +583,12 @@ export class Hub {
   sampleGpuWork() {
     const pilot = this.o.gpuWorkPilot;
     if (!pilot) return;
-    const candidates = [...this.byHotkey.values()].filter(s => s.tier === 'open' && s.state === 'serving' && !s.essayAudit &&
-      !s.draining && s.hello?.version === CAPACITY_PILOT_VERSION && s.models.get(pilot.model)?.verified).map(s => ({
-        hotkey: s.hello!.hotkey, socket: s.socket, supportsWork: s.hello!.gpu_work_v1 === true, declaredDevices: s.hello!.gpu_work_devices,
-        idle: [...s.models.values()].every(slot => !slot.holding && !slot.active),
-      }));
+    const fleet = pilot.model === '*';
+    const candidates = [...this.byHotkey.values()].filter(s => s.state === 'serving' && !s.draining &&
+      (fleet ? [...s.models.values()].some(m => m.verified) :
+        s.tier === 'open' && !s.essayAudit && s.hello?.version === CAPACITY_PILOT_VERSION && s.models.get(pilot.model)?.verified))
+      .map(s => ({hotkey: s.hello!.hotkey, socket: s.socket, supportsWork: s.hello!.gpu_work_v1 === true,
+        declaredDevices: s.hello!.gpu_work_devices, idle: !s.essayAudit && [...s.models.values()].every(slot => !slot.holding && !slot.active)}));
     pilot.start(candidates);
   }
 
