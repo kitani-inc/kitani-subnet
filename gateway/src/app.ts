@@ -1,3 +1,4 @@
+import { MINIMUM_REWARD_VERSION, OUTDATED_FACTOR } from './version-weights';
 import { RECOMMENDED_MINER_VERSION } from './identity';
 import type {ZdrPolicy} from './zdr';
 import type { Server, ServerWebSocket } from 'bun';
@@ -367,6 +368,7 @@ export function leaderboard(deps: AppDeps) {
         last_weight: weight.get(hotkey) ?? 0, last_uptime: st?.uptime ?? null, last_gated: st?.gated ?? null };
     }).sort((a, b) => b.last_weight - a.last_weight || b.epoch_requests - a.epoch_requests || a.hotkey.localeCompare(b.hotkey));
     return { updated: Date.now(), recommended_miner_version: RECOMMENDED_MINER_VERSION,
+      version_policy: deps.epochs.versionPolicy ? { from_epoch: deps.epochs.versionPolicy.from, minimum: MINIMUM_REWARD_VERSION, outdated_factor: OUTDATED_FACTOR } : null,
       epoch: { current: live.epoch, started: live.started, ends: live.ends, last_closed: closed?.epoch ?? null }, miners };
   })();
   boards.set(deps, { at: Date.now(), value });

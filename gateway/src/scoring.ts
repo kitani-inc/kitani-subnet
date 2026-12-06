@@ -1,3 +1,4 @@
+import { countVersionSamples, MINIMUM_REWARD_VERSION, OUTDATED_FACTOR, versionAdjustment, type VersionPolicy, type VersionCounts } from './version-weights';
 import { isBlockedMiner } from './miner-bans';
 import { ApiError } from './lib/errors';
 import type { SQL } from 'bun';
@@ -16,6 +17,7 @@ export function signingKey(seedHex: string) {
 export interface EpochResult {
   protocol: 'kitani-subnet/v1/epoch'; netuid: number; epoch: number;
   scoring?: 'legacy' | 'work_v2';
+  version_policy?: { from_epoch: number; minimum: string; outdated_factor: number; burn_hotkey: string; burn_registry_block: number | null; withheld_weight: number; samples: Record<string, VersionCounts> };
   preview_weights?: { hotkey: string; weight: number }[];
   weights: { hotkey: string; weight: number }[];   // sums to 1 (or burns to owner)
   stats: Record<string, { uptime: number; usd: number; gated: boolean }>;
@@ -108,6 +110,7 @@ export function computeWeights(
 }
 
 export class Epochs {
+  versionPolicy?: VersionPolicy;
   private signer;
   constructor(private sql: SQL, seedHex: string, private netuid: number, private epochBlocks: number, private ownerHotkey: string,
     private now = () => Date.now(), private workFromEpoch = Infinity, private livenessSeconds = 300) { this.signer = signingKey(seedHex); }
@@ -158,7 +161,7 @@ export class Epochs {
     if (epoch >= this.current()) throw new Error('epoch_not_finished');
     const [existing] = await this.sql`SELECT payload,signature FROM subnet_epochs WHERE epoch=${epoch}`;
     if (existing) return { payload: existing.payload as string, signature: existing.signature as string };
-    const checks = await this.sql`SELECT hotkey,CASE WHEN detail LIKE 'admission:%' THEN 'admission' ELSE kind END AS kind,ok
+    const checks = await this.sql`SELECT hotkey,CASE WHEN detail LIKE 'admission:%' THEN 'admission' ELSE kind END AS kind,ok,CASE WHEN kind='liveness' THEN detail END AS detail
       FROM subnet_checks WHERE epoch=${epoch}`;
     // Paid USD per miner = api2's final charge for each job it served; unsettled or failed jobs count 0.
     // The customer is the billing account (every key of one user), or the key when it has no user.
@@ -174,6 +177,18 @@ export class Epochs {
     const fair = computeWeights(checks as any, served, this.ownerHotkey, work, true, expected);
     const active = epoch >= this.workFromEpoch;
     const result: EpochResult = { protocol: 'kitani-subnet/v1/epoch', netuid: this.netuid, epoch, weights: active ? fair.weights : weights, stats, scoring: active ? 'work_v2' : 'legacy', preview_weights: fair.weights };
+    if (this.versionPolicy && epoch >= this.versionPolicy.from) {
+      const samples = countVersionSamples(checks as any);
+      const adjustment = versionAdjustment(result.weights, samples, this.ownerHotkey);
+      let block: number | null = null;
+      if (adjustment.withheld) {
+        try { block = await this.versionPolicy.verifyBurn(); }
+        catch (cause) { throw new Error('version_burn_destination_unverified', { cause }); }
+      }
+      result.weights = adjustment.weights;
+      result.version_policy = { from_epoch: this.versionPolicy.from, minimum: MINIMUM_REWARD_VERSION, outdated_factor: OUTDATED_FACTOR,
+        burn_hotkey: this.ownerHotkey, burn_registry_block: block, withheld_weight: adjustment.withheld, samples: Object.fromEntries(samples) };
+    }
     const payload = JSON.stringify(result);
     const signature = sign(null, Buffer.from(payload), this.signer.key).toString('hex');
     await this.sql`INSERT INTO subnet_epochs(epoch,payload,signature) VALUES(${epoch},${payload},${signature}) ON CONFLICT(epoch) DO NOTHING`;
@@ -195,7 +210,13 @@ export class Epochs {
   /** Jobs finishing just after an epoch ends settle in api2 a little later: wait before closing it. */
   async latest(graceMs = 10 * 60_000) {
     const closable = epochOf(this.now() - graceMs, this.epochBlocks) - 1;
-    if (closable >= 0) await this.close(closable);
+    if (closable >= 0) {
+      try { await this.close(closable); }
+      catch (error) {
+        if (!(error instanceof Error) || error.message !== 'version_burn_destination_unverified') throw error;
+        console.warn('epoch_signing_deferred', closable, error.message);
+      }
+    }
     const [row] = await this.sql`SELECT epoch,payload,signature FROM subnet_epochs ORDER BY epoch DESC LIMIT 1`;
     if (!row) throw new ApiError(503, 'No epoch has closed yet.', 'service_unavailable');
     return { epoch: Number(row.epoch), payload: row.payload as string, signature: row.signature as string, public_key: this.publicKey };

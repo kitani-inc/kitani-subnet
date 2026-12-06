@@ -497,7 +497,8 @@
     const meets = rec && cmp(mine, rec) >= 0;
     return { ...base, kind: 'update', label: m.miner_version + ' · Update available', title: 'A newer miner release is published',
       todo: (meets ? 'This version meets the gateway recommendation; ' + publishedVersion + ' is newer. ' : '') +
-        'Update at a quiet moment using the release instructions in the miner README. An older version alone does not reduce weight or earnings.', link: true };
+        'Update using the miner release instructions.' + (board?.version_policy && cmp(mine, parse(board.version_policy.minimum)) < 0 ?
+          ' From epoch ' + board.version_policy.from_epoch + ', miners below v' + board.version_policy.minimum + ' receive 50% of their usual Kitani scoring weight until upgraded.' : ''), link: true };
   }
   function tipContent(key) {
     const [kind, hotkey] = key.split(':'), m = miners && miners.find(x => x.hotkey === hotkey);

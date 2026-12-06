@@ -18,6 +18,7 @@ import { ContextLimits } from './context';
 import { Attestor } from './attestation';
 import { Hub } from './hub';
 import { Epochs } from './scoring';
+import { verifyBurnDestination, versionPolicy } from './version-weights';
 import { loadFingerprints } from './verify';
 import { References } from './references';
 import { loadTokenizers } from './tokenizer';
@@ -54,6 +55,8 @@ const activation = process.env.KITANI_FAIR_FROM_EPOCH;
 if (activation && !/^[1-9]\d{0,8}$/.test(activation)) throw new Error('Invalid KITANI_FAIR_FROM_EPOCH');
 const epochs = new Epochs(sql, config.epochSigningKey, config.netuid, config.epochBlocks, config.ownerHotkey, Date.now, activation ? Number(activation) : Infinity, config.livenessSeconds);
 const registryUrl = process.env.KITANI_SUBNET_REGISTRY_URL ?? 'http://127.0.0.1:8092';
+epochs.versionPolicy = versionPolicy(process.env.KITANI_MINER_VERSION_FROM_EPOCH, async () =>
+  verifyBurnDestination(config.ownerHotkey, config.netuid, await readOwnerSnapshot(registryUrl, config.netuid)));
 const registryDisabled = process.env.KITANI_SUBNET_REGISTRY === 'off' && !config.production;
 const registry = registryDisabled
   ? async () => true
