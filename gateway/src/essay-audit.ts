@@ -27,14 +27,26 @@ export function essayWindows(points: Point[], text: string, tokenizer: TokenCoun
     slowdown:measured ? during!.tps <= before!.tps * 0.70 && after!.tps >= before!.tps * 0.80 : null};
 }
 
-export async function runEssayPair(hub: Hub, pair: AuditPair, tokenizer: TokenCount, stopping: () => boolean, signal?: AbortSignal) {
+type EssayWindow = {tokens:number; ms:number; tps:number};
+export type EssayDirection = {
+  target:string; peer:string; status:string; streams:number;
+  before?:EssayWindow | null; during?:EssayWindow | null; after?:EssayWindow | null; slowdown?:boolean | null;
+};
+export type EssayResult = {profile:'cat-essay'; observed_at:string; forward:EssayDirection; reverse:EssayDirection};
+
+export function skippedEssay(keys: [string,string], status:string): EssayResult {
+  const [a,b] = keys;
+  return {profile:'cat-essay', observed_at:new Date().toISOString(),
+    forward:{target:a,peer:b,status,streams:0}, reverse:{target:b,peer:a,status,streams:0}};
+}
+
+export async function runEssayPair(hub: Hub, pair: AuditPair, tokenizer: TokenCount, stopping: () => boolean, signal?: AbortSignal, origin: 'operator' | 'confirmed_short_checks' = 'operator'): Promise<EssayResult> {
   const audit = new AbortController();
   const cancel = () => audit.abort('operator_cancelled');
   const [a,b] = pair.keys;
-  const skipped = (status:string) => ({profile:'cat-essay',observed_at:new Date().toISOString(),
-    forward:{target:a,peer:b,status,streams:0}, reverse:{target:b,peer:a,status,streams:0}});
+  const skipped = (status:string) => skippedEssay(pair.keys,status);
   if (stopping() || signal?.aborted) return skipped('interrupted');
-  const idle = hub.reserveEssayPair(pair.keys,pair.model,audit);
+  const idle = hub.reserveEssayPair(pair.keys,pair.model,audit,origin);
   if (typeof idle === 'string') return skipped(idle);
   signal?.addEventListener('abort',cancel,{once:true});
   const deadline=setTimeout(()=>audit.abort('audit_deadline'),55_000);
@@ -55,7 +67,7 @@ export async function runEssayPair(hub: Hub, pair: AuditPair, tokenizer: TokenCo
 }
 
 async function measureDirection(hub: Hub, model: string, target: string, peer: string, tokenizer: TokenCount,
-  stopping: () => boolean, audit: AbortSignal) {
+  stopping: () => boolean, audit: AbortSignal): Promise<EssayDirection> {
   const keys = [target,peer];
   if (stopping() || audit.aborted) return {target,peer,status:audit.reason ?? 'interrupted',streams:0};
   const observations = keys.map(k => hub.capacityObservation(k));

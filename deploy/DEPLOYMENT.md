@@ -90,6 +90,16 @@ inconclusive. Test requests are limited to one per minute and share the
 automatic checker's concurrency limit. Results are returned to the operator
 and do not change review history or emissions.
 
+When automatic pair checks and the private review webhook are configured, three
+consistent short rounds with stable solo baselines queue one synthetic essay
+audit on that model. The gateway checks that both setups still match and takes
+turns starting a companion stream on each peer. The private webhook includes
+all three short rounds and before/during/after output tokens per second in
+each direction, or the reason a window could not be measured. Idle availability
+can be retried once. Discord delivery retries use the stored report. Customer
+work takes priority and reviewers decide what the evidence supports. These
+checks do not contribute to the capacity reward pool.
+
 The `cat-essay` profile uses the signed `serving_probe_v1` capability from both
 miners. With a compatible pre-0.2.5 connector, the gateway pauses new assignments
 to both hotkeys and gives existing streams up to four seconds to finish. A busy

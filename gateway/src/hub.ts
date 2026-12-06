@@ -495,13 +495,13 @@ export class Hub {
   }
 
   /** Pause new assignments to these two authenticated sessions until the audit signal ends. */
-  reserveEssayPair(keys: [string, string], model: string, audit: AbortController) {
+  reserveEssayPair(keys: [string, string], model: string, audit: AbortController, origin: 'operator' | 'confirmed_short_checks' = 'operator') {
     const sessions: Session[] = [];
     if (keys[0] === keys[1] || audit.signal.aborted) return 'invalid_audit_pair';
     for (const key of keys) {
       const s = this.byHotkey.get(key);
       if (s?.state !== 'serving' || s.draining) return 'offline_or_draining';
-      if (!s.ip || s.ip === 'unknown' || (sessions.length && s.ip !== sessions[0].ip)) return 'offline_or_peer_group_changed';
+      if (origin === 'operator' && (!s.ip || s.ip === 'unknown' || (sessions.length && s.ip !== sessions[0].ip))) return 'offline_or_peer_group_changed';
       if (s.tier !== 'open' || s.hello?.serving_probe_v1 !== true) return 'preemptible_probe_unavailable';
       const slot = s.models.get(model);
       if (!slot?.verified || slot.max < 2) return 'model_or_capacity_ineligible';

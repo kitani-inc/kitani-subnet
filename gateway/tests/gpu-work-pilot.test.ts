@@ -144,6 +144,24 @@ test('a capable older pair drains existing streams and resumes ordinary routing 
   expect(hub.pick('m',OPEN,undefined,new Set(['b']))).toBe('b');
 });
 
+test('only a confirmed short-check referral may audit across addresses and both connectors must yield to customers', () => {
+  const {hub,session} = rig();
+  const a=session('a'), b=session('b');
+  for (const [key,p] of [['a',a],['b',b]] as const) {
+    const s=hub['sessions'].get(p.socket)!;
+    s.ip=key;
+    s.hello!.serving_probe_v1=true;
+  }
+  const audit=new AbortController();
+  expect(hub.reserveEssayPair(['a','b'],'m',audit)).toBe('offline_or_peer_group_changed');
+  hub['sessions'].get(a.socket)!.hello!.serving_probe_v1=false;
+  expect(hub.reserveEssayPair(['a','b'],'m',audit,'confirmed_short_checks')).toBe('preemptible_probe_unavailable');
+  hub['sessions'].get(a.socket)!.hello!.serving_probe_v1=true;
+  expect(typeof hub.reserveEssayPair(['a','b'],'m',audit,'confirmed_short_checks')).toBe('function');
+  audit.abort();
+  for (const p of [a,b]) expect(hub['sessions'].get(p.socket)!.essayAudit).toBeUndefined();
+});
+
 test('held pair yields synchronously when it is the only allowed route; unsupported clients never acquire a hold', () => {
   const {hub,session}=rig();
   const a=session('a',false,0,'0.2.2'), b=session('b',false,0,'0.2.2');
