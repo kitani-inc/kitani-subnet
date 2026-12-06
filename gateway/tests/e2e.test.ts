@@ -370,18 +370,22 @@ test('open-tier miner joins without a TEE; it serves when the gateway default or
   expect(models).toEqual([{ id: MODEL, object: 'model', owned_by: 'kitani-subnet', tiers: ['open'] }]);
   expect((await fetch(base + '/internal/v1/models')).status).toBe(401);
 });
-test('a Qwen4 medium request reaches an admitted miner as low without a route health error', async () => {
+test('Qwen4 dispatches medium as low and none with the pinned default without route health errors', async () => {
   const model = 'qwen/qwen4-35b-a3b-uncensored';
   const fingerprints = hub['o'].fingerprints;
   fingerprints.set(model, makeFingerprint(model, open.seed, 8));
   try {
     const { m } = await join_(open, [model]);
-    const response = await chat({ ...msg, model, reasoning_effort: 'medium' }, INTERNAL, 'open');
-    expect(response.status).toBe(200);
-    expect((await response.json()).choices[0].message.content).toBeTruthy();
-    const serve = m.events.find(frame => frame.type === 'serve' && frame.body.messages[0].content === msg.messages[0].content);
-    expect(serve?.body.reasoning_effort).toBe('low');
-    expect(hub.supportState(m.hotkey)?.models[0].recent_dispatch).toMatchObject({attempts:1, errors:0});
+    for (const effort of ['medium', 'none']) {
+      const response = await chat({ ...msg, model, reasoning_effort: effort }, INTERNAL, 'open');
+      expect(response.status).toBe(200);
+      expect((await response.json()).choices[0].message.content).toBeTruthy();
+    }
+    const served = m.events.filter(frame => frame.type === 'serve' && frame.body.messages[0].content === msg.messages[0].content);
+    expect(served).toHaveLength(2);
+    expect(served[0].body.reasoning_effort).toBe('low');
+    expect(served[1].body).not.toHaveProperty('reasoning_effort');
+    expect(hub.supportState(m.hotkey)?.models[0].recent_dispatch).toMatchObject({attempts:2, errors:0});
   } finally {
     fingerprints.delete(model);
   }

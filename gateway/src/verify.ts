@@ -196,10 +196,11 @@ export function minerRequest(body: Record<string, unknown>, maxTokens: number, t
 }
 const MINER_EFFORTS = new Set(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
 const QWEN4_MODELS = new Set(['qwen/qwen4-35b-a3b', 'qwen/qwen4-35b-a3b-uncensored', 'qwen/qwen4-35b-a3b-abliterated']);
-// The pinned Qwen4 server accepts off, low, high and xhigh. Round medium down
-// to keep reasoning enabled without silently escalating the customer's budget.
-const QWEN4_EFFORT: Readonly<Record<string, string>> = {
-  none: 'off', minimal: 'low', low: 'low', medium: 'low', high: 'high', xhigh: 'xhigh', max: 'xhigh',
+// Qwen4 uses low, high and xhigh on the wire. Its pinned template defaults to
+// off when the field is absent. Top-level "off" fails on deployed servers.
+// Round medium down to keep reasoning enabled without raising the budget.
+const QWEN4_EFFORT: Readonly<Record<string, string | undefined>> = {
+  none: undefined, minimal: 'low', low: 'low', medium: 'low', high: 'high', xhigh: 'xhigh', max: 'xhigh',
 };
 
 /** Normalize aliases before applying the selected model's supported effort levels. */

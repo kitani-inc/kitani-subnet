@@ -150,7 +150,7 @@ test('miners only ever get a reasoning_effort their vLLM accepts', () => {
 test('Qwen4 customer requests and verifier replays use the pinned runtime effort levels', () => {
   const cases: [unknown, string][] = [
     ['medium', 'low'], ['minimal', 'low'], ['low', 'low'], ['HIGH', 'high'], ['xhigh', 'xhigh'],
-    ['max', 'xhigh'], ['none', 'off'], ['off', 'off'], [false, 'off'], [true, 'low'],
+    ['max', 'xhigh'], [true, 'low'],
   ];
   for (const model of ['qwen/qwen4-35b-a3b', 'qwen/qwen4-35b-a3b-uncensored', 'qwen/qwen4-35b-a3b-abliterated']) {
     for (const [effort, expected] of cases) {
@@ -158,7 +158,7 @@ test('Qwen4 customer requests and verifier replays use the pinned runtime effort
       expect(upstream).toHaveProperty('reasoning_effort', expected);
       expect(minerRequest(greedy(upstream), 16)).toHaveProperty('reasoning_effort', expected);
     }
-    for (const effort of [undefined, null, 'turbo', 'constructor']) {
+    for (const effort of [undefined, null, 'none', 'off', false, 'disabled', '0', 'turbo', 'constructor']) {
       expect(minerRequest({ model, reasoning_effort: effort }, 16)).not.toHaveProperty('reasoning_effort');
     }
   }
