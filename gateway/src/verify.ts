@@ -96,20 +96,46 @@ export function scoreAny(fp: Fingerprint, observed: Map<string, Position[]>, onl
   return best!;
 }
 
+/** Logprob entries read from one chunk. A real chunk carries one token (a few when a parser buffers them);
+ *  anything beyond this is junk a miner sent to burn gateway CPU, and is ignored. */
+export const MAX_POSITIONS_PER_CHUNK = 256;
+/** Fewer compared positions than this decide nothing in a spot check, so a billed reply must carry at least this many. */
+export const MIN_SPOT_POSITIONS = 4;
+const MAX_TOP = 20;
+/** A log-probability: finite and at most 0 (a little over 0 is float rounding of a certain token). */
+const validLogprob = (v: unknown) => typeof v === 'number' && Number.isFinite(v) && v <= 1e-3;
+
+/** The validated logprob positions of one streamed chunk (choice 0 only, n = 1). An entry counts only with a
+ *  string token and, if it carries one, a finite logprob <= 0. Billing and spot checks both read this, so a
+ *  position that is billed is a position that can be checked. */
+const validEntry = (p: any) => !!p && typeof p === 'object' && typeof p.token === 'string' && (p.logprob === undefined || validLogprob(p.logprob));
+const validTop = (t: any) => typeof t?.token === 'string' && validLogprob(t?.logprob);
+const bytesOf = (v: unknown) => Array.isArray(v) && v.length <= 64 && v.every(b => Number.isInteger(b) && b >= 0 && b < 256) ? { bytes: v as number[] } : {};
+/** One logprob entry as the gateway reads it (and passes it on to a customer who asked for logprobs). */
+export interface LogprobEntry { token: string; logprob?: number; bytes?: number[]; top: { token: string; logprob: number; bytes?: number[] }[] }
+
+/** The validated logprob entries of one streamed chunk: choice 0 only (n = 1), at most MAX_POSITIONS_PER_CHUNK.
+ *  An entry counts only with a string token and, if it carries one, a finite logprob <= 0. This is the only parser:
+ *  billing, spot checks, admission probes and what a customer is sent all read it, so they cannot disagree. */
+export function logprobEntries(chunk: unknown): LogprobEntry[] {
+  const content = (chunk as any)?.choices?.[0]?.logprobs?.content;
+  if (!Array.isArray(content)) return [];
+  const out: LogprobEntry[] = [];
+  for (const p of content.slice(0, MAX_POSITIONS_PER_CHUNK)) {
+    if (!validEntry(p)) continue;
+    const top = Array.isArray(p.top_logprobs) ? p.top_logprobs.slice(0, MAX_TOP).filter(validTop)
+      .map((t: any) => ({ token: t.token, logprob: t.logprob, ...bytesOf(t.bytes) })) : [];
+    out.push({ token: p.token, ...(p.logprob !== undefined ? { logprob: p.logprob } : {}), ...bytesOf(p.bytes), top });
+  }
+  return out;
+}
+export const chunkPositions = (chunk: unknown): Position[] =>
+  logprobEntries(chunk).map(e => ({ token: e.token, top: e.top.map(t => ({ token: t.token, logprob: t.logprob })) }));
+
 /** Extract per-position top tokens from streamed OpenAI chat chunks (choice 0). */
 export function positionsFromChunks(chunks: unknown[]): Position[] {
   const out: Position[] = [];
-  for (const chunk of chunks as any[]) {
-    const content = chunk?.choices?.[0]?.logprobs?.content;
-    if (!Array.isArray(content)) continue;
-    for (const p of content) {
-      if (typeof p?.token !== 'string') continue;
-      const top = Array.isArray(p.top_logprobs) ? p.top_logprobs
-        .filter((t: any) => typeof t?.token === 'string' && Number.isFinite(t?.logprob))
-        .map((t: any) => ({ token: t.token, logprob: t.logprob })) : [];
-      out.push({ token: p.token, top });
-    }
-  }
+  for (const chunk of chunks) for (const p of chunkPositions(chunk)) out.push(p);
   return out;
 }
 
@@ -194,6 +220,13 @@ export const realisticMaxTokens = (atLeast: number, random = Math.random) =>
 /** Request body for one probe: greedy, shaped exactly like customer traffic. Read `fp.max_tokens` positions. */
 export const probeBody = (fp: Fingerprint, probe: Probe) =>
   minerRequest({ model: fp.model, messages: probe.messages, temperature: 0 }, realisticMaxTokens(fp.max_tokens));
+
+/** A trusted re-run of a request: greedy, so two verifiers (and the reference) produce the same tokens and a
+ *  comparison runs past the customer's sampling noise. Penalties and logit bias still apply: they change the logits. */
+export function greedy(body: Record<string, unknown>): Record<string, unknown> {
+  const { seed: _seed, top_p: _p, top_k: _k, min_p: _m, ...rest } = body;
+  return { ...rest, temperature: 0 };
+}
 
 export interface Agreement { pass: boolean; compared: number; overlap: number; distance: number; outside: number; reason?: string }
 

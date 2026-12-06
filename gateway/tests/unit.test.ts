@@ -7,7 +7,7 @@ import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Challenges, helloMessage, verifyHello, reportData } from '../src/identity';
-import { computeWeights, signingKey } from '../src/scoring';
+import { computeWeights, customerLimit, expectedLivenessChecks, signingKey } from '../src/scoring';
 import { promptBand } from '../src/lib/tokens';
 import { makeFingerprint, toyGenerate, PROMPTS } from './fake-miner';
 
@@ -120,16 +120,49 @@ test('a failed admission test does not gate the epoch; a failed re-check does', 
   expect(stats.A.gated).toBe(false);
   expect(stats.B.gated).toBe(true);
 });
-test('one customer counts for at most a quarter of the epoch revenue, scaled across the miners it used', () => {
+test('one customer counts for at most a quarter of the counted revenue (water-filled), scaled across the miners it used', () => {
   const live = (h: string) => ({ hotkey: h, kind: 'liveness', ok: true });
-  const served = [{ hotkey: 'A', usd: 6, customer: 'whale' }, { hotkey: 'B', usd: 2, customer: 'whale' },
-    { hotkey: 'B', usd: 1, customer: 'k1' }, { hotkey: 'C', usd: 1, customer: 'k2' }];
+  const served = [{ hotkey: 'A', usd: 60, customer: 'whale' }, { hotkey: 'B', usd: 20, customer: 'whale' },
+    { hotkey: 'B', usd: 4, customer: 'k1' }, { hotkey: 'C', usd: 4, customer: 'k2' }, { hotkey: 'C', usd: 4, customer: 'k3' }, { hotkey: 'A', usd: 4, customer: 'k4' }];
   const { stats } = computeWeights([live('A'), live('B'), live('C')], served, 'OWNER');
-  expect(stats.A.usd).toBeCloseTo(1.875);   // whale spent 8 of 10: counted as 2.5, split 6:2
-  expect(stats.B.usd).toBeCloseTo(1.625);
-  expect(stats.C.usd).toBeCloseTo(1);
+  const whale = stats.A.usd - 4 + stats.B.usd - 4, total = stats.A.usd + stats.B.usd + stats.C.usd;
+  expect(whale / total).toBeCloseTo(0.25);                     // the old single pass left the whale at 55%
+  expect(stats.A.usd - 4).toBeCloseTo(3 * (stats.B.usd - 4));  // split 60:20, like its spending
+  expect(stats.C.usd).toBeCloseTo(8);
   const single = computeWeights([live('A'), live('B')], [{ hotkey: 'A', usd: 3, customer: 'only' }, { hotkey: 'B', usd: 1, customer: 'only' }], 'OWNER');
   expect(single.weights.find(w => w.hotkey === 'A')!.weight).toBeGreaterThan(single.weights.find(w => w.hotkey === 'B')!.weight);
+});
+test('customerLimit: water-filling, nobody over the cap, and equal counting when there are too few customers', () => {
+  expect(customerLimit([1, 1, 1, 1])).toBe(Infinity);
+  const c = customerLimit([1, 1, 1, 1, 96]);
+  expect(c / (4 + c)).toBeCloseTo(0.25);
+  expect(customerLimit([8, 1, 1])).toBe(1);
+  expect(customerLimit([])).toBe(Infinity);
+});
+test('jobs with no known customer are one customer, not exempt from the cap', () => {
+  const live = (h: string) => ({ hotkey: h, kind: 'liveness', ok: true });
+  const served = [{ hotkey: 'A', usd: 90 }, { hotkey: 'B', usd: 4, customer: 'k1' }, { hotkey: 'B', usd: 4, customer: 'k2' }, { hotkey: 'B', usd: 4, customer: 'k3' }];
+  const { stats } = computeWeights([live('A'), live('B')], served, 'OWNER');
+  expect(stats.A.usd / (stats.A.usd + stats.B.usd)).toBeCloseTo(0.25);
+});
+test('the cap is set over qualifying miners only: a gated miner\'s traffic does not loosen it', () => {
+  const live = (h: string) => ({ hotkey: h, kind: 'liveness', ok: true });
+  const served = [{ hotkey: 'A', usd: 50, customer: 'whale' }, ...['k1', 'k2', 'k3'].map(k => ({ hotkey: 'B', usd: 5, customer: k })),
+    ...Array.from({ length: 20 }, (_, i) => ({ hotkey: 'G', usd: 10, customer: 'g' + i }))];
+  const { stats } = computeWeights([live('A'), live('B'), live('G'), { hotkey: 'G', kind: 'spot', ok: false }], served, 'OWNER');
+  expect(stats.G.gated).toBe(true);
+  expect(stats.A.usd / (stats.A.usd + stats.B.usd)).toBeCloseTo(0.25);
+});
+test('uptime counts missing liveness checks: one check in an epoch is not 100% up', () => {
+  const live = (h: string, ok = true) => ({ hotkey: h, kind: 'liveness', ok });
+  const checks = [...Array.from({ length: 14 }, () => live('FULL')), ...Array.from({ length: 12 }, () => live('UPDATED')), live('BRIEF')];
+  const { stats, weights } = computeWeights(checks, [], 'OWNER', [], false, expectedLivenessChecks(360, 300));
+  expect(expectedLivenessChecks(360, 300)).toBe(12);
+  expect(stats.FULL.uptime).toBe(1);
+  expect(stats.UPDATED.uptime).toBe(1);                              // missed two checks draining for an auto-update: no loss
+  expect(stats.BRIEF.uptime).toBeCloseTo(1 / 12);
+  const w = Object.fromEntries(weights.map(x => [x.hotkey, x.weight]));
+  expect(w.FULL / w.BRIEF).toBeCloseTo(12);
 });
 
 test('no qualifying miner burns to owner; served without liveness is gated', () => {
@@ -203,4 +236,35 @@ test('work-based scoring is invariant to splitting equal-reliability work and id
   expect(weight(1, 10).find(w => w.hotkey === 'peer')!.weight).toBeCloseTo(0.5);
   expect(weight(5, 10).find(w => w.hotkey === 'peer')!.weight).toBeCloseTo(0.5);
   expect(weight(5, 0)).toEqual([{hotkey: 'OWNER', weight: 1}]);
+});
+
+test('chunkPositions: only well-formed entries of choice 0, at most MAX_POSITIONS_PER_CHUNK per chunk', () => {
+  const { chunkPositions, MAX_POSITIONS_PER_CHUNK } = require('../src/verify');
+  const ok = { token: 'a', logprob: -0.5, top_logprobs: [{ token: 'a', logprob: -0.5 }, { token: 'b', logprob: 2 }, { token: 'c', logprob: NaN }] };
+  expect(chunkPositions({ choices: [{ logprobs: { content: [ok, null, 5, { token: 1 }, { token: 'x', logprob: 'bad' }, { token: 'y', logprob: Infinity }] } }] }))
+    .toEqual([{ token: 'a', top: [{ token: 'a', logprob: -0.5 }] }]);
+  expect(chunkPositions({ choices: [{}, { logprobs: { content: [ok] } }] })).toEqual([]);
+  expect(chunkPositions({ choices: [{ logprobs: { content: Array.from({ length: 5000 }, () => ok) } }] })).toHaveLength(MAX_POSITIONS_PER_CHUNK);
+});
+test('billing: junk logprob entries are not positions; repeating a tool name does not add markup allowance', () => {
+  const { TokenCounter } = require('../src/app');
+  const junk = new TokenCounter();
+  junk.add({ choices: [{ delta: { content: 'x' }, logprobs: { content: Array.from({ length: 1000 }, () => ({})) } }] });
+  expect(junk.source()).toBe('text');
+  const repeat = new TokenCounter(), once = new TokenCounter();
+  for (let i = 0; i < 50; i++) repeat.add({ choices: [{ delta: { tool_calls: [{ index: 0, function: { name: i ? '' : 'f', arguments: 'a' } }] } }] });
+  repeat.add({ choices: [{ delta: { tool_calls: [{ index: 0, function: { name: 'f' } }] } }] });
+  once.add({ choices: [{ delta: { tool_calls: [{ index: 0, function: { name: 'f', arguments: 'a'.repeat(50) } }] } }] });
+  const pad = (c: any) => c.add({ choices: [{ delta: {}, logprobs: { content: Array.from({ length: 400 }, () => ({ token: 'p', logprob: -1 })) } }] });
+  pad(repeat); pad(once);
+  expect(repeat.count()).toBe(once.count());                        // one call, however many chunks repeat its name (was +16 each)
+  const hidden = new TokenCounter();                                 // tool calls only, and no logprobs at all
+  hidden.add({ choices: [{ delta: { tool_calls: [{ index: 0, function: { name: 'f', arguments: JSON.stringify({ q: 'x'.repeat(100) }) } }] } }] });
+  expect(hidden.missingLogprobs()).toBe(true);
+  const few = new TokenCounter();                                    // vLLM 0.27: a long tool call can carry only 1-3 logprobs
+  few.add({ choices: [{ delta: { tool_calls: [{ index: 0, function: { name: 'f', arguments: JSON.stringify({ q: 'x'.repeat(100) }) } }] }, logprobs: { content: [{ token: 'f', logprob: -0.1, top_logprobs: [] }] } }] });
+  expect(few.missingLogprobs()).toBe(false); expect(few.uncheckable()).toBe(true);
+  const noTools = new TokenCounter(undefined, false);
+  noTools.add({ choices: [{ delta: { content: 'hi', tool_calls: [{ index: 0, function: { name: 'f', arguments: 'y'.repeat(400) } }] } }] });
+  expect(noTools.count()).toBe(1);
 });

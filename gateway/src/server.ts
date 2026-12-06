@@ -47,7 +47,7 @@ catch(e:any){
 
 const activation = process.env.KITANI_FAIR_FROM_EPOCH;
 if (activation && !/^[1-9]\d{0,8}$/.test(activation)) throw new Error('Invalid KITANI_FAIR_FROM_EPOCH');
-const epochs = new Epochs(sql, config.epochSigningKey, config.netuid, config.epochBlocks, config.ownerHotkey, Date.now, activation ? Number(activation) : Infinity);
+const epochs = new Epochs(sql, config.epochSigningKey, config.netuid, config.epochBlocks, config.ownerHotkey, Date.now, activation ? Number(activation) : Infinity, config.livenessSeconds);
 const registryUrl = process.env.KITANI_SUBNET_REGISTRY_URL ?? 'http://127.0.0.1:8092';
 const registryDisabled = process.env.KITANI_SUBNET_REGISTRY === 'off' && !config.production;
 const registry = registryDisabled

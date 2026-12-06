@@ -1,6 +1,6 @@
 import type { Hub } from './hub';
 import type { Tier } from './identity';
-import { agreement, minerRequest, positionsFromChunks, probeBody, scoreAny, type Fingerprint, type Position } from './verify';
+import { agreement, MIN_SPOT_POSITIONS, DEFAULT_THRESHOLDS, greedy, minerRequest, positionsFromChunks, probeBody, scoreAny, seededThresholds, type Fingerprint, type Position } from './verify';
 
 /**
  * Spot checks: a random share of real requests is re-run by another miner (a "verifier") and the
@@ -15,8 +15,14 @@ import { agreement, minerRequest, positionsFromChunks, probeBody, scoreAny, type
  *   otherwise, no reference                  → recorded as unconfirmed, no penalty
  *   no eligible verifier, reference given    → the reference checks the miner directly
  *
- * Verifiers get exactly the request the miner got (same fields, same limits), and the gateway stops
- * reading after a few tokens, so a re-run is indistinguishable from customer traffic.
+ * Verifiers get the request the miner got (same fields, same limits) re-run greedily (temperature 0), and the
+ * gateway stops reading after a few tokens, so a re-run looks like any other greedy customer request. Greedy
+ * re-runs agree with each other token for token, so two verifiers' agreement means something.
+ *
+ * Comparisons use the model's calibrated cross-GPU limits (honest miners on other cards drift further than
+ * the defaults allow). A match over fewer than MIN_COMPARED positions (the miner sampled away from the greedy
+ * path at once) is inconclusive: nobody is credited or penalised on it. A miner token outside the trusted
+ * top-5, or a spread far outside the limits, fails at any length.
  *
  * Verifiers are themselves checked with known-answer tasks: fingerprint probes sent exactly like
  * spot checks, so a verifier cannot tell which of its checks are being graded.
@@ -38,9 +44,12 @@ export interface SpotOptions {
   /** A confirmed cheat: the gateway stops routing that model to the miner. */
   onCaught?: (miner: string, model: string) => void;
 }
-export type Outcome = 'skipped' | 'no_verifier' | 'agreed' | 'verifier_lied' | 'miner_caught' | 'unconfirmed' | 'known_answer_passed' | 'known_answer_failed' | 'reference_agreed';
+export type Outcome = 'skipped' | 'no_verifier' | 'agreed' | 'verifier_lied' | 'miner_caught' | 'unconfirmed' | 'inconclusive' | 'known_answer_passed' | 'known_answer_failed' | 'reference_agreed';
 
 const SPOT_TOKENS = 16;
+/** Fewer compared positions than this decide nothing (one or two tokens agree by chance with a smaller model). */
+export const MIN_COMPARED = MIN_SPOT_POSITIONS;
+type Verdict = 'pass' | 'fail' | 'short';
 
 export class SpotChecker {
   private random: () => number;
@@ -48,7 +57,7 @@ export class SpotChecker {
 
   /** Called after a request settles. Never throws and never delays the customer. */
   maybe(model: string, request: Record<string, unknown>, miner: string, tier: Tier, observed: Position[]) {
-    if (this.random() >= this.o.rate || !observed.length) return;
+    if (this.random() >= this.o.rate || observed.length < MIN_COMPARED) return;
     void this.check(model, request, miner, tier, observed)
       .then(outcome => this.o.onOutcome?.(outcome, model, tier))
       .catch(e => this.o.log?.({ spot: 'error', error: String(e) }));
@@ -89,11 +98,24 @@ export class SpotChecker {
     try { const p = positionsFromChunks(await this.o.hub.collect(hotkey, body, positions)); return p.length ? p : null; } catch { return null; }
   }
 
+  /** The model's calibrated cross-GPU limits (as for seeded references), not the same-GPU defaults. */
+  private thresholds(model: string) { return seededThresholds(this.o.fingerprints.get(model)?.thresholds ?? DEFAULT_THRESHOLDS); }
+
+  private judge(model: string, trusted: Position[] | null, other: Position[]): Verdict | null {
+    if (!trusted) return null;
+    const t = this.thresholds(model), a = agreement(trusted, other, t);
+    if (a.outside > 0) return 'fail';
+    if (a.compared >= MIN_COMPARED) return a.pass ? 'pass' : 'fail';
+    // Up to the first divergence both ran on the same context, so a spread that is far off is a real mismatch;
+    // a short match, though, proves little.
+    return a.overlap < t.overlap / 2 || a.distance > t.distance * 2 ? 'fail' : 'short';
+  }
+
   /** The reference only needs the compared positions: ask it for just those. */
   private async referee(body: Record<string, unknown>, tokens: number) {
     if (!this.o.reference) return null;
     try {
-      const positions = positionsFromChunks(await this.o.reference(minerRequest(body, tokens)));
+      const positions = positionsFromChunks(await this.o.reference(minerRequest(greedy(body), tokens)));
       return positions.length ? positions : null;
     }
     catch (e) { this.o.log?.({ spot: 'reference_error', error: String(e) }); return null; }
@@ -115,41 +137,43 @@ export class SpotChecker {
       if (ok) await this.o.store.credit(v, model);
       return ok ? 'known_answer_passed' : 'known_answer_failed';
     }
-    const [v1, v2] = verifiers;
-    const r1 = v1 ? await this.run(v1, request, tokens) : null;
-    if (r1 && agreement(r1, observed).pass) {
+    const [v1, v2] = verifiers, rerun = greedy(request);
+    const r1 = v1 ? await this.run(v1, rerun, tokens) : null, j1 = this.judge(model, r1, observed);
+    if (j1 === 'pass') {
       await this.o.store.record(miner, 'spot', true, model);
       await this.o.store.credit(v1, model);
       return 'agreed';
     }
     // v1 disagreed (or failed, or there is none): escalate. A verifier that does not answer is not credited, not punished.
-    const r2 = v2 ? await this.run(v2, request, tokens) : null;
-    if (r2 && agreement(r2, observed).pass) {
+    const r2 = v2 ? await this.run(v2, rerun, tokens) : null, j2 = this.judge(model, r2, observed);
+    if (j2 === 'pass') {
       await this.o.store.record(miner, 'spot', true, model);
-      if (r1) await this.o.store.record(v1, 'verifier', false, model, 'disagreed_with_majority');
+      if (j1 === 'fail') await this.o.store.record(v1, 'verifier', false, model, 'disagreed_with_majority');
       await this.o.store.credit(v2, model);
       return 'verifier_lied';
     }
-    const ref = await this.referee(request, tokens);
+    const ref = await this.referee(request, tokens), jr = this.judge(model, ref, observed);
     if (!ref) {
       // No reference: two independent verifiers that agree with each other and not with the miner settle it.
-      if (r1 && r2 && agreement(r1, r2).pass) {
+      if (j1 === 'fail' && j2 === 'fail' && this.judge(model, r1, r2!) === 'pass') {
         await this.o.store.record(miner, 'spot', false, model, 'verifiers_confirmed_mismatch');
         await this.o.store.credit(v1, model); await this.o.store.credit(v2, model);
         this.o.onCaught?.(miner, model);
         return 'miner_caught';
       }
       if (!r1 && !r2) return 'no_verifier';
+      if (j1 !== 'fail' && j2 !== 'fail') return 'inconclusive';
       this.o.log?.({ spot: 'unconfirmed', model, miner, v1, v2 });
       return 'unconfirmed';
     }
-    if (agreement(ref, observed).pass) {
+    if (jr === 'short') return 'inconclusive';
+    if (jr === 'pass') {
       await this.o.store.record(miner, 'spot', true, model, 'reference_cleared');
-      for (const [v, r] of [[v1, r1], [v2, r2]] as const) if (v && r) await this.o.store.record(v, 'verifier', false, model, 'contradicted_by_reference');
-      return r1 || r2 ? 'verifier_lied' : 'reference_agreed';
+      for (const [v, j] of [[v1, j1], [v2, j2]] as const) if (v && j === 'fail') await this.o.store.record(v, 'verifier', false, model, 'contradicted_by_reference');
+      return j1 === 'fail' || j2 === 'fail' ? 'verifier_lied' : 'reference_agreed';
     }
     await this.o.store.record(miner, 'spot', false, model, 'reference_confirmed_mismatch');
-    for (const [v, r] of [[v1, r1], [v2, r2]] as const) if (v && r && agreement(ref, r).pass) await this.o.store.credit(v, model);
+    for (const [v, r] of [[v1, r1], [v2, r2]] as const) if (v && r && this.judge(model, ref, r) === 'pass') await this.o.store.credit(v, model);
     this.o.onCaught?.(miner, model);
     return 'miner_caught';
   }

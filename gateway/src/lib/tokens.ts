@@ -1,4 +1,5 @@
 import { isObject, type ChatRequest } from './chat';
+import type { MinerDelta } from './chunk';
 
 /** Rough token count: ~4 UTF-8 bytes per token. */
 export const estimateTokens = (s: string) => Math.ceil(Buffer.byteLength(s, 'utf8') / 4);
@@ -34,29 +35,22 @@ export function promptBand(body: ChatRequest, tk: { count(text: string): number 
   return { floor, ceiling };
 }
 
-/** Accumulates the text a model produced (content, reasoning, refusals, tool calls) across chunks. */
+/**
+ * Accumulates the text a model produced (content, reasoning, refusals, tool calls) across chunks, from the
+ * canonical delta (lib/chunk.ts), which already holds only what the customer is sent.
+ */
 export class OutputCounter {
   private text = '';
   /** Text outside tool calls: vLLM <0.31 drops the logprobs of tool-call tokens its parser holds back. */
   private plain = '';
-  /** Tool calls seen (their JSON wrapper is not in the delivered text). */
-  toolCalls = 0;
-  private take(v: unknown) {
-    if (typeof v === 'string') this.text += v;
-    else if (Array.isArray(v)) for (const p of v) if (isObject(p) && typeof p.text === 'string') this.text += p.text;
-  }
-  add(choices: unknown) {
-    if (!Array.isArray(choices)) return;
-    for (const c of choices) {
-      if (!isObject(c)) continue;
-      const e = c.delta ?? c.message;
-      if (!isObject(e)) { const before = this.text.length; this.take(c.text); this.plain += this.text.slice(before); continue; }
-      for (const f of ['content', 'reasoning_content', 'reasoning', 'refusal']) { const before = this.text.length; this.take(e[f]); this.plain += this.text.slice(before); }
-      const calls = [...(Array.isArray(e.tool_calls) ? e.tool_calls : []), ...(isObject(e.function_call) ? [{ function: e.function_call }] : [])];
-      for (const call of calls) if (isObject(call) && isObject(call.function)) {
-        if (typeof call.function.name === 'string' && call.function.name) this.toolCalls++;
-        this.take(call.function.name); this.take(call.function.arguments);
-      }
+  private calls = new Set<number>();
+  /** Distinct named tool calls seen (their JSON wrapper is not in the delivered text). */
+  get toolCalls() { return this.calls.size; }
+  add(delta: MinerDelta) {
+    for (const f of ['content', 'reasoning_content', 'reasoning', 'refusal'] as const) if (delta[f]) { this.text += delta[f]; this.plain += delta[f]; }
+    for (const t of delta.tool_calls ?? []) {
+      if (t.function.name) this.calls.add(t.index);
+      this.text += (t.function.name ?? '') + (t.function.arguments ?? '');
     }
   }
   delivered() { return this.text; }

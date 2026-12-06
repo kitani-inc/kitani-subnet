@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { cryptoWaitReady, encodeAddress, sr25519PairFromSeed, sr25519Sign } from '@polkadot/util-crypto';
 import { u8aToHex } from '@polkadot/util';
-import { createApp, renderAgreement } from '../src/app';
+import { ADMIN_PAGE, createApp, renderAgreement, type Deps } from '../src/app';
 import { Challenges, LoginLinks, Sessions, Vault } from '../src/crypto';
 
 const url = process.env.TEST_DATABASE_URL;
@@ -15,7 +15,7 @@ const root = join(import.meta.dir, '..');
 const ADMIN = 'admin@example.com';
 const sent: { to: string; subject: string; text: string }[] = [];
 
-let app: ReturnType<typeof createApp>, pair: any, hotkey: string;
+let app: ReturnType<typeof createApp>, deps: Deps, pair: any, hotkey: string, registered: boolean | null = true;
 const leaderboard = { epoch: { current: 10, last_closed: 9 }, miners: [] as any[] };
 beforeAll(async () => {
   await cryptoWaitReady();
@@ -24,15 +24,15 @@ beforeAll(async () => {
   await sql.unsafe(readFileSync(join(root, '../gateway/schema/101-subnet-zdr.sql'), 'utf8'));
   await sql.unsafe(readFileSync(join(root, 'schema/103-provider.sql'), 'utf8'));
   const key = randomBytes(32);
-  app = createApp({ sql, agreement: readFileSync(join(root, 'agreement/v2.md'), 'utf8'), challenges: new Challenges(key), vault: new Vault(randomBytes(32)),
+  app = createApp(deps = { sql, agreement: readFileSync(join(root, 'agreement/v2.md'), 'utf8'), challenges: new Challenges(key), vault: new Vault(randomBytes(32)),
     sessions: new Sessions(key), links: new LoginLinks(), mail: async (to, subject, text) => { sent.push({ to, subject, text }); },
     baseUrl: 'https://provider.test', adminEmails: [ADMIN],
     walletMiners: async address => address === hotkey ? [{hotkey, uid: 0}] : [],
-    gateway: async () => leaderboard, registered: async () => true, publicDir: join(root, 'public') });
+    gateway: async () => leaderboard, registered: async () => registered, publicDir: join(root, 'public') });
 });
 beforeEach(async () => {
   await sql`TRUNCATE provider_audit, provider_documents, provider_applications, subnet_zdr_providers, subnet_checks`;
-  leaderboard.miners = []; sent.length = 0;
+  leaderboard.miners = []; sent.length = 0; registered = true; deps.maxQueuedDocBytes = undefined;
 });
 
 const call = (path: string, init: RequestInit = {}) => app.fetch(new Request('http://provider.test' + path, init));
@@ -174,4 +174,49 @@ test('wallet lookup normalizes SS58 prefixes and rejects Ethereum accounts', asy
   const address = encodeAddress(pair.publicKey, 0);
   expect(await (await call('/api/wallet?address=' + address)).json()).toEqual({miners: [{hotkey, uid: 0}]});
   expect((await call('/api/wallet?address=0x' + 'ab'.repeat(20))).status).toBe(400);
+});
+
+test('only hotkeys registered on the subnet can apply; a registry outage is a retryable 503', async () => {
+  registered = false;
+  const r = await signedApplication();
+  expect(r.status).toBe(400); expect((await r.json()).error).toContain('not registered');
+  registered = null;
+  expect((await signedApplication()).status).toBe(503);
+  expect((await sql`SELECT count(*)::int AS n FROM provider_applications`)[0].n).toBe(0);
+});
+
+test('identity uploads stop when the review queue is full', async () => {
+  deps.maxQueuedDocBytes = JPEG.length * 3;                          // room for one application (front + selfie)
+  const first = await (await signedApplication()).json();
+  expect((await uploadId(first.id, first.upload_token)).status).toBe(200);
+  await sql`UPDATE provider_applications SET hotkey=${encodeAddress(randomBytes(32), 42)} WHERE id=${first.id}`;   // a second applicant
+  const second = await (await signedApplication()).json();
+  const r = await uploadId(second.id, second.upload_token);
+  expect(r.status).toBe(503);
+  expect((await sql`SELECT status FROM provider_applications WHERE id=${second.id}`)[0].status).toBe('awaiting_id');
+  expect((await sql`SELECT count(*)::int AS n FROM provider_documents WHERE application_id=${second.id}`)[0].n).toBe(0);
+});
+
+test('applications left unreviewed for 60 days are withdrawn and their documents purged', async () => {
+  const { id, upload_token } = await (await signedApplication()).json();
+  await uploadId(id, upload_token);
+  await sql`UPDATE provider_applications SET created_at = now() - interval '59 days', id_submitted_at = now() - interval '59 days' WHERE id=${id}`;
+  expect(await app.purgeExpired()).toBe(0);
+  await sql`UPDATE provider_applications SET created_at = now() - interval '61 days', id_submitted_at = now() - interval '61 days' WHERE id=${id}`;
+  expect(await app.purgeExpired()).toBe(2);
+  expect((await sql`SELECT status FROM provider_applications WHERE id=${id}`)[0].status).toBe('withdrawn');
+});
+
+test('the admin list is paged', async () => {
+  const { id } = await (await signedApplication()).json();
+  const [row] = await sql`SELECT * FROM provider_applications WHERE id=${id}`;
+  for (let i = 0; i < ADMIN_PAGE + 5; i++)
+    await sql`INSERT INTO provider_applications ${sql({ ...row, id: crypto.randomUUID(), hotkey: encodeAddress(randomBytes(32), 42), status: 'rejected', upload_token_sha256: null })}`;
+  const cookie = await adminCookie();
+  const page = async (q: string) => (await call('/api/admin/applications' + q, { headers: { cookie } })).json();
+  const a = await page('');
+  expect(a.applications).toHaveLength(ADMIN_PAGE); expect(a.next_offset).toBe(ADMIN_PAGE);
+  const b = await page('?offset=' + a.next_offset);
+  expect(b.applications).toHaveLength(6); expect(b.next_offset).toBeNull();
+  expect(new Set([...a.applications, ...b.applications].map((x: any) => x.id)).size).toBe(ADMIN_PAGE + 6);
 });

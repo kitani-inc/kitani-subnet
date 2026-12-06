@@ -84,14 +84,21 @@
     list();
   }
   $('logout').onclick = async () => { await fetch('/api/admin/logout', { method: 'POST' }); location.reload(); };
-  $('filter').onchange = list;
+  $('filter').onchange = () => list();
 
-  async function list() {
-    const { applications } = await api('/api/admin/applications' + ($('filter').value ? '?status=' + $('filter').value : ''));
-    $('rows').innerHTML = applications.length ? applications.map(a => `<tr class="click" data-id="${a.id}" tabindex="0" aria-label="Open application from ${esc(a.legal_name)}"><td>${when(a.id_submitted_at || a.created_at)}</td>
+  let shown = [];
+  async function list(more) {
+    const q = new URLSearchParams();
+    if ($('filter').value) q.set('status', $('filter').value);
+    if (more === true) q.set('offset', String(shown.length));
+    const { applications: page, next_offset } = await api('/api/admin/applications?' + q);
+    const applications = shown = more === true ? shown.concat(page) : page;
+    $('rows').innerHTML = (applications.length ? applications.map(a => `<tr class="click" data-id="${a.id}" tabindex="0" aria-label="Open application from ${esc(a.legal_name)}"><td>${when(a.id_submitted_at || a.created_at)}</td>
       <td>${status(a.status)}</td><td><span class="text-ink">${esc(a.legal_name)}</span><div class="text-xs text-muted">${esc(a.email)}</div></td>
       <td class="font-mono text-xs">${esc(a.hotkey.slice(0, 8))}…${esc(a.hotkey.slice(-4))}</td><td>${esc(a.hosting_provider)}</td><td>${a.zdr_enabled ? '<span class="status ok">On</span>' : '–'}</td></tr>`).join('')
-      : '<tr><td colspan="6" class="muted">No applications with this status.</td></tr>';
+      : '<tr><td colspan="6" class="muted">No applications with this status.</td></tr>')
+      + (next_offset !== null && next_offset !== undefined ? '<tr><td colspan="6"><button type="button" id="more">Load more</button></td></tr>' : '');
+    if ($('more')) $('more').onclick = () => list(true);
     document.querySelectorAll('tr.click').forEach(tr => {
       tr.onclick = () => open(tr.dataset.id);
       tr.onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); open(tr.dataset.id); } };

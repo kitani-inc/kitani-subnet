@@ -7,6 +7,11 @@ import { Challenges, LoginLinks, Sessions, Vault, safeEqual, sha256hex, validHot
 export const AGREEMENT_VERSION = 'v2';
 const MAX_DOC_BYTES = 10 * 1024 * 1024;
 export const DOC_RETENTION_DAYS = 30;
+/** An application with ID submitted but never reviewed is withdrawn (and its documents purged) after this. */
+export const PENDING_RETENTION_DAYS = 60;
+/** Identity documents waiting for review, in total: past this, uploads wait until reviews catch up. */
+export const MAX_QUEUED_DOC_BYTES = 2 * 1024 ** 3;
+export const ADMIN_PAGE = 100;
 
 export interface Deps {
   sql: SQL;
@@ -21,6 +26,7 @@ export interface Deps {
   gateway: (path: string) => Promise<any>; // public gateway JSON (leaderboard)
   walletMiners?: (address: string) => Promise<{hotkey:string; uid:number}[]>;
   registered: (hotkey: string) => Promise<boolean | null>;
+  maxQueuedDocBytes?: number;
   now?: () => Date;
   publicDir: string;
 }
@@ -63,14 +69,19 @@ const sniff = (b: Uint8Array) =>
   : b[0] === 0x25 && b[1] === 0x50 && b[2] === 0x44 && b[3] === 0x46 ? 'application/pdf' : null;
 
 /** Small per-IP limiter for writes. */
-class Limiter {
+export class Limiter {
   private hits = new Map<string, number[]>();
-  constructor(private max: number, private windowMs: number) {}
+  constructor(private max: number, private windowMs: number, private now = Date.now) {}
   take(ip: string) {
-    const t = Date.now(), list = (this.hits.get(ip) ?? []).filter(x => x > t - this.windowMs);
+    const t = this.now(), list = (this.hits.get(ip) ?? []).filter(x => x > t - this.windowMs);
     if (list.length >= this.max) return false;
+    if (!this.hits.has(ip) && this.hits.size >= 10_000) {
+      // Expire idle addresses without discarding active limits. At capacity, reject new
+      // addresses rather than allowing address churn to reset everybody's history.
+      for (const [k, v] of this.hits) if (v[v.length - 1] <= t - this.windowMs) this.hits.delete(k);
+      if (this.hits.size >= 10_000) return false;
+    }
     list.push(t); this.hits.set(ip, list);
-    if (this.hits.size > 10_000) this.hits.clear();
     return true;
   }
 }
@@ -78,7 +89,8 @@ class Limiter {
 export function createApp(deps: Deps) {
   const now = deps.now ?? (() => new Date());
   const writes = new Limiter(30, 3600_000), admin = new Limiter(20, 600_000);
-  const ip = (r: Request) => (r.headers.get('x-forwarded-for') ?? '').split(',')[0].trim() || 'unknown';
+  // Behind our own Caddy: the last X-Forwarded-For hop is the one it added (earlier ones are client-supplied).
+  const ip = (r: Request) => (r.headers.get('x-forwarded-for') ?? '').split(',').map(h => h.trim()).filter(Boolean).at(-1) || 'unknown';
 
   const audit = (actor: string, action: string, appId: string | null, detail: string, r: Request) =>
     deps.sql`INSERT INTO provider_audit(actor,action,application_id,detail,ip) VALUES(${actor},${action},${appId},${detail},${ip(r)})`;
@@ -133,6 +145,10 @@ export function createApp(deps: Deps) {
     if (!validHotkey(hotkey)) throw bad('not a valid SS58 hotkey');
     if (!deps.challenges.check(hotkey, body?.message)) throw bad('the message to sign has expired or is wrong; get a new one');
     if (!(await verifyHotkeySignature(hotkey, body.message, String(body?.signature ?? '')))) throw bad('signature does not match this hotkey');
+    // Only miners on the subnet apply: a fresh key costs nothing, a registration costs TAO.
+    const registered = await deps.registered(hotkey).catch(() => null);
+    if (registered === null) throw new HttpError(503, 'the miner registry is unavailable; try again shortly');
+    if (!registered) throw bad('this hotkey is not registered on the subnet; register it, then apply');
     if (body?.accept !== true) throw bad('you must accept the agreement');
     if (body?.agreement_version !== AGREEMENT_VERSION) throw bad('the agreement changed; reload the page');
     const d = details(body);
@@ -170,7 +186,15 @@ export function createApp(deps: Deps) {
       if (!mime || (kind === 'selfie' && mime === 'application/pdf')) throw bad(`${kind} must be a JPEG or PNG${kind === 'selfie' ? '' : ' (or PDF)'}`);
       files.push({ kind, data, mime });
     }
+    const incoming = files.reduce((n, f) => n + f.data.length, 0), quota = deps.maxQueuedDocBytes ?? MAX_QUEUED_DOC_BYTES;
     await deps.sql.begin(async tx => {
+      // One upload at a time checks the queue, so parallel uploads cannot all fit under the quota.
+      await tx`SELECT pg_advisory_xact_lock(hashtext('provider_documents_queue'))`;
+      const [q] = await tx`SELECT COALESCE(SUM(d.bytes),0)::bigint AS bytes FROM provider_documents d
+        JOIN provider_applications a ON a.id=d.application_id WHERE a.status='pending_review' AND d.ciphertext IS NOT NULL`;
+      if (Number(q.bytes) + incoming > quota) throw new HttpError(503, 'the review queue is full; try again in a day or two');
+      const [still] = await tx`SELECT status FROM provider_applications WHERE id=${id} FOR UPDATE`;
+      if (still?.status !== 'awaiting_id') throw new HttpError(403, 'this upload link is not valid');
       for (const f of files) {
         const docId = randomUUID(), sealed = deps.vault.seal(f.data, `${id}|${f.kind}`);
         await tx`INSERT INTO provider_documents(id,application_id,kind,mime,bytes,sha256,iv,ciphertext)
@@ -215,8 +239,11 @@ export function createApp(deps: Deps) {
     return { ok: true };
   }
 
-  /** Delete document ciphertext 30 days after a decision. */
+  /** Delete document ciphertext 30 days after a decision; withdraw applications left unreviewed for 60 days. */
   async function purgeExpired() {
+    await deps.sql`UPDATE provider_applications SET status='withdrawn', upload_token_sha256=NULL,
+        review_note='withdrawn: not reviewed within ' || ${PENDING_RETENTION_DAYS}::text || ' days'
+      WHERE status='pending_review' AND id_submitted_at < now() - make_interval(days => ${PENDING_RETENTION_DAYS})`;
     const rows = await deps.sql`UPDATE provider_documents d SET ciphertext=NULL, iv=NULL, purged_at=now()
       FROM provider_applications a WHERE d.application_id=a.id AND d.ciphertext IS NOT NULL
         AND ((a.status IN ('approved','rejected') AND a.reviewed_at < now() - make_interval(days => ${DOC_RETENTION_DAYS}))
@@ -312,12 +339,15 @@ export function createApp(deps: Deps) {
       if (m === 'GET' && p === '/api/admin/me') return json({ email });
       if (m === 'GET' && p === '/api/admin/applications') {
         const status = url.searchParams.get('status');
+        const offset = Math.min(Math.max(Math.floor(Number(url.searchParams.get('offset') ?? 0)) || 0, 0), 1_000_000);
         const rows = await deps.sql`SELECT a.id, a.hotkey, a.status, a.legal_name, a.email, a.hosting_provider, a.models, a.created_at, a.id_submitted_at,
             a.reviewed_at, z.enabled AS zdr_enabled
           FROM provider_applications a LEFT JOIN subnet_zdr_providers z ON z.hotkey=a.hotkey
           WHERE ${status ? deps.sql`a.status=${status}` : deps.sql`a.status <> 'withdrawn'`}
-          ORDER BY CASE a.status WHEN 'pending_review' THEN 0 WHEN 'awaiting_id' THEN 1 ELSE 2 END, a.created_at DESC LIMIT 200`;
-        return json({ applications: rows });
+          ORDER BY CASE a.status WHEN 'pending_review' THEN 0 WHEN 'awaiting_id' THEN 1 ELSE 2 END, a.created_at DESC, a.id
+          LIMIT ${ADMIN_PAGE + 1} OFFSET ${offset}`;
+        const more = rows.length > ADMIN_PAGE;
+        return json({ applications: more ? rows.slice(0, ADMIN_PAGE) : rows, next_offset: more ? offset + ADMIN_PAGE : null });
       }
       const one = p.match(/^\/api\/admin\/applications\/([0-9a-f-]{36})(\/decision)?$/);
       if (one && m === 'GET' && !one[2]) {
