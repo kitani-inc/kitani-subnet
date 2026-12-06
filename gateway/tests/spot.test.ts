@@ -147,6 +147,24 @@ test('miners only ever get a reasoning_effort their vLLM accepts', () => {
   expect(minerEffort(['high'])).toBe('high');
 });
 
+test('Qwen4 customer requests and verifier replays use the pinned runtime effort levels', () => {
+  const cases: [unknown, string][] = [
+    ['medium', 'low'], ['minimal', 'low'], ['low', 'low'], ['HIGH', 'high'], ['xhigh', 'xhigh'],
+    ['max', 'xhigh'], ['none', 'off'], ['off', 'off'], [false, 'off'], [true, 'low'],
+  ];
+  for (const model of ['qwen/qwen4-35b-a3b', 'qwen/qwen4-35b-a3b-uncensored', 'qwen/qwen4-35b-a3b-abliterated']) {
+    for (const [effort, expected] of cases) {
+      const upstream = minerRequest({ model, reasoning_effort: effort }, 16);
+      expect(upstream).toHaveProperty('reasoning_effort', expected);
+      expect(minerRequest(greedy(upstream), 16)).toHaveProperty('reasoning_effort', expected);
+    }
+    for (const effort of [undefined, null, 'turbo', 'constructor']) {
+      expect(minerRequest({ model, reasoning_effort: effort }, 16)).not.toHaveProperty('reasoning_effort');
+    }
+  }
+  expect(minerEffort('medium', 'qwen/qwen3.8-27b-uncensored')).toBe('medium');
+});
+
 test('an unavailable or truncated known-answer response records neither a gate nor credit', async () => {
   for (const response of [null, [], asChunks(gen('real', 2))]) {
     const hub = fakeHub({ V1: null }, ['V1']);
