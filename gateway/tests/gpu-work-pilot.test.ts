@@ -11,13 +11,13 @@ function rig() {
   const pilot = new GpuWorkPilot('m', r => reports.push(r));
   const hub = new Hub({gpuWorkPilot: pilot, attestor: null, fingerprints: new Map(), attestationTtlMs: 1000,
     isRegistered: () => true, events: {check() {}}});
-  function session(hotkey: string, opts = true, active = 0) {
+  function session(hotkey: string, opts = true, active = 0, version = '0.2.5') {
     const frames: Record<string, any>[] = [];
     const socket = {send(data: string) {frames.push(JSON.parse(data));}, close() {}};
     hub.open(socket);
     const s = hub['sessions'].get(socket)!;
     s.hello = {type:'hello', hotkey, session_key:'', models:[{id:'m',max_concurrency:4}], tier:'open',
-      signature:'', version:'test', gpu_work_v1: opts};
+      signature:'', version, gpu_work_v1: opts};
     s.tier = 'open';
     s.state = 'serving';
     s.models.set('m', {max:4,active,verified:true});
@@ -29,7 +29,8 @@ function rig() {
 
 test('pilot starts capable sessions together, records coverage and drops the comparison when a peer disconnects', () => {
   const {hub, reports, session} = rig();
-  const a = session('a'), b = session('b'), old = session('old', false);
+  const a = session('a'), b = session('b'), old = session('old', true, 0, '0.2.4');
+  session('connector-only', false);
   hub.sampleGpuWork();
   hub.sampleGpuWork();
   expect(a.frames.map(f => f.type)).toEqual(['challenge', 'gpu_work_challenge']);
@@ -38,7 +39,7 @@ test('pilot starts capable sessions together, records coverage and drops the com
   hub.close(b.socket);
   expect(a.frames.at(-1)).toMatchObject({type:'gpu_work_cancel', nonce:a.frames[1].nonce});
   expect(reports).toHaveLength(1);
-  expect(reports[0]).toMatchObject({eligible:3, tested:2, reason:'serving_or_session_changed', status:'inconclusive'});
+  expect(reports[0]).toMatchObject({eligible:3, target_version:'0.2.5', missing_native_capability:1, tested:2, reason:'serving_or_session_changed', status:'inconclusive'});
   expect(reports[0].samples.every(s => s.share_of_tested_work === null && s.products === null)).toBe(true);
 });
 
@@ -84,6 +85,7 @@ test('a real customer dispatch interrupts the trial before issuing work to the m
 
 test('inference comparisons reserve a serving slot and use the priority marker only on capable clients', async () => {
   const {hub,session} = rig();
+  session('pre-pilot', true, 0, '0.2.4');
   const modern = session('modern'), legacy = session('legacy', false);
   hub['sessions'].get(modern.socket)!.hello!.serving_probe_v1 = true;
   const privateMiner = session('private');
@@ -94,6 +96,7 @@ test('inference comparisons reserve a serving slot and use the priority marker o
   hub['sessions'].get(single.socket)!.models.get('m')!.max = 1;
   expect(hub.idleCapacityRoutes('m').sort()).toEqual(['legacy','modern']);
   const signal = new AbortController().signal;
+  expect(() => hub.serveCapacityProbe('pre-pilot', {model:'m'}, signal)).toThrow('miner_unavailable');
   for (const [key, peer] of [['modern',modern],['legacy',legacy]] as const) {
     const stream = hub.serveCapacityProbe(key, {model:'m'}, signal), first = stream.next();
     const frame = peer.frames.at(-1)!;

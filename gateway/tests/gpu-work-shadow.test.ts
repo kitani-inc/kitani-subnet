@@ -20,7 +20,7 @@ function round(participants: Participant[], stopReason?: string): GpuRoundReport
   const summary = summarizeGpuWork(participants.map(([hotkey, products, status]) => ({
     hotkey, result: { nonce: 'a'.repeat(64), products, status: status ?? 'verified', batch: GPU_WORK_BATCH, elapsedMs: 3000 },
   })), stopReason);
-  return { event: 'gpu_work_round', round: 'test', model: 'test/model', observed_at: new Date(now).toISOString(),
+  return { event: 'gpu_work_round', target_version:'0.2.5', missing_native_capability:3, round: 'test', model: 'test/model', observed_at: new Date(now).toISOString(),
     components_per_product: GPU_WORK_BATCH, work_window_ms: 3000, eligible: 18, capable: 15, idle_capable: 12,
     tested: participants.length, status: summary.reason === 'completed' ? 'measured' : 'inconclusive', ...summary };
 }

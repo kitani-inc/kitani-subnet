@@ -1,5 +1,5 @@
 import { randomBytes, randomInt } from 'node:crypto';
-import { configureGpuWork, GpuWorkPilot } from './gpu-work-pilot';
+import { CAPACITY_PILOT_VERSION, configureGpuWork, GpuWorkPilot } from './gpu-work-pilot';
 import { gpuShadowReporter } from './gpu-work-shadow';
 import { PairChecks, sampleInferencePair } from './pair-checks';
 import { compareCapacity } from './capacity-canary';
@@ -181,7 +181,7 @@ if (probeKeys.length || automaticPairs) {
     }
     const slotFor = (key: string) => {
       const state = hub.supportState(key);
-      return state?.serving && !state.draining ? state.models.find(m => m.id === model) : undefined;
+      return state?.version === CAPACITY_PILOT_VERSION && state.serving && !state.draining ? state.models.find(m => m.id === model) : undefined;
     };
     const sampled = pair?.mode === 'sampled_inference_pair';
     const customerStarts = (key: string) => sampled ? hub.supportState(key)?.models.reduce((n,m) => n + m.customerStarts, 0)
@@ -209,6 +209,7 @@ if (probeKeys.length || automaticPairs) {
         let first: number | null = null, last = 0, firstChunk = '', text = '', finished = false;
         try {
           const body = {model, stream: true, messages: [{role:'user',content:padding+'Reply with exactly this string: '+phrase}], max_tokens:pair ? 192 : 96};
+          if (!slotFor(hotkey)) throw new Error('capacity_session_changed');
           const stream = pair ? hub.serveCapacityProbe(hotkey, body, AbortSignal.timeout(20_000))
             : hub.serve(hotkey, body, AbortSignal.timeout(12_000));
           for await (const chunk of stream) {
@@ -231,7 +232,7 @@ if (probeKeys.length || automaticPairs) {
           first_content_ms:first, elapsed_ms:performance.now()-start};
       }, randomInt(2) === 0, performance.now.bind(performance), targets);
       if (!uncontended()) { comparison.ratio=null; comparison.retained_rates=null; comparison.status='interrupted'; }
-      console.info(JSON.stringify({event:'capacity_canary', model, targets, ...comparison, mode:pair?.mode ?? 'volunteer',
+      console.info(JSON.stringify({event:'capacity_canary', target_version:CAPACITY_PILOT_VERSION, model, targets, ...comparison, mode:pair?.mode ?? 'volunteer',
         ...(pair ? {pair:pair.keys, selection_reason:pair.reason} : {}),
         ...(pair?.mode === 'automatic_pair' ? {outcome:pairChecks.record(pair,comparison.ratio,comparison.retained_rates)} : {}),
         ...(pair?.mode === 'sampled_inference_pair' ? {outcome:comparison.status, scope:'selected_routes_this_gateway_model',

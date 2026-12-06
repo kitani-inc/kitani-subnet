@@ -71,7 +71,20 @@ The gateway can run a synchronized synthetic work trial on capable, admitted ope
 
 **Emission comparison.** Completed CUDA rounds include `capacity_only_shadow_weight`, the fraction of this gateway's measured batch rate within the tested model and round. Where the latest closed, signed epoch includes every tested hotkey, the report includes `signed_epoch_comparison`. It normalizes those miners' actual all-model epoch weights over the same cohort and shows the difference for each miner. Missing historical coverage, missing native support, an unavailable check or an inconclusive round leaves the relevant comparison unavailable. No capacity observation, software version or missed GPU challenge writes a penalty or changes signed epoch weights.
 
-**Inference comparisons during migration.** With automatic pair checks and GPU observation enabled, the gateway also samples two idle open-tier routes on the target model independent of network address or owner. These probes exercise the existing inference protocol and can run on older miners. A sampled route keeps at least one customer slot. Connectors that authenticate the `serving_probe_v1` capability can preempt diagnostic requests for customers. The private `capacity_canary` event distinguishes sampled inference comparisons from repeated checks of a nominated pair. Synthetic calls earn no credit. A slowdown alone does not identify a shared device.
+**Inference comparisons during migration.** With automatic pair checks and GPU observation enabled, the gateway also samples two idle open-tier routes on the target model independent of network address or owner. The capacity pilot targets sessions reporting exactly v0.2.5, including connector-only installs for inference comparisons. Older and unknown versions continue ordinary serving and integrity checks. GPU round logs include target_version and missing_native_capability for the configured model. Inspect samples[].status for invalid proofs, timeouts and unavailable responses. A measurement_ceiling or interrupted round is inconclusive. Review repeated pair observations privately before drawing conclusions about contention. Version is self-reported and cannot establish hardware identity. A sampled route keeps at least one customer slot. Connectors that authenticate the `serving_probe_v1` capability can preempt diagnostic requests for customers. The private `capacity_canary` event distinguishes sampled inference comparisons from repeated checks of a nominated pair. Synthetic calls earn no credit. A slowdown alone does not identify a shared device.
+
+**Private operator report.** Run this on the gateway host after deploying the v0.2.5 cohort filter. It reads the last six hours of observer events. Each GPU round reports coverage and per-hotkey outcomes. Repeated contention goes to review. A missing capability, timeout or invalid sample by itself does not establish shared hardware.
+
+```sh
+docker logs --since 6h kitani-subnet-gateway-1 2>&1 |
+  jq -Rc 'fromjson? | select(.target_version == "0.2.5") |
+    if .event == "gpu_work_round" then
+      {observed_at, model, eligible, missing_native_capability, tested, reason,
+       issues: [.samples[] | select(.status != "verified") | {hotkey, status}]}
+    elif .event == "capacity_canary" and .outcome == "capacity_review" then
+      {model, pair, outcome, retained_rates}
+    else empty end'
+```
 
 **Reproducing the hardware comparison.** Run `bun gateway/tools/capacity-trial.ts` from the subnet repository on an idle two-GPU host with the updated miner installed in the active Python environment. The driver exercises separate worker processes, assigns each its CUDA devices and validates the commitments with the gateway verifier. It emits JSON for each three-second work window. Each placement runs three times with a cooldown. The GPU UUIDs are used locally to verify the lab setup. The scoring input is completed work during each window.
 

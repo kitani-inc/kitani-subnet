@@ -3,6 +3,8 @@ import { GpuWorkVerifier, GPU_WORK_MAX_PEERS, GPU_WORK_MAX_PRODUCTS, GPU_WORK_BA
 import type { Socket } from './hub';
 import type { GpuEpochComparison } from './gpu-work-shadow';
 
+export const CAPACITY_PILOT_VERSION = '0.2.5';
+
 export interface GpuCandidate { hotkey: string; socket: Socket; supportsWork: boolean; idle: boolean; declaredDevices?: number }
 
 interface Member {
@@ -13,7 +15,7 @@ interface Member {
 }
 
 export interface GpuRoundReport {
-  event: 'gpu_work_round'; round: string; model: string; observed_at: string; components_per_product: number; work_window_ms: number;
+  event: 'gpu_work_round'; target_version: string; missing_native_capability: number; round: string; model: string; observed_at: string; components_per_product: number; work_window_ms: number;
   status: 'measured' | 'inconclusive'; reason: string; eligible: number; capable: number; idle_capable: number; tested: number;
   capacity_only_shadow?: {scope: 'tested_hotkeys_this_gateway_model_round'; unit: 'fraction'; denominator_verified_batches_per_s: number};
   signed_epoch_comparison?: GpuEpochComparison;
@@ -127,7 +129,7 @@ export class GpuWorkPilot {
     this.active = undefined;
     const {reason, samples, capacity_only_shadow} = summarizeGpuWork([...round.members.values()],
       skipped ?? (round.interrupted ? 'serving_or_session_changed' : undefined));
-    this.report({event:'gpu_work_round', model:this.model, round:round.id, observed_at:new Date(this.now()).toISOString(),
+    this.report({event:'gpu_work_round', target_version:CAPACITY_PILOT_VERSION, missing_native_capability:round.eligible-round.capable, model:this.model, round:round.id, observed_at:new Date(this.now()).toISOString(),
       components_per_product:GPU_WORK_BATCH, work_window_ms:GPU_WORK_MS,
       status:reason === 'completed' ? 'measured' : 'inconclusive', reason, eligible:round.eligible, capable:round.capable,
       idle_capable:round.idle, tested:samples.length, samples, ...(capacity_only_shadow && {capacity_only_shadow})});

@@ -1,4 +1,4 @@
-import type { GpuWorkPilot } from './gpu-work-pilot';
+import { CAPACITY_PILOT_VERSION, type GpuWorkPilot } from './gpu-work-pilot';
 import { candidatePairs } from './pair-checks';
 import { RouteHealth, generatedDelta, decodeRate, median } from './route-health';
 import type { OpenDevicePilot } from './open-device-pilot';
@@ -473,7 +473,7 @@ export class Hub {
   supportState(hotkey: string) {
     const s=this.byHotkey.get(hotkey);
     if (!s) return null;
-    return {serving:s.state==='serving',draining:!!s.draining,tier:s.tier,tee:this.teeVerified(hotkey),
+    return {version:s.hello?.version,serving:s.state==='serving',draining:!!s.draining,tier:s.tier,tee:this.teeVerified(hotkey),
       supportsGpuWork:s.hello?.gpu_work_v1 === true, supportsServingProbe:s.hello?.serving_probe_v1 === true,
       models:[...s.models].map(([id,m])=>({id,verified:m.verified,holding:!!m.holding,max:m.max,active:m.active,customerStarts:m.customerStarts??0,recent_dispatch:this.routeHealth.summary(hotkey+"|"+id),normalized_ttft_ms:this.ttftOf(hotkey,id)??null}))};
   }
@@ -482,7 +482,7 @@ export class Hub {
     const pilot = this.o.gpuWorkPilot;
     if (!pilot) return;
     const candidates = [...this.byHotkey.values()].filter(s => s.tier === 'open' && s.state === 'serving' &&
-      !s.draining && s.models.get(pilot.model)?.verified).map(s => ({
+      !s.draining && s.hello?.version === CAPACITY_PILOT_VERSION && s.models.get(pilot.model)?.verified).map(s => ({
         hotkey: s.hello!.hotkey, socket: s.socket, supportsWork: s.hello!.gpu_work_v1 === true, declaredDevices: s.hello!.gpu_work_devices,
         idle: [...s.models.values()].every(slot => !slot.holding && !slot.active),
       }));
@@ -495,7 +495,7 @@ export class Hub {
       if (s.tier !== 'open' || s.state !== 'serving' || s.draining || !s.hello || !s.ip) continue;
       for (const [model,m] of s.models) {
         if (m.verified) slots.push({peer:s.ip, model, hotkey:s.hello.hotkey,
-          ready:!m.holding && m.active === 0 && m.max >= 3});
+          ready:s.hello.version === CAPACITY_PILOT_VERSION && !m.holding && m.active === 0 && m.max >= 3});
       }
     }
     return candidatePairs(slots);
@@ -506,7 +506,7 @@ export class Hub {
     for (const [key, session] of this.byHotkey) {
       const slot = session.models.get(model);
       if (session.state === 'serving' && session.tier === 'open' && !session.draining &&
-          slot?.verified && slot.max >= 2 && [...session.models.values()].every(m => !m.holding && !m.active)) keys.push(key);
+          session.hello?.version === CAPACITY_PILOT_VERSION && slot?.verified && slot.max >= 2 && [...session.models.values()].every(m => !m.holding && !m.active)) keys.push(key);
     }
     return keys;
   }
@@ -560,7 +560,7 @@ export class Hub {
 
   serveCapacityProbe(hotkey: string, body: Frame, signal: AbortSignal) {
     const session = this.byHotkey.get(hotkey);
-    if (session?.state !== 'serving' || session.tier !== 'open' || !session.models.get(body.model)?.verified)
+    if (session?.state !== 'serving' || session.hello?.version !== CAPACITY_PILOT_VERSION || session.tier !== 'open' || !session.models.get(body.model)?.verified)
       throw new Error('miner_unavailable');
     return this.run(session, body, signal, undefined, true);
   }

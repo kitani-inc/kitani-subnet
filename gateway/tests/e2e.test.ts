@@ -71,12 +71,12 @@ const chat = (body: object, key = INTERNAL, tier?: string, job = 'job_' + ++jobS
 const settle = (job: string, usd: number) => sql`INSERT INTO jobs(id,status,charged_cost_usd) VALUES(${job},'completed',${usd})`;
 const msg = { model: MODEL, messages: [{ role: 'user', content: 'hello there' }], max_tokens: 6 };
 
-test('a sampled inference comparison measures two legacy routes across addresses without credit or integrity checks', async () => {
+test('a sampled inference comparison measures two v0.2.5 connector-only routes across addresses without credit or integrity checks', async () => {
   const registration = hub['o'].isRegistered;
   try {
     hub['o'].isRegistered = h => ({owner:'owner-' + h});
-    const a = await join_({seed:'qwen-real',tier:'open', slots:2});
-    const b = await join_({seed:'qwen-real',tier:'open', slots:2});
+    const a = await join_({seed:'qwen-real',tier:'open', slots:2, version:'0.2.5'});
+    const b = await join_({seed:'qwen-real',tier:'open', slots:2, version:'0.2.5'});
     hub['byHotkey'].get(a.m.hotkey)!.ip = '192.0.2.1';
     hub['byHotkey'].get(b.m.hotkey)!.ip = '192.0.2.2';
     expect(hub.ownerOf(a.m.hotkey)).not.toBe(hub.ownerOf(b.m.hotkey));
@@ -116,12 +116,12 @@ test('an unavailable GPU benchmark on a signed WebSocket preserves admission, tr
   const completed = new Promise<GpuRoundReport>(resolve => { notify = resolve; });
   hub['o'].gpuWorkPilot = new GpuWorkPilot(MODEL, notify);
   try {
-    const {m,verdict} = await join_({...honest, tier:'open', gpuWorkDevices:2});
+    const {m,verdict} = await join_({...honest, tier:'open', version:'0.2.5', gpuWorkDevices:2});
     expect(verdict.type).toBe('admit');
     const old = await join_({...honest, tier:'open'});
     expect(old.verdict.type).toBe('admit');
     hub.sampleGpuWork();
-    expect(await completed).toMatchObject({status:'inconclusive',eligible:2,tested:1,
+    expect(await completed).toMatchObject({status:'inconclusive',eligible:1,tested:1,
       samples:[{hotkey:m.hotkey, declared_cuda_devices:2, status:'unavailable', share_of_tested_work:null}]});
     expect(old.m.events.some((frame: {type: string}) => frame.type === 'gpu_work_challenge')).toBe(false);
     const paid = await chat(msg, INTERNAL, 'open', 'gpu-shadow-test');
