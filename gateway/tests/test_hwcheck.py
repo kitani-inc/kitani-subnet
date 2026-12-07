@@ -76,6 +76,21 @@ class Zdr(unittest.TestCase):
             write(root, "proc/mounts", "proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0\n")
             self.assertEqual(self.codes(self.scan(root, gpu_pids={100})), [])
 
+    def test_vllm_engine_process_titles_are_inference_and_still_scanned(self):
+        with tempfile.TemporaryDirectory() as root:
+            # vLLM's GPU-owning child uses a process title instead of the Python launch command.
+            proc(root, 376722, "VLLM::EngineCor", "VLLM::EngineCore", environ=["PATH=/usr/bin"])
+            self.assertEqual(self.codes(self.scan(root, gpu_pids={376722})), [])
+            self.assertTrue(hw.is_inference(hw.processes(root)[0]))
+            for title in ["VLLM::EngineCore_DP0", "VLLM::EngineCore_DP12"]:
+                self.assertTrue(hw.is_inference({"cmdline": title}))
+            for title in ["VLLM::EngineCoreOther", "VLLM::EngineCore_DP", "fake VLLM::EngineCore", "VLLM::EngineCore --other"]:
+                self.assertFalse(hw.is_inference({"cmdline": title}))
+            proc(root, 376722, "VLLM::EngineCor", "VLLM::EngineCore", tracer=300,
+                 environ=["VLLM_LOGGING_LEVEL=DEBUG"])
+            self.assertEqual(self.codes(self.scan(root, gpu_pids={376722})),
+                             ["inference_traced", "request_logging_env"])
+
     def test_each_kind_of_snooping_is_reported(self):
         with tempfile.TemporaryDirectory() as root:
             proc(root, 100, "python3", "python3 -m vllm.entrypoints.openai.api_server --enable-log-requests", tracer=300,

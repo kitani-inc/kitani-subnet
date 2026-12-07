@@ -162,7 +162,7 @@ It then reads one line naming the output entries to return, answers it, frees GP
 Source: [`gateway/hwcheck/kitani_hwcheck.py`](../gateway/hwcheck/kitani_hwcheck.py), built by
 `gateway/src/hardware.ts` (`remoteCommand`). The current hash is printed by `kitani-miner-hardware info`
 and `GET /v1/subnet/hardware/checker`. At this commit it is
-`f4b748fcf52c979fd8755f5e90871e2224779941dfe7602f3418287049a0d2f6`.
+`d5a51f4598b9412ab878a0f7b9b27a2f81aed670673047a411d44a35493cbf37`.
 
 ## Effect on rewards
 
@@ -233,3 +233,9 @@ Before enforcement:
 2. Review shadow false positives and calibrate with inference servers loaded and idle.
 3. Publish a future required epoch with enough notice for miners to register. Enabling `active`
    and setting that epoch is a separate rollout decision; no enforcement date is set here.
+
+The live GH200 Qwen miner completed signed registration and its automatic SSH check on December 7.
+Identity and matrix verification passed (2.1816 TFLOP/s, 95.6 GiB). The initial checker mislabeled
+`VLLM::EngineCore` as foreign; exact vLLM engine process titles are now recognized. The host's
+Cloudflared proxy and additional listening services remain ZDR findings pending policy review.
+This is not a fully passing ZDR check, and enforcement remains disabled.
