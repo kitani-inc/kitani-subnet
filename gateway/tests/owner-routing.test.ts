@@ -36,30 +36,34 @@ function setup(tier: Tier = 'open') {
   return { hub, add, sample };
 }
 
-test('ten open hotkeys retain one owner share of new requests across ordinary and unexplored fastest picks', () => {
+test('without a capacity profile, eight open hotkeys get identical picks under one or eight coldkeys', () => {
   for (const fastest of [false, true]) {
-    for (const n of [1, 10]) {
+    function replay(sharedOwner: boolean) {
       const { add, sample } = setup();
-      for (let i = 0; i < n; i++) add('miner' + i, 'owner');
-      add('peer', 'separate-owner');
-      const picks = sample(5000, fastest);
-      expect(picks.size).toBe(n + 1);
-      expect(picks.get('peer')! / 5000).toBeGreaterThan(0.47);
-      expect(picks.get('peer')! / 5000).toBeLessThan(0.53);
+      for (let i = 0; i < 8; i++) add('miner' + i, sharedOwner ? 'owner' : 'owner' + i);
+      add('peer-a', 'another-owner');
+      add('peer-b', 'another-owner');
+      return sample(10_000, fastest);
     }
+    const picks = replay(true);
+    expect(picks).toEqual(replay(false));
+    expect(picks.size).toBe(10);
+    for (const count of picks.values()) expect(count / 10_000).toBeCloseTo(0.1, 1);
+    const peerShare = (picks.get('peer-a')! + picks.get('peer-b')!) / 10_000;
+    expect(peerShare).toBeGreaterThan(0.18);
+    expect(peerShare).toBeLessThan(0.22);
   }
 });
 
-test('owner allocation follows strongest available key and distributes work according to its available slots', () => {
+test('free slots count independently for each eligible hotkey before a profile qualifies', () => {
   const { add, sample } = setup();
   add('large', 'a', 4);
   add('small', 'a', 1);
   add('peer', 'b', 4);
-  const picks = sample(5000);
-  expect(picks.get('peer')! / 5000).toBeGreaterThan(0.47);
-  expect(picks.get('peer')! / 5000).toBeLessThan(0.53);
-  expect(picks.get('large')! / picks.get('small')!).toBeGreaterThan(3.3);
-  expect(picks.get('large')! / picks.get('small')!).toBeLessThan(4.8);
+  const picks = sample(10_000);
+  expect(picks.get('peer')! / 10_000).toBeCloseTo(0.43, 1);
+  expect(picks.get('large')! / 10_000).toBeCloseTo(0.43, 1);
+  expect(picks.get('small')! / 10_000).toBeCloseTo(0.13, 1);
 });
 
 test('one owner may fill all its eligible slots; degradation and explicit filters still apply per key', () => {

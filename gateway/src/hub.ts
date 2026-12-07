@@ -401,10 +401,6 @@ export class Hub {
     return [...out].sort();
   }
 
-  /** Pick a verified miner among the tiers the customer allows, at random in proportion to its free
-   *  capacity, so every admitted miner gets traffic and a bigger one gets more. Every miner with a free
-   *  slot is guaranteed MIN_SHARE of the model's picks, so one large declared capacity cannot starve
-   *  single-GPU miners; the rest is split by free capacity. */
   /** Conversation key -> the miner that served it last, so follow-ups hit that miner's prefix cache. */
   private affinity = new Map<string, { hotkey: string; at: number }>();
 
@@ -476,41 +472,24 @@ export class Hub {
         }
       }
     }
-    // The ordinary pick (including exploration) allocates by registered owner for open
-    // hardware. Ten replicas of one endpoint must not buy ten minimum shares.
-    const groups = new Map<string, [string, number][]>();
+    // No matched capacity profile. Draw directly from eligible hotkeys using free slots
+    // and recent service time. Wallet ownership plays no part in customer routing.
+    const reference = median(free.flatMap(([hotkey]) => {
+      const cost = costs.get(hotkey);
+      return cost === undefined ? [] : [cost];
+    }));
+    let total = 0;
     for (const slot of free) {
-      const session = this.byHotkey.get(slot[0])!;
-      const group = session.tier === 'open' && session.owner ? 'owner/' + session.owner : 'key/' + slot[0];
-      const members = groups.get(group);
-      if (members) members.push(slot);
-      else groups.set(group, [slot]);
-    }
-    const pools = [...groups.values()];
-    const groupCosts = pools.map(members => median(members.flatMap(([h]) => costs.has(h) ? [costs.get(h)!] : [])));
-    const reference = median(groupCosts.filter((c): c is number => c !== null));
-    if (reference !== null) for (const slot of free) {
       const cost = costs.get(slot[0]);
-      if (cost) slot[1] *= Math.max(0.5, Math.min(2, reference / cost));
+      if (reference !== null && cost) slot[1] *= Math.max(0.5, Math.min(2, reference / cost));
+      total += slot[1];
     }
-    const weights = pools.map(members => Math.max(...members.map(([, weight]) => weight)));
-    const total = weights.reduce((a, b) => a + b, 0);
-    const floor = Math.min(MIN_SHARE, 0.2 / pools.length);
-    let chosen: string | null = null;
-    for (const [i, members] of pools.entries()) {
-      r -= floor + (1 - floor * pools.length) * weights[i] / total;
-      if (r >= 0 && i < pools.length - 1) continue;
-      chosen = members[0][0];
-      if (members.length > 1) {
-        let draw = (this.o.random ?? Math.random)() * members.reduce((n, [, weight]) => n + weight, 0);
-        for (const [hotkey, weight] of members) {
-          chosen = hotkey;
-          if ((draw -= weight) < 0) break;
-        }
-      }
-      break;
+    const floor = Math.min(MIN_SHARE, 0.2 / free.length);
+    for (const [i, [hotkey, weight]] of free.entries()) {
+      r -= floor + (1 - floor * free.length) * weight / total;
+      if (r < 0 || i === free.length - 1) return key ? this.remember(key, hotkey) : hotkey;
     }
-    return key && chosen ? this.remember(key, chosen) : chosen;
+    return null;
   }
 
   private remember(key: string, hotkey: string) {
