@@ -419,6 +419,8 @@ export class Hub {
     for (const s of this.byHotkey.values()) {
       const m = s.models.get(model);
       if (s.state !== 'serving' || s.draining || !m?.verified || m.holding || !tiers.has(s.tier) || exclude?.has(s.hello!.hotkey) || (allowed && !allowed.has(s.hello!.hotkey))) continue;
+      // A ban added after the miner connected applies at once, before the refresh disconnects it.
+      if (isBlockedMiner(s.hello!.hotkey, s.owner)) continue;
       if (m.max > m.active) {
         const quality = this.routeHealth.summary(s.hello!.hotkey + '|' + model);
         if (quality.service_ms !== null) costs.set(s.hello!.hotkey, quality.service_ms);
@@ -572,6 +574,19 @@ export class Hub {
   tierOf(hotkey: string): Tier | undefined { return this.byHotkey.get(hotkey)?.tier; }
 
   sessionOwner(hotkey: string) { return this.byHotkey.get(hotkey)?.owner; }
+  /** Connected hotkeys tied to any of `wallets`, by the hotkey itself or by its registered coldkey. */
+  linkedHotkeys(wallets: ReadonlySet<string>): Set<string> {
+    const out = new Set<string>();
+    if (!wallets.size) return out;
+    for (const s of this.byHotkey.values())
+      if (s.hello && (wallets.has(s.hello.hotkey) || (s.owner !== undefined && wallets.has(s.owner)))) out.add(s.hello.hotkey);
+    return out;
+  }
+  /** Disconnect sessions banned since they connected; they are refused again on reconnect. */
+  enforceBans() {
+    for (const s of [...this.sessions.values()])
+      if (s.hello && isBlockedMiner(s.hello.hotkey, s.owner)) this.deny(s.socket, 'miner_blocked');
+  }
   ownerOf(hotkey: string) { return this.sessionOwner(hotkey) ?? hotkey; }
 
   /** Other serving miners that could re-run a request for `model`: never the miner itself or anyone
