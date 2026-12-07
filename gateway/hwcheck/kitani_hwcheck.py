@@ -286,13 +286,14 @@ MINER_ENTRY_SHA256 = "a0ebca60c580731bb32445ae515b04a7255826d26483fcab06727c7d43
 
 def is_miner(p: dict, procs: list[dict]) -> bool:
     argv = p.get("argv", [])
+    code_index = 3 if len(argv) > 2 and argv[1:3] == ["-u", "-c"] else 2
     parent = next((q for q in procs if q["pid"] == p.get("ppid")), None)
     parent_argv = parent.get("argv", []) if parent else []
     parent_entry = bool(parent and (tool_name(parent) == "kitani-miner" or
         (len(parent_argv) >= 2 and re.fullmatch(r"python(?:3(?:[.][0-9]+)?)?", os.path.basename(parent_argv[0]))
          and os.path.basename(parent_argv[1]) == "kitani-miner")))
-    return bool(len(argv) >= 4 and re.fullmatch(r"python(?:3(?:[.][0-9]+)?)?", os.path.basename(argv[0]))
-                and argv[1] == "-c" and hashlib.sha256(argv[2].encode()).hexdigest() == MINER_ENTRY_SHA256
+    return bool(len(argv) > code_index + 1 and re.fullmatch(r"python(?:3(?:[.][0-9]+)?)?", os.path.basename(argv[0]))
+                and argv[code_index - 1] == "-c" and hashlib.sha256(argv[code_index].encode()).hexdigest() == MINER_ENTRY_SHA256
                 and parent_entry and parent.get("uid") == p.get("uid"))
 
 

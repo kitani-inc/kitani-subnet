@@ -165,6 +165,8 @@ class Zdr(unittest.TestCase):
         python_parent = dict(parent, cmdline="/usr/bin/python /opt/bin/kitani-miner --wallet example",
                              argv=["/usr/bin/python", "/opt/bin/kitani-miner", "--wallet", "example"])
         self.assertTrue(hw.is_miner(child, [python_parent, child]))
+        unbuffered = dict(child, argv=["python", "-u", "-c", entry, ""])
+        self.assertTrue(hw.is_miner(unbuffered, [python_parent, unbuffered]))
         self.assertFalse(hw.is_miner(child, [dict(python_parent, argv=["python", "other.py", "kitani-miner"]), child]))
         for changed in [dict(child, argv=["python", "-c", entry + "print(1)", ""]),
                         dict(child, uid=2000), dict(child, ppid=99),
