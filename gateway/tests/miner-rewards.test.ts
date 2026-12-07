@@ -372,3 +372,47 @@ test('paid roster settlement preserves old payouts while unfilled, then pays ass
   await sql`DELETE FROM subnet_paid_rosters WHERE epoch=${epoch+1}`;
   await expect(rewardSettlement(sql,epoch+1,ms,'burn',stats,false,new Map(),{from:epoch,checks},[],undefined,epoch)).rejects.toThrow('paid_roster_unavailable');
 });
+
+test('identity reserve goes only to fully eligible capacity and never lifts the usage cap',()=>{
+  const inputs=[{hotkey:'yes',capacity:10,cash:1000000n,debit:0n},{hotkey:'no',capacity:90,cash:10000000n,debit:0n}];
+  const identity=new Map([['yes',{eligible:10,total:10}],['no',{eligible:0,total:10}]]);
+  const old=allocateRewards(100000000n,inputs,'burn',new Map(),100,identity);
+  const fixed=allocateRewards(100000000n,inputs,'burn',new Map(),100,identity,true);
+  expect(old.identityWithheld).toBe(67500000n);expect(fixed.identityRedistributed).toBe(67500000n);
+  expect(fixed.accounts.find(a=>a.hotkey==='yes')!.base).toBe(75000000n);
+  expect(fixed.accounts.find(a=>a.hotkey==='no')!.base).toBe(0n);
+  expect(fixed.accounts.map(a=>a.usage)).toEqual(old.accounts.map(a=>a.usage));
+  expect(fixed.burned).toBe(old.burned-fixed.identityRedistributed);
+  expect(fixed.weights.reduce((n,w)=>n+w.weight,0)).toBeCloseTo(1,12);
+});
+test('redistribution preserves unearned capacity, partial identity, version penalties and debt',()=>{
+  const inputs=[{hotkey:'yes',capacity:10,cash:0n,debit:1000000n},{hotkey:'partial',capacity:10,cash:0n,debit:0n},
+    {hotkey:'no',capacity:80,cash:0n,debit:0n}];
+  const identity=new Map([['yes',{eligible:10,total:10}],['partial',{eligible:5,total:10}],['no',{eligible:0,total:10}]]);
+  const versions=new Map([['yes',{current:0,outdated:10,unknown:0}]]);
+  const fixed=allocateRewards(100000000n,inputs,'burn',versions,200,identity,true);
+  expect(fixed.identityRedistributed).toBe(31875000n);
+  expect(fixed.accounts.find(a=>a.hotkey==='partial')!.base).toBe(1875000n);
+  expect(fixed.accounts.find(a=>a.hotkey==='yes')!.base).toBe(17812500n);
+  expect(fixed.accounts.find(a=>a.hotkey==='yes')!.recovered).toBe(1000000n);
+  expect(fixed.withheld).toBe(17812500n);
+  const none=allocateRewards(100000000n,[inputs[2]],'burn',new Map(),100,identity,true);
+  expect(none.identityRedistributed).toBe(0n);expect(none.burned).toBe(100000000n);
+  expect(()=>allocateRewards(100n,inputs,'burn',new Map(),100,new Map([['yes',{eligible:1,total:0}]]),true)).toThrow();
+});
+
+test('identity reallocation starts at an explicit unsigned epoch and leaves earlier allocations unchanged',async()=>{
+  const epoch=960003,ms=4320000;
+  await sql`INSERT INTO subnet_reward_quotes VALUES(${epoch},100000000,${new Date(epoch*ms-1000)},100,20)`;
+  const stats={eligible:{uptime:1,gated:false},unverified:{uptime:1,gated:false}};
+  const checks=Object.keys(stats).map((hotkey,i)=>({hotkey,kind:'liveness',ok:true,detail:'miner_version=0.2.5;readiness_v1=5'+(i?'b':'a').repeat(47)+',100'}));
+  const identity=new Map([['eligible',{eligible:1,total:1}],['unverified',{eligible:0,total:1}]]);
+  const old=await rewardSettlement(sql,epoch,ms,'burn',stats,false,new Map(),{from:epoch,checks},[],identity);
+  const before=await rewardSettlement(sql,epoch,ms,'burn',stats,false,new Map(),{from:epoch,checks},[],identity,undefined,epoch+1);
+  expect(before).toEqual(old);
+  const after=await rewardSettlement(sql,epoch,ms,'burn',stats,false,new Map(),{from:epoch,checks},[],identity,undefined,epoch);
+  expect(after.summary.identity_redistributed_micro_usd).toBe(28125000);
+  expect(after.summary.capacity_micro_usd).toBe(56250000);
+  expect(after.summary.burn_micro_usd).toBe(43750000);
+  expect(after.weights.some(w=>w.hotkey==='unverified')).toBe(false);
+});
