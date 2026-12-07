@@ -162,6 +162,7 @@ let previousServing: ServingWindow | undefined;
 let servingInProgress=false;
 const hub: Hub = new Hub({
   fairRouting:activePlan,
+  qualificationPick:(model,free)=>paidRosters?.trial(model,free),
   paidRoster:()=>paidRosters?.active(),
   gpuWorkPilot: rewards ? new RewardCapacity(window => {
     const slot=Math.floor(window.started/(epochMs/4));
@@ -261,6 +262,7 @@ if (hwConfig) {
 }
 if(rewards?.paidFrom) {
   paidRosters=new PaidRosters(sql,rewards.paidFrom,epochMs,()=>hub.miners().filter(m=>!m.draining&&m.version&&Bun.semver.satisfies(m.version,'>=0.2.5')).map(m=>({hotkey:m.hotkey,owner:hub.sessionOwner(m.hotkey)??'',models:m.models})).filter(m=>m.owner));
+  paidRosters.quality=(h,m)=>hub.qualificationQuality(h,m);
   const refresh=()=>paidRosters!.refresh().catch(e=>console.error('paid_roster_refresh_failed',e.message));
   await refresh();setInterval(()=>void refresh(),30_000).unref();
 }

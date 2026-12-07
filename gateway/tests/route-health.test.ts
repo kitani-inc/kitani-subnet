@@ -31,3 +31,13 @@ test('eligible completed samples and errors drive recent quality',()=>{
   for(let i=0;i<5;i++) h.record('h/m',false,true);
   expect(h.summary('h/m').deprioritized).toBe(true);
 });
+
+test('roster quality counts failed dispatches once and expires old evidence',()=>{
+  let now=0;
+  const health=new RouteHealth(()=>now);
+  for(let i=0;i<19;i++)health.record('miner/model',false,false,32,200);
+  health.record('miner/model',true,true);
+  expect(health.qualification('miner/model')).toEqual({service_ms:1200,deprioritized:true});
+  now=86_400_000;
+  expect(health.qualification('miner/model')).toEqual({service_ms:null,deprioritized:false});
+});

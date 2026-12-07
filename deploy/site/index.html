@@ -299,6 +299,7 @@
   <nav class="site-nav" aria-label="Sections">
     <a href="#demand">Demand</a>
     <a href="#leaderboard">Leaderboard</a>
+    <a href="#roster">Paid roster</a>
     <a href="#capacity">Capacity</a>
     <a href="https://provider.kitani.ai">Providers</a>
   </nav>
@@ -361,6 +362,22 @@
     </div>
     <p class="note">Select a row for GPU, tier, slots, uptime and gating. Requests are for the current epoch (about 72 minutes). Rank, weight, uptime and gating are from the last closed epoch, the signed result validators set on chain. Software version is reported by the miner itself and does not verify model weights. Refreshes every 30 seconds.</p>
     <div class="tip" id="tip" role="tooltip" hidden></div>
+  </section>
+
+  <section id="verification" aria-labelledby="verification-title">
+    <div class="head"><h2 id="verification-title">Miner verification</h2><a href="https://provider.kitani.ai/#zdr">Open verification →</a></div>
+    <p class="note">Register all your hotkeys under one coldkey. Each person may verify one coldkey, and each coldkey can belong to one verified person. Confirmed cheating results in a permanent mining ban.</p>
+    <p class="note">Uptime and capacity rewards require a verified coldkey and a signed ZDR Operator Agreement. Unverified miners can earn rewards for paid requests they serve. Existing manual approvals and enabled hotkeys are preserved. Complete Sumsub verification before enabling additional hotkeys.</p>
+  </section>
+
+  <section id="roster" aria-labelledby="roster-title">
+    <div class="head"><h2 id="roster-title">Paid capacity roster</h2><a href="/v1/subnet/leaderboard?view=capacity">Roster API</a></div>
+    <p id="roster-state" role="status">Loading assignments…</p>
+    <p class="note">Primary and reserve positions earn capacity rewards while eligible. Assignments are reviewed daily. Other miners can earn usage rewards when they serve funded requests. An active roster requires coverage across all five models.</p>
+    <div id="roster-plans"></div>
+    <form class="find" id="roster-form"><label class="search">Miner hotkey <input id="roster-key" required minlength="47" maxlength="48" placeholder="Paste your public hotkey" autocomplete="off" spellcheck="false"></label><button type="submit">Check status</button></form>
+    <p id="roster-result" role="status">Look up your hotkey to see your assignments and qualification progress.</p>
+    <p class="note">For a review, email <a href="mailto:outreach@kitani.ai?subject=SN132%20roster%20review">outreach@kitani.ai</a> with your public hotkey, model and epoch. <a href="https://provider.kitani.ai/#zdr">Provider verification</a></p>
   </section>
 
   <section id="capacity" aria-labelledby="cap-title">
@@ -800,6 +817,65 @@
   loadDemand(); setInterval(loadDemand, 300000);
   refreshRelease(); setInterval(refreshRelease, 10 * 60 * 1000);
   load(); setInterval(load, 30000); setInterval(countdown, 1000);
+})();
+</script>
+<script>
+(() => {
+  const api='/v1/subnet/leaderboard?view=capacity';
+  const get=id=>document.getElementById(id);
+  let plans=[], selected='', serial=0;
+  const format=epoch=>new Date(epoch*4320000).toLocaleString(undefined,{dateStyle:'medium',timeStyle:'short'});
+  async function status() {
+    const sequence=++serial;
+    if(!selected)return;
+    const results=plans.map(([name,p])=>{
+      const member=p.members.find(m=>m.hotkey===selected);
+      return name+' · '+(member?member.model+' ('+member.role+')':'No position listed')+'.';
+    });
+    try {
+      const response=await fetch(api+'&hotkey='+encodeURIComponent(selected),{cache:'no-store',signal:AbortSignal.timeout(10000)});
+      if(!response.ok)throw Error();
+      const d=await response.json();
+      if(sequence!==serial)return;
+      get('roster-result').textContent=[...results,d.status,...(d.evidence||[]).map(e=>e.model+' · '+e.qualification+' ('+e.requests+' funded requests, 100 required).')].filter(Boolean).join(' ');
+    } catch {if(sequence===serial)get('roster-result').textContent='Qualification lookup unavailable. Please retry.';}
+  }
+  async function refresh(){
+    try {
+      const response=await fetch(api,{cache:'no-store',signal:AbortSignal.timeout(10000)});
+      if(!response.ok)throw Error();
+      const d=await response.json();
+      if(!d.preview&&!d.active)throw Error();
+      plans=[['Current assignment',d.active],['Published next assignment',d.upcoming],
+        [d.preview_frozen?'Published assignment':'Provisional preview',d.preview]].filter(([,p],i,all)=>p && !all.slice(0,i).some(([,q])=>q?.epoch===p.epoch));
+      get('roster-state').textContent=(d.active?'Paid roster active.':'Prior payout rules are in effect. ')+
+        ' Earliest roster start '+new Date(d.earliest_start).toLocaleString()+'. '+
+        (d.notice_hours?'Assignments cover 24 hours and are published at least 24 hours in advance.':'');
+      const container=get('roster-plans');container.replaceChildren();
+      for(const [label,p] of plans){
+        const title=document.createElement('h3');const termStart=d.from_epoch+Math.floor((p.epoch-d.from_epoch)/20)*20;
+        title.textContent=label+' · '+format(termStart)+' – '+format(termStart+20);container.append(title);
+        const summary=document.createElement('p');summary.textContent=p.ready?'Coverage requirements met.':'Coverage incomplete. This roster would keep prior payouts.';container.append(summary);
+        const list=document.createElement('ul');container.append(list);
+        for(const model of p.models){
+          const li=document.createElement('li');li.textContent=model.model+' · primary '+model.filledPrimary+'/'+model.primary+' · reserve '+model.filledReserve+'/'+model.reserve;list.append(li);
+        }
+        if(p.members.length){
+          const details=document.createElement('details'),caption=document.createElement('summary');
+          caption.textContent='View '+p.members.length+' assigned hotkeys';details.append(caption);
+          const assigned=document.createElement('ul');details.append(assigned);
+          for(const member of p.members){
+            const li=document.createElement('li');li.style.overflowWrap='anywhere';
+            li.textContent=member.model+' · '+member.role+' · '+member.hotkey;assigned.append(li);
+          }
+          container.append(details);
+        }
+      }
+      if(selected)await status();
+    }catch{get('roster-state').textContent='Live roster unavailable. Retry shortly.';get('roster-plans').replaceChildren();plans=[];}
+  }
+  get('roster-form').addEventListener('submit',event=>{event.preventDefault();selected=get('roster-key').value.trim();void status();});
+  void refresh();setInterval(refresh,60000);
 })();
 </script>
 </body>

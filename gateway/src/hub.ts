@@ -43,6 +43,7 @@ export interface HubOptions {
   attestationTtlMs: number;
   /** Accept miners without a TEE ('open' tier). Their traffic is only sent to customers who opt in. */
   openTier?: boolean;
+  qualificationPick?: (model:string,healthy:[string,number][])=>string|undefined;
   paidRoster?: () => PaidRoster | undefined;
   fairRouting?: () => {perModel:ReadonlyMap<string,ReadonlyMap<string,number>>} | undefined;
   /** Tests only: allow verifiers on the same IP as the miner they check (everything is localhost). */
@@ -439,6 +440,14 @@ export class Hub {
         const pool = quality.deprioritized ? degraded : healthy;
         pool.push([s.hello!.hotkey, m.max - m.active]); }
     }
+    const previous=key?this.affinity.get(key):undefined;
+    if(!fastest && !(previous && this.now()-previous.at<AFFINITY_TTL_MS)) {
+      const trial=this.o.qualificationPick?.(model,healthy);
+      if(trial && healthy.some(([h])=>h===trial)) {
+        onEligible?.(trial);
+        return key?this.remember(key,trial):trial;
+      }
+    }
     const free = rosterPreference(healthy.length ? healthy : degraded,this.o.paidRoster?.(),model,
       h=>[...(this.byHotkey.get(h)?.models.values()??[])].reduce((n,m)=>n+m.active,0),h=>this.sessionOwner(h));
     if (!free.length && audit) {
@@ -603,6 +612,10 @@ export class Hub {
       for (const s of pair) (s.observers ??= new Set()).add(watch);
       signal?.addEventListener('abort',cancel,{once:true});
     });
+  }
+
+  qualificationQuality(hotkey:string,model:string) {
+    return this.routeHealth.qualification(hotkey+'|'+model);
   }
 
   supportState(hotkey: string) {
