@@ -257,6 +257,9 @@ EBPF = {"bpftrace", "bpftool", "bcc", "opensnoop", "execsnoop", "tcpconnect", "t
 PROXIES = {"nginx", "haproxy", "envoy", "socat", "caddy", "traefik", "tinyproxy", "squid", "privoxy", "mitmproxy", "mitmdump", "mitmweb", "goproxy",
            "frpc", "ngrok", "cloudflared", "stunnel", "redir", "rinetd"}
 INFERENCE = re.compile(r"(vllm|sglang)")
+# vLLM replaces its engine command line with this process title. Match the whole title,
+# not arbitrary uppercase prefixes or mentions. Process names remain a heuristic, not identity proof.
+VLLM_ENGINE = re.compile(r"VLLM::EngineCore(?:_DP[0-9]+)?")
 # Flags and variables that make vLLM or SGLang write prompts or outputs to logs.
 LOGGING_FLAGS = re.compile(r"(--enable-log-requests|--enable-log-outputs|--log-requests|--log-requests-level|--log-level[ =]debug|"
                            r"--uvicorn-log-level[ =](debug|trace)|--enable-request-id-headers-log)")
@@ -270,7 +273,7 @@ def tool_name(p: dict) -> str:
 
 
 def is_inference(p: dict) -> bool:
-    return bool(INFERENCE.search(p["cmdline"]))
+    return bool(INFERENCE.search(p["cmdline"]) or VLLM_ENGINE.fullmatch(p["cmdline"]))
 
 
 def zdr_findings(procs: list[dict], ports: list[int], mounts: list[str], logins: list[dict], gpu_pids: set[int],
