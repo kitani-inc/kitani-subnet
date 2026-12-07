@@ -56,7 +56,7 @@ test('two independent calendar slots required; duplicates, mismatched coverage, 
   for (const second of [
     w, { ...w, slot: String(w.slot) }, { ...w, slot: Number(w.slot) - 1 }, { ...w, slot: Number(w.slot) + 4 },
     { ...w, slot: Number(w.slot) + 1, usable: false }, { ...w, slot: Number(w.slot) + 1, verified: 3 },
-    { ...w, slot: Number(w.slot) + 1, rates: { a: 3, b: Infinity } }, round(earning, 1, { a: 4 }, 4),
+    { ...w, slot: Number(w.slot) + 1, rates: { a: 3, b: Infinity } }, round(earning, 1, { a: 4 }, 4), round(earning, 1, { a: GPU_WORK_MAX_PRODUCTS / 3 + 0.01, b: 1 }),
   ]) {
     const result = blend(earning, ready, [w, second]);
     expect(result.measuredMiners).toBe(0);
@@ -132,8 +132,10 @@ test('only an integrity-valid partial round is marked for settlement', () => {
       sampler['verifier'].cancel(p.socket);
     }
     expect(saved).toHaveLength(1);
-    if (issue === 'clean') {
-      expect(saved[0]).toMatchObject({ usable: false, partialVerified: true, rates: { a: 2 / 3, b: 2 / 3, c: 2 / 3 } });
+    if (issue === 'clean' || issue === 'ceiling') {
+      expect(saved[0]).toMatchObject({ usable: false, partialVerified: true,
+        rates: { a: 2 / 3, b: 2 / 3, c: issue === 'ceiling' ? GPU_WORK_MAX_PRODUCTS / 3 : 2 / 3 } });
+      expect(saved[0].cappedHotkeys).toEqual(issue === 'ceiling' ? ['c'] : undefined);
     } else {
       expect(saved[0]).toMatchObject({ usable: false, rates: {} });
       expect(saved[0].partialVerified).toBeUndefined();

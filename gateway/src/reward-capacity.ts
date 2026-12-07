@@ -8,6 +8,7 @@ export interface CapacityWindow {
   attempted: number;
   usable: boolean;
   partialVerified?: boolean;
+  cappedHotkeys?: string[];
   rates: Record<string, number>;
 }
 
@@ -21,6 +22,7 @@ export class RewardCapacity {
     pending: Map<Socket, string>;
     attempted: number;
     rates: Record<string, number>;
+    cappedHotkeys: string[];
     localFailure: boolean;
     sending: boolean;
   };
@@ -52,6 +54,7 @@ export class RewardCapacity {
       attempted: ready.length,
       pending,
       rates: {},
+      cappedHotkeys: [],
       localFailure: false,
       sending: true,
     };
@@ -91,10 +94,13 @@ export class RewardCapacity {
       key = round?.pending.get(socket);
     if (!round || !key) return;
     round.pending.delete(socket);
-    if (result.localFailure || (result.status === 'verified' && result.products === GPU_WORK_MAX_PRODUCTS))
-      round.localFailure = true;
-    if (result.status === 'verified' && result.products > 0 && result.elapsedMs >= GPU_WORK_MS)
+    if (result.localFailure) round.localFailure = true;
+    if (result.status === 'verified' && result.products > 0 && result.products <= GPU_WORK_MAX_PRODUCTS &&
+        result.elapsedMs >= GPU_WORK_MS) {
       round.rates[key] = (result.products * 1000) / result.elapsedMs;
+      // At the protocol limit this is a proven lower bound on throughput.
+      if (result.products === GPU_WORK_MAX_PRODUCTS) round.cappedHotkeys.push(key);
+    }
     this.finish();
   }
   private finish() {
@@ -107,8 +113,9 @@ export class RewardCapacity {
       eligible: r.eligible,
       attempted: r.attempted,
       // Low coverage can still contain sound simultaneous evidence. A local verifier
-      // failure, measurement ceiling or dispatch skew compromises the whole sample.
+      // failure or excessive dispatch skew compromises the whole sample.
       rates: r.localFailure || verified < 2 ? {} : r.rates,
+      ...(!r.localFailure && verified >= 2 && r.cappedHotkeys.length > 0 && { cappedHotkeys: r.cappedHotkeys.sort() }),
       usable: !r.localFailure && verified >= 2 && verified * 3 >= r.eligible * 2,
       ...(!r.localFailure && verified >= 2 && verified * 3 < r.eligible * 2 && { partialVerified: true }),
     });

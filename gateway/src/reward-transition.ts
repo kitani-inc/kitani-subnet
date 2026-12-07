@@ -23,6 +23,14 @@ interface TransitionInput {
   owner: string;
 }
 
+// Historical full windows are flat maps. New capped full windows also record which
+// proofs reached the ceiling, even if network delay put the recorded rate below it.
+export function fullWindowRates(stored: unknown): unknown {
+  if (stored && typeof stored === 'object' && 'format' in stored && stored.format === 'joint-full-v1')
+    return 'rates' in stored ? stored.rates : undefined;
+  return stored;
+}
+
 function verifiedRates(row: RewardWindowRow, from: number): [string, number][] | undefined {
   const { eligible, attempted, verified, usable } = row;
   if (!Number.isInteger(eligible) || !Number.isInteger(attempted) || !Number.isInteger(verified) ||
@@ -30,7 +38,7 @@ function verifiedRates(row: RewardWindowRow, from: number): [string, number][] |
       !row.rates || typeof row.rates !== 'object' || Array.isArray(row.rates)) return;
   const fullCoverage = verified * 3 >= eligible * 2;
   if (usable !== fullCoverage) return;
-  let rates: unknown = row.rates;
+  let rates: unknown = fullWindowRates(row.rates);
   if (!usable) {
     // A legacy recorder may have been rolled back into service after activation.
     // Untagged partials can contain local failures regardless of their timestamp.
@@ -42,7 +50,7 @@ function verifiedRates(row: RewardWindowRow, from: number): [string, number][] |
   const entries = Object.entries(rates);
   const ceiling = GPU_WORK_MAX_PRODUCTS * 1000 / GPU_WORK_MS;
   if (entries.length !== verified || entries.some(([key, rate]) =>
-    !key || typeof rate !== 'number' || !Number.isFinite(rate) || rate <= 0 || rate >= ceiling)) return;
+    !key || typeof rate !== 'number' || !Number.isFinite(rate) || rate <= 0 || rate > ceiling)) return;
   return entries;
 }
 
