@@ -169,7 +169,7 @@ It then reads one line naming the output entries to return, answers it, frees GP
 Source: [`gateway/hwcheck/kitani_hwcheck.py`](../gateway/hwcheck/kitani_hwcheck.py), built by
 `gateway/src/hardware.ts` (`remoteCommand`). The current hash is printed by `kitani-miner-hardware info`
 and `GET /v1/subnet/hardware/checker`. At this commit it is
-`f7de9eb3b14cb67a0e25549edbb9958060a8ccc2c98dc11ceeab79523f4e3da3`.
+`c03bde33578f375ca4f5285720a9dcb7fc12811614fab2476ae5d74311cd0372`.
 
 ## Effect on rewards
 

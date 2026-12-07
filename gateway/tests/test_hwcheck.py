@@ -162,6 +162,10 @@ class Zdr(unittest.TestCase):
         child = {"pid": 11, "ppid": 10, "uid": 1000, "name": "python", "cmdline": "python -c " + entry,
                  "argv": ["python", "-c", entry, ""], "tracer": 0}
         self.assertTrue(hw.is_miner(child, [parent, child]))
+        python_parent = dict(parent, cmdline="/usr/bin/python /opt/bin/kitani-miner --wallet example",
+                             argv=["/usr/bin/python", "/opt/bin/kitani-miner", "--wallet", "example"])
+        self.assertTrue(hw.is_miner(child, [python_parent, child]))
+        self.assertFalse(hw.is_miner(child, [dict(python_parent, argv=["python", "other.py", "kitani-miner"]), child]))
         for changed in [dict(child, argv=["python", "-c", entry + "print(1)", ""]),
                         dict(child, uid=2000), dict(child, ppid=99),
                         dict(child, argv=["python", "-c", "import kitani_miner", ""])]:
