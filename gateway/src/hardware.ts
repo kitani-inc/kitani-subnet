@@ -178,6 +178,11 @@ export interface Verdict {
   gpus: { uuid: string; name: string; class: string | null; memory_gib: number; tflops: number | null; fill_gbps: number | null }[];
 }
 
+// The gateway, not a miner-supplied severity, decides whether a finding is actionable.
+// A proxy or listening socket may be required for serving; neither proves content capture.
+const ZDR_REVIEW_CODES = new Set(['proxy_process', 'extra_listener']);
+const ZDR_INFORMATION_CODES = new Set(['inference_env_unreadable', 'process_traced']);
+
 export function evaluate(report: any, ctx: {
   nonce: string; zdr: boolean; idle: boolean; claimed: string[]; declaredDevices?: number;
   samples: Sample[]; values: unknown[]; floors?: Floors;
@@ -235,7 +240,12 @@ export function evaluate(report: any, ctx: {
   }
   if (ctx.zdr) {
     if (!Array.isArray(report.zdr)) zdr.add('zdr_scan_missing');
-    for (const f of report.zdr ?? []) if (f?.severity !== 'info' && typeof f?.code === 'string') zdr.add(f.code.replace(/[^a-z_]/g, ''));
+    for (const f of Array.isArray(report.zdr) ? report.zdr : []) {
+      const code = f?.code;
+      if (typeof code !== 'string' || !/^[a-z_]{1,64}$/.test(code)) { zdr.add('invalid_zdr_finding'); continue; }
+      if (ZDR_REVIEW_CODES.has(code) || ZDR_INFORMATION_CODES.has(code)) warnings.add(code);
+      else zdr.add(code); // Capture, logging and other failures cannot be downgraded by severity.
+    }
   }
   return done();
 }

@@ -467,3 +467,41 @@ test('a passing SSH check during grace counts, and same-address re-registration 
   expect(box.calls).toHaveLength(2);
   expect((await sql`SELECT trigger FROM subnet_hardware_results ORDER BY id`).map((r: any) => r.trigger)).toEqual(['first', 'changed']);
 });
+
+test('proxy/listener findings stay visible as warnings even from old checker reports', () => {
+  for (const severity of [undefined, 'fail', 'warning', 'info']) {
+    const v = judge(report(NONCE, undefined, { zdr: [
+      { code: 'proxy_process', severity, tool: 'cloudflared' }, { code: 'extra_listener', severity, port: 8080 },
+    ] }), { zdr: true });
+    expect(v).toMatchObject({ ok: true, failures: [], zdrFailures: [] });
+    expect(v.warnings.sort()).toEqual(['extra_listener', 'proxy_process']);
+  }
+});
+
+test('report severity cannot downgrade capture, logging, tracing, hidden processes or foreign GPU work', () => {
+  const codes = ['packet_capture', 'tracer_process', 'inference_traced', 'ebpf_tracing', 'request_logging_flag',
+    'request_logging_env', 'proc_hidepid', 'foreign_gpu_process'];
+  for (const severity of ['info', 'warning']) {
+    const v = judge(report(NONCE, undefined, { zdr: [
+      { code: 'proxy_process', severity }, ...codes.map(code => ({ code, severity })),
+    ] }), { zdr: true });
+    expect(v.ok).toBe(false);
+    expect(v.zdrFailures.sort()).toEqual([...codes].sort());
+    expect(v.warnings).toContain('proxy_process');
+  }
+  expect(judge(report(NONCE, undefined, { zdr: [{ code: 'proxy_process!', severity: 'info' }] }), { zdr: true }).zdrFailures)
+    .toEqual(['invalid_zdr_finding']);
+});
+
+test('a warning-only hardware pass never grants or restores ZDR approval', async () => {
+  await sql`INSERT INTO subnet_zdr_providers(hotkey,enabled,operator_blocked) VALUES (${A},false,true)`;
+  const box = new FakeBox(n => report(n, undefined, { zdr: [
+    { code: 'proxy_process', tool: 'cloudflared' }, { code: 'extra_listener', port: 8080 },
+  ] }));
+  const { verifier, recorded, store } = await setup({ box, miners: [{ hotkey: A, capacity: 'm=4', zdr: true }] });
+  await verifier.tick();
+  expect(recorded).toEqual([[A, true, 'hardware:pass']]);
+  expect(await store.latest(A)).toMatchObject({ ok: true, failures: [], warnings: ['proxy_process', 'extra_listener'] });
+  expect((await sql`SELECT enabled,operator_blocked FROM subnet_zdr_providers WHERE hotkey=${A}`)[0])
+    .toEqual({ enabled: false, operator_blocked: true });
+});
