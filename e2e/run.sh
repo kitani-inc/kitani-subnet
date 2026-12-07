@@ -26,6 +26,11 @@ psql "$DB" -q -f "$ROOT/gateway/tests/api-schema.sql"
 psql "$DB" -q -c "INSERT INTO models(id,context_length) VALUES('$MODEL',32768) ON CONFLICT DO NOTHING"
 fi
 
+for schema in gateway/schema/{100-subnet,101-subnet-zdr,104-coldkey-zdr}.sql \
+              provider/schema/{103-provider,104-provider-coldkeys,105-sumsub}.sql gateway/schema/106-verified-capacity.sql provider/schema/107-legacy-identity.sql; do
+  psql "$DB" -Xq -v ON_ERROR_STOP=1 -f "$ROOT/$schema"
+done
+
 export DATABASE_URL=$DB KITANI_SUBNET_INTERNAL_KEY=$INTERNAL KITANI_SUBNET_TEE=off KITANI_SUBNET_REGISTRY=${KITANI_SUBNET_REGISTRY:-off} PORT=8190 \
   KITANI_SUBNET_EPOCH_KEY=$(printf '22%.0s' {1..32}) KITANI_SUBNET_FINGERPRINTS="$WORK/fp" KITANI_SUBNET_LIVENESS_SECONDS=3 KITANI_SUBNET_OPEN_TIER=1 \
   KITANI_SUBNET_OWNER_HOTKEY=${OWNER_HOTKEY:-OWNER} KITANI_SUBNET_EPOCH_BLOCKS=${EPOCH_BLOCKS:-5} KITANI_SUBNET_NETUID=${NETUID:-129}

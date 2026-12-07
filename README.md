@@ -80,7 +80,7 @@ published announcement before pinning it; do not trust a replacement key supplie
 
 ### ZDR verification and hotkey switches
 
-Operators sign in to the [provider portal](https://provider.kitani.ai/#account) with their coldkey. Kitani reviews identity once per coldkey. A verified operator accepts the hotkey management agreement and can enable or disable each currently registered SN132 hotkey they own. New registrations start off. Existing enabled hotkeys with a confirmed current owner keep their setting. Reviewer suspensions take precedence.
+Operators sign in to the [provider portal](https://provider.kitani.ai/#account) with their coldkey. Each person may verify one coldkey, and each coldkey may belong to one verified person. Live Sumsub verification, a signed ZDR Operator Agreement and hotkey management terms are required to enable additional registered hotkeys. Previously approved operators retain their enabled hotkeys. Their signed agreements continue to qualify them for uptime rewards. Unverified miners can earn paid request rewards. Confirmed cheating results in a permanent mining ban. New registrations start off. Existing enabled hotkeys with a confirmed current owner keep their setting. Reviewer suspensions take precedence.
 
 API2 sends eligible ZDR requests to `/internal/v1/zdr/chat/completions`. For each dispatch and retry, the gateway checks the current registry ownership, the verified coldkey, the session owner and the hotkey switch, alongside the existing model and capacity checks. This also applies to TEE miners. Disabling a hotkey stops new ZDR dispatches. Requests in flight can finish. Without eligible capacity the gateway returns 429 to API2 for its existing ZDR-capable fallback.
 

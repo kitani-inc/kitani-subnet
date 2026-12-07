@@ -600,7 +600,9 @@ async function joinZdr(profile: typeof honest | typeof open, coldkey = owner) {
 
 async function enableZdr(hotkey: string, coldkey: string) {
   await sql`INSERT INTO subnet_zdr_coldkeys(coldkey, status, verification_method, verification_source)
-    VALUES (${coldkey}, 'verified', 'manual', 'portal_manual_review') ON CONFLICT DO NOTHING`;
+    VALUES (${coldkey}, 'verified', 'sumsub', 'sumsub:production') ON CONFLICT DO NOTHING`;
+  await sql`INSERT INTO provider_sumsub_enrollments(environment,coldkey,status)
+    VALUES ('production',${coldkey},'approved') ON CONFLICT DO NOTHING`;
   await sql`INSERT INTO subnet_zdr_providers(hotkey, coldkey, enabled) VALUES (${hotkey}, ${coldkey}, true)
     ON CONFLICT (hotkey) DO UPDATE SET coldkey = EXCLUDED.coldkey, enabled = true, updated_at = now()`;
 }

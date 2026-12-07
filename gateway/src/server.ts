@@ -56,6 +56,11 @@ catch(e:any){
   await sql`SELECT hotkey FROM subnet_zdr_providers LIMIT 0`;
 }
 
+// Fail before taking traffic if the deployment has not installed the signed-agreement snapshot.
+await sql`SELECT capacity_identity_eligible FROM subnet_checks LIMIT 0`;
+const [identityTrigger] = await sql`SELECT 1 FROM pg_trigger WHERE tgrelid='subnet_checks'::regclass
+  AND tgname='subnet_snapshot_capacity_identity' AND tgenabled IN ('O','A')`;
+if (!identityTrigger) throw Error('Apply gateway/schema/106-verified-capacity.sql before running this gateway');
 const activation = process.env.KITANI_FAIR_FROM_EPOCH;
 if (activation && !/^[1-9]\d{0,8}$/.test(activation)) throw new Error('Invalid KITANI_FAIR_FROM_EPOCH');
 const registryUrl = process.env.KITANI_SUBNET_REGISTRY_URL ?? 'http://127.0.0.1:8092';

@@ -127,3 +127,51 @@ requires at least 750 ms per phase and eight tokens in both baseline and
 recovery. Zero during-overlap tokens are measurable. Other statuses withhold
 rates. Coverage describes this gateway's traffic. Other gateways and workloads
 on the host are outside its view. This observation does not alter miner scores.
+
+### Verified capacity rewards on SN132
+
+Install the gateway schemas through 104 and provider schemas through 105 (including Sumsub) first. As the database owner, apply `gateway/schema/106-verified-capacity.sql` and `deploy/grant-verified-capacity.sql` (psql variables `gateway_role` and `provider_role` are the actual service logins). The migration initially records no new eligibility decisions. Deploy all scoring gateway replicas, then activate the rule once as the owner:
+
+```sql
+INSERT INTO public.subnet_capacity_identity_policy(singleton) VALUES(true)
+ON CONFLICT DO NOTHING;
+SELECT effective_at FROM public.subnet_capacity_identity_policy;
+```
+
+For each successful gateway liveness check, the database records whether its observed registered coldkey held a manual or production Sumsub verification and a signed full operator agreement. Absent ownership, sandbox KYC and the hotkey-management addendum alone do not qualify. Fully verified operators qualify even when a particular hotkey's ZDR routing switch is off. Unverified samples earn no capacity or verifier reward. Their paid-request component follows the normal usage rules. During an epoch spanning activation, approval or revocation, the non-request award is prorated by eligible successful samples. Withheld funds go to the configured SN132 burn destination. Already signed epochs are immutable.
+
+Monitor receipt of new probes and the next completed epoch:
+
+```sql
+SELECT capacity_identity_eligible, count(*) AS successful_probes
+FROM public.subnet_checks
+WHERE kind='liveness' AND ok AND created_at >= (SELECT effective_at FROM public.subnet_capacity_identity_policy)
+GROUP BY capacity_identity_eligible;
+SELECT epoch, payload::jsonb->'rewards'->>'identity_withheld_micro_usd' AS capacity_withheld_microusd,
+       payload::jsonb->>'identity_withheld_weight' AS fallback_withheld_weight
+FROM public.subnet_epochs ORDER BY epoch DESC LIMIT 3;
+```
+
+For a prospective rollback, remove the singleton as the owner. Keep the gateway version and historical snapshots through settlement of any affected epoch. Subsequent samples use the previous policy. The schema, including the signed-agreement view used by the portal, can stay in place.
+
+### Review a possible historical identity match
+
+Apply `provider/schema/107-legacy-identity.sql` as owner after provider 105. Then apply `deploy/grant-legacy-identity.sql` with the `provider_role` psql variable. The service can call the match predicates. Only the database owner or an authorized private reviewer can read the case tables or write a namesake clearance. The migration references historical approvals and their recorded coldkeys. An unresolved owner stays unknown. Historical ownership requires evidence from the original approval.
+
+A cross-coldkey name match holds the live enrollment for review. Historical identity-document byte matches also hold an enrollment. The original manual images need not be retained for file comparison. Rephotographing a document changes its byte hash. A coldkey with no historical identity evidence cannot be matched by these checks. A hold alone never establishes cheating.
+
+After confirming through separate evidence that two people are namesakes, a reviewer can clear the specific name match. In an owner-only psql session set `application_id`, `candidate`, `applicant_id`, `document_set_digest`, `reviewer` and `case_reference` from the private case. Examine pending cases first with a parameterized filter on the candidate coldkey. Do not copy identity documents, names or document digests into tickets.
+
+```sql
+SELECT application_id,applicant_id,document_set_digest,first_seen_at
+FROM public.provider_legacy_name_reviews WHERE coldkey=:'candidate';
+INSERT INTO public.provider_legacy_namesake_decisions
+  (application_id,coldkey,applicant_id,document_set_digest,reviewed_by,evidence_reference)
+SELECT r.application_id,r.coldkey,r.applicant_id,r.document_set_digest,:'reviewer',:'case_reference'
+FROM public.provider_legacy_name_reviews r
+WHERE r.application_id=:'application_id'::uuid AND r.coldkey=:'candidate'
+  AND r.applicant_id=:'applicant_id' AND r.document_set_digest=:'document_set_digest'
+ON CONFLICT DO NOTHING;
+```
+
+Resend the latest reviewed webhook in the Sumsub dashboard. A matching new clearance allows that event to be processed again. The portal rechecks the live applicant, signed agreement, approved document, duplicate status and bans. A clearance cannot override matching document bytes, conflicting document identities, signer replacement or a permanent ban.

@@ -68,6 +68,19 @@ test('a coldkey ban from the api2 table gates every hotkey of that coldkey and z
   expect(await refreshMinerBans(sql)).toBe(false);
 });
 
+test('a permanent provider ban blocks a coldkey after an independent API ban is lifted', async () => {
+  await sql`CREATE TABLE IF NOT EXISTS provider_identity_bans(coldkey text PRIMARY KEY, reviewed_by text NOT NULL, reason text NOT NULL)`;
+  await sql`INSERT INTO provider_identity_bans(coldkey, reviewed_by, reason) VALUES (${SELF_COLD}, 'test reviewer', 'reviewed fixture')`;
+  try {
+    await sql`INSERT INTO subnet_miner_bans(account,kind,lifted_at) VALUES (${SELF_COLD},'coldkey',now())`;
+    await refreshMinerBans(sql);
+    expect(isBlockedMiner(SELF, SELF_COLD)).toBe(true);
+    expect(isBlockedMiner(HONEST, HONEST_COLD)).toBe(false);
+  } finally {
+    await sql`DELETE FROM provider_identity_bans WHERE coldkey = ${SELF_COLD}`;
+  }
+});
+
 test('without api2 migration 028 nothing is excluded and bans come from the environment only', async () => {
   await sql`DROP TABLE subnet_customer_wallets`; await sql`DROP TABLE subnet_miner_bans`;
   try {

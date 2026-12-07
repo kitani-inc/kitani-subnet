@@ -48,10 +48,10 @@ const previewMiners = (coldkey: string) => (coldkey === existingColdkey ? HOTKEY
 ]).map((hotkey,i) => ({hotkey,uid:41+i*76}));
 const challenges = new Map<string, { coldkey: string; expires: number }>();
 const sessions = new Map<string, string>();
-const changed = new Map<string, { status: string; terms: boolean; enabled: Set<string> }>();
+const changed = new Map<string, { status: string; terms: boolean; agreement: boolean; enabled: Set<string> }>();
 function operator(coldkey: string) {
   if (!changed.has(coldkey)) changed.set(coldkey, {
-    status: coldkey === existingColdkey ? 'verified' : 'unverified', terms: false,
+    status: coldkey === existingColdkey ? 'verified' : 'unverified', terms: false, agreement: false,
     enabled: new Set(coldkey === existingColdkey ? [HOTKEYS[0]] : []),
   });
   return changed.get(coldkey)!;
@@ -90,14 +90,16 @@ Bun.serve({ hostname: '127.0.0.1', port: Number(process.env.PORT ?? 8193), async
     if (!coldkey) return json({error:'Sign in with your coldkey.'},401);
     const state = operator(coldkey);
     if (p === '/api/operator' && m === 'GET') return json({coldkey, verification_status:state.status,
-      agreement_version:'coldkey-v1', agreement_accepted:state.terms, miners:previewMiners(coldkey).map(m =>
+      live_sumsub_approved:false, zdr_agreement_signed:state.agreement, agreement_version:'coldkey-v1', agreement_accepted:state.terms, miners:previewMiners(coldkey).map(m =>
         ({...m,enabled:state.enabled.has(m.hotkey),blocked:false}))});
+    if (p === '/api/operator/verification' && m === 'GET') return json({environment:null,status:'not_started',available:false});
+    if (p === '/api/operator/verification' && m === 'POST') return json({error:'External verification is unavailable in the local preview.'},503);
     if (p === '/api/operator/agreement' && m === 'GET') return json({version:'coldkey-v1',text:terms});
     if (p === '/api/operator/agreement' && m === 'POST') { state.terms=true; return json({ok:true}); }
     const key = /^\/api\/operator\/hotkeys\/([^/]+)\/zdr$/.exec(p)?.[1];
     if (m === 'PUT' && key && previewMiners(coldkey).some(m => m.hotkey === key)) {
       const {enabled} = await r.json() as {enabled:boolean};
-      if (state.status !== 'verified' || (enabled && !state.terms)) return json({error:'Verification and agreement required.'},403);
+      if (state.status !== 'verified' || (enabled && !state.enabled.has(key))) return json({error:'Verification and agreement required.'},403);
       if (enabled) state.enabled.add(key); else state.enabled.delete(key);
       return json({hotkey:key,enabled});
     }
@@ -110,14 +112,16 @@ Bun.serve({ hostname: '127.0.0.1', port: Number(process.env.PORT ?? 8193), async
     const fields = { ...(await r.json() as Record<string, string>), coldkey, date: new Date().toISOString().slice(0, 10) };
     return json({ version: 'v3', text: agreement.replace(/\{\{(\w+)\}\}/g, (_, k) => fields[k] || '–'), sha256: 'b'.repeat(64) });
   }
-  if (m === 'POST' && p === '/api/applications') return json({ id: 'a1', upload_token: 'preview' });
-  if (m === 'POST' && /^\/api\/applications\/\w+\/documents$/.test(p)) { if (coldkey) operator(coldkey).status = 'pending_review'; return json({ ok: true }); }
+  if (m === 'POST' && p === '/api/applications' && coldkey) {
+    operator(coldkey).agreement = true;
+    return json({id:'a1',agreement_sha256:'b'.repeat(64)});
+  }
   if (p === '/api/admin/login') return json({ ok: true });
   if (p === '/api/admin/session') { signedIn = true; return json({ ok: true }); }
   if (p === '/api/admin/logout') { signedIn = false; return json({ ok: true }); }
   if (p.startsWith('/api/admin/')) {
     if (!signedIn) return json({ error: 'sign in' }, 401);
-    const revoked = /^\/api\/admin\/coldkeys\/([^/]+)\/revoke$/.exec(p);
+    const revoked = /^\/api\/admin\/coldkeys\/([^/]+)\/(?:ban|revoke)$/.exec(p);
     if (revoked && m === 'POST') {
       const state = changed.get(revoked[1]);
       if (!state || state.status !== 'verified') return json({error:'No verified coldkey.'}, 404);
@@ -136,7 +140,8 @@ Bun.serve({ hostname: '127.0.0.1', port: Number(process.env.PORT ?? 8193), async
     const a = one && applications.find(x => x.id === one[1]);
     if (a && one![2] === '/decision') {
       const { decision } = await r.json() as { decision: string };
-      a.status = decision === 'approve' ? 'approved' : 'rejected'; a.zdr_enabled = decision === 'approve';
+      if (decision === 'approve') return json({error:'Manual approvals have closed.'},410);
+      a.status='rejected'; a.zdr_enabled=false;
       return json({ ok: true });
     }
     if (a && one![2]) return json({ ok: true });

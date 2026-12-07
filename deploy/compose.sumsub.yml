@@ -1,0 +1,17 @@
+# Set COMPOSE_FILE=compose.yml:compose.sumsub.yml in deploy/.env on a configured provider.
+services:
+  provider:
+    environment:
+      SUMSUB_ENVIRONMENT: ${SUMSUB_ENVIRONMENT:?set sandbox or production}
+      SUMSUB_LEVEL_NAME: ${SUMSUB_LEVEL_NAME:?set Sumsub verification level}
+      SUMSUB_SANDBOX_COLDKEYS: ${SUMSUB_SANDBOX_COLDKEYS:-}
+    secrets:
+      - sumsub_app_token
+      - sumsub_secret_key
+      - sumsub_webhook_secret
+      - sumsub_identity_key
+secrets:
+  sumsub_app_token: { file: ./secrets/sumsub_app_token }
+  sumsub_secret_key: { file: ./secrets/sumsub_secret_key }
+  sumsub_webhook_secret: { file: ./secrets/sumsub_webhook_secret }
+  sumsub_identity_key: { file: ./secrets/sumsub_identity_key }

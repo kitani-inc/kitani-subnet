@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { cryptoWaitReady, encodeAddress, sr25519PairFromSeed, sr25519Sign } from '@polkadot/util-crypto';
 import { u8aToHex } from '@polkadot/util';
 import { ADMIN_PAGE, createApp, renderAgreement, type Deps } from '../src/app';
-import { LoginLinks, Sessions, Vault } from '../src/crypto';
+import { LoginLinks, Sessions, Vault, sha256hex } from '../src/crypto';
 
 const url = process.env.TEST_DATABASE_URL;
 if (!url) throw new Error('TEST_DATABASE_URL is required (a disposable test database)');
@@ -28,6 +28,9 @@ beforeAll(async () => {
   await sql.unsafe(readFileSync(join(root, 'schema/103-provider.sql'), 'utf8'));
   await sql.unsafe(readFileSync(join(root, '../gateway/schema/104-coldkey-zdr.sql'), 'utf8'));
   await sql.unsafe(readFileSync(join(root, 'schema/104-provider-coldkeys.sql'), 'utf8'));
+  await sql.unsafe(readFileSync(join(root, 'schema/105-sumsub.sql'), 'utf8'));
+  await sql.unsafe(readFileSync(join(root, '../gateway/schema/106-verified-capacity.sql'), 'utf8'));
+  await sql.unsafe(readFileSync(join(root, 'schema/107-legacy-identity.sql'), 'utf8'));
   const key = randomBytes(32);
   app = createApp(deps = { sql, agreement: readFileSync(join(root, 'agreement/v3.md'), 'utf8'),
     managementAgreement: readFileSync(join(root,'agreement/coldkey-v1.md'),'utf8'),
@@ -39,9 +42,9 @@ beforeAll(async () => {
     gateway: async () => leaderboard, registered: async () => registered, publicDir: join(root, 'public') });
 });
 beforeEach(async () => {
-  await sql`TRUNCATE provider_audit, provider_documents, provider_applications, subnet_zdr_legacy_migration, subnet_zdr_providers, subnet_zdr_coldkeys, provider_operator_agreements, provider_operator_sessions, provider_operator_challenges, subnet_checks`;
+  await sql`TRUNCATE provider_legacy_name_reviews,provider_legacy_identity_refs,provider_legacy_namesake_decisions,provider_identity_bans,provider_sumsub_identity_claims,provider_sumsub_enrollments,provider_audit, provider_documents, provider_applications, subnet_zdr_legacy_migration, subnet_zdr_providers, subnet_zdr_coldkeys, provider_operator_agreements, provider_operator_sessions, provider_operator_challenges, subnet_checks`;
   app = createApp(deps); owners.clear(); owners.set(hotkey,coldkey); owners.set(sibling,coldkey);
-  leaderboard.miners = []; sent.length = 0; registered = true; deps.maxQueuedDocBytes = undefined;
+  leaderboard.miners = []; sent.length = 0; registered = true;
 });
 
 const call = (path: string, init: RequestInit = {}) => app.fetch(new Request('http://provider.test' + path, init));
@@ -72,10 +75,20 @@ async function signedApplication(over: Record<string, unknown> = {}) {
   const {sha256,version} = await preview.json();
   return post('/api/applications', {...fields, accept:true,agreement_version:version,agreement_sha256:sha256,...over}, headers);
 }
-async function uploadId(id: string, token: string, files: Record<string, Uint8Array> = { id_front: JPEG, selfie: JPEG }) {
-  const f = new FormData(); f.set('token', token); f.set('document_type', 'passport');
-  for (const [k, v] of Object.entries(files)) f.set(k, new Blob([v as BlobPart]), k + '.jpg');
-  return call(`/api/applications/${id}/documents`, { method: 'POST', body: f });
+async function legacySubmission() {
+  const {id} = await (await signedApplication()).json();
+  for (const kind of ['id_front','selfie']) {
+    const sealed = deps.vault.seal(JPEG, id+'|'+kind);
+    await sql`INSERT INTO provider_documents(id,application_id,kind,mime,bytes,sha256,iv,ciphertext)
+      VALUES(${crypto.randomUUID()},${id},${kind},'image/jpeg',${JPEG.length},${sha256hex(JPEG)},${sealed.iv},${sealed.ciphertext})`;
+  }
+  await sql`UPDATE provider_applications SET status='pending_review',id_submitted_at=now() WHERE id=${id}`;
+  return id;
+}
+async function legacyApproved(id: string) {
+  await verify(coldkey);
+  await sql`UPDATE provider_applications SET status='approved',reviewed_at=now(),reviewed_by='legacy reviewer' WHERE id=${id}`;
+  await sql`UPDATE subnet_zdr_coldkeys SET source_application_id=${id} WHERE coldkey=${coldkey}`;
 }
 async function adminCookie() {
   expect((await post('/api/admin/login', { email: ADMIN.toUpperCase() })).status).toBe(200);
@@ -93,26 +106,21 @@ test('the agreement is filled in with the operator details and cannot be injecte
   expect(text).toContain(hotkey);
 });
 
-test('apply: coldkey session, signed agreement, ID upload, then only the signed-in operator sees the review status', async () => {
+test('signed agreement survives reload; direct ID upload retired and private data stays off the public view', async () => {
   const r = await signedApplication();
   expect(r.status).toBe(201);
-  const { id, upload_token, agreement_sha256 } = await r.json();
-  const [row] = await sql`SELECT status, agreement_sha256, signed_ip FROM provider_applications WHERE id=${id}`;
-  expect(row).toMatchObject({ status: 'awaiting_id', agreement_sha256, signed_ip: '203.0.113.9' });
-
-  expect((await uploadId(id, 'wrong-token')).status).toBe(403);
-  expect((await uploadId(id, upload_token, { id_front: JPEG })).status).toBe(400);                 // selfie missing
-  expect((await uploadId(id, upload_token, { id_front: new Uint8Array([1, 2, 3, 4]), selfie: JPEG })).status).toBe(400); // not an image
-  expect((await uploadId(id, upload_token)).status).toBe(200);
-  expect((await uploadId(id, upload_token)).status).toBe(403);                                      // token is single-use
-
-  const [doc] = await sql`SELECT ciphertext FROM provider_documents WHERE application_id=${id} AND kind='id_front'`;
-  expect(Buffer.from(doc.ciphertext).includes(Buffer.from(JPEG.subarray(4, 40)))).toBe(false);      // encrypted at rest
-
+  const result = await r.json();
+  expect(result).not.toHaveProperty('upload_token');
+  expect((await signedApplication()).status).toBe(409);
+  const [row] = await sql`SELECT status,agreement_sha256,upload_token_sha256 FROM provider_applications WHERE id=${result.id}`;
+  expect(row).toMatchObject({status:'awaiting_id',agreement_sha256:result.agreement_sha256,upload_token_sha256:null});
+  expect((await post('/api/applications/'+result.id+'/documents',{})).status).toBe(410);
+  expect((await sql`SELECT count(*)::int AS n FROM provider_documents`)[0].n).toBe(0);
+  const adminView = await (await dashboard(await operatorCookie())).json();
+  expect(adminView).toMatchObject({zdr_agreement_signed:true,verification_status:'unverified',live_sumsub_approved:false});
   const acct = await (await call('/api/account?hotkey=' + hotkey)).json();
   expect(acct.zdr).toEqual({approved:false,enabled:false});
-  expect((await (await dashboard(await operatorCookie())).json()).verification_status).toBe('pending_review');
-  expect(JSON.stringify(acct)).not.toContain('Example GmbH');                                       // no personal data in public view
+  expect(JSON.stringify(acct)).not.toContain('Example GmbH');
 });
 
 test('a signature by another key or over another message is refused', async () => {
@@ -126,9 +134,8 @@ test('a signature by another key or over another message is refused', async () =
   expect((await signedApplication({ accept: false })).status).toBe(400);
 });
 
-test('admin: email sign-in link only for the allowed address; approve verifies the coldkey with all switches off; documents open and are logged', async () => {
-  const { id, upload_token } = await (await signedApplication()).json();
-  await uploadId(id, upload_token);
+test('admin: email sign-in link only for the allowed address; manual approvals closed; historical documents open and are logged', async () => {
+  const id = await legacySubmission();
 
   expect((await call('/api/admin/applications')).status).toBe(401);
   expect((await post('/api/admin/login', { email: 'someone@example.com' })).status).toBe(200);   // same answer, no email
@@ -151,23 +158,19 @@ test('admin: email sign-in link only for the allowed address; approve verifies t
 
   // writes need the admin header (CSRF)
   expect((await post(`/api/admin/applications/${id}/decision`, { decision: 'approve' }, { cookie })).status).toBe(403);
-  expect((await post(`/api/admin/applications/${id}/decision`, { decision: 'approve' }, { cookie, 'x-kitani-admin': '1' })).status).toBe(200);
-  expect([...await sql`SELECT status,verification_method FROM subnet_zdr_coldkeys WHERE coldkey=${coldkey}`]).toEqual([{status:'verified',verification_method:'manual'}]);
-  expect((await (await call('/api/account?hotkey=' + hotkey)).json()).zdr.approved).toBe(false);
-  expect(sent.pop()).toMatchObject({ to: 'ops@example.com', subject: 'Your Kitani ZDR application is approved' });
-
+  expect((await post(`/api/admin/applications/${id}/decision`, { decision:'approve' }, {cookie,'x-kitani-admin':'1'})).status).toBe(410);
+  expect(await sql`SELECT coldkey FROM subnet_zdr_coldkeys`).toHaveLength(0);
+  await legacyApproved(id);
   expect((await post(`/api/admin/applications/${id}/decision`, { decision: 'revoke' }, { cookie, 'x-kitani-admin': '1' })).status).toBe(200);
   expect((await sql`SELECT status FROM subnet_zdr_coldkeys WHERE coldkey=${coldkey}`)[0].status).toBe('revoked');
 
   const actions = (await sql`SELECT action FROM provider_audit ORDER BY id`).map((r: any) => r.action);
-  expect(actions).toEqual(expect.arrayContaining(['login_denied', 'login_link_sent', 'login', 'view_application', 'view_document', 'approve', 'revoke']));
+  expect(actions).toEqual(expect.arrayContaining(['login_denied', 'login_link_sent', 'login', 'view_application', 'view_document', 'revoke']));
 });
 
 test('a second application for an approved hotkey is refused; documents are purged after retention', async () => {
-  const { id, upload_token } = await (await signedApplication()).json();
-  await uploadId(id, upload_token);
-  const cookie = await adminCookie();
-  await post(`/api/admin/applications/${id}/decision`, { decision: 'approve' }, { cookie, 'x-kitani-admin': '1' });
+  const id = await legacySubmission();
+  await legacyApproved(id);
   expect((await signedApplication()).status).toBe(409);
   await sql`UPDATE provider_applications SET reviewed_at = now() - interval '31 days' WHERE id=${id}`;
   expect(await app.purgeExpired()).toBe(2);
@@ -210,21 +213,8 @@ test('only hotkeys registered on the subnet can apply; a registry outage is a re
   expect((await sql`SELECT count(*)::int AS n FROM provider_applications`)[0].n).toBe(0);
 });
 
-test('identity uploads stop when the review queue is full', async () => {
-  deps.maxQueuedDocBytes = JPEG.length * 3;                          // room for one application (front + selfie)
-  const first = await (await signedApplication()).json();
-  expect((await uploadId(first.id, first.upload_token)).status).toBe(200);
-  await sql`UPDATE provider_applications SET coldkey=${encodeAddress(randomBytes(32),42)},hotkey=${encodeAddress(randomBytes(32),42)} WHERE id=${first.id}`;
-  const second = await (await signedApplication()).json();
-  const r = await uploadId(second.id, second.upload_token);
-  expect(r.status).toBe(503);
-  expect((await sql`SELECT status FROM provider_applications WHERE id=${second.id}`)[0].status).toBe('awaiting_id');
-  expect((await sql`SELECT count(*)::int AS n FROM provider_documents WHERE application_id=${second.id}`)[0].n).toBe(0);
-});
-
 test('applications left unreviewed for 60 days are withdrawn and their documents purged', async () => {
-  const { id, upload_token } = await (await signedApplication()).json();
-  await uploadId(id, upload_token);
+  const id = await legacySubmission();
   await sql`UPDATE provider_applications SET created_at = now() - interval '59 days', id_submitted_at = now() - interval '59 days' WHERE id=${id}`;
   expect(await app.purgeExpired()).toBe(0);
   await sql`UPDATE provider_applications SET created_at = now() - interval '61 days', id_submitted_at = now() - interval '61 days' WHERE id=${id}`;
@@ -254,6 +244,11 @@ async function verify(cold: string) {
   await sql`INSERT INTO subnet_zdr_coldkeys(coldkey,status,verification_method,verification_source) VALUES(${cold},'verified','manual','test')`;
 }
 
+async function liveApproval(cold: string) {
+  await sql`UPDATE subnet_zdr_coldkeys SET verification_method='sumsub',verification_source='sumsub:production' WHERE coldkey=${cold}`;
+  await sql`INSERT INTO provider_sumsub_enrollments(environment,coldkey,status) VALUES('production',${cold},'approved')`;
+}
+
 test('challenges are single-use across concurrent requests, scoped, expiring, and sessions can be revoked', async () => {
   const payload = await proof();
   const results = await Promise.all([post('/api/operator/session', payload, origin),post('/api/operator/session',payload,origin)]);
@@ -279,6 +274,12 @@ test('self-service requires verified wallet, fresh ownership and explicit terms;
   owners.set(strangerHot,other);
   expect((await toggle(a,hotkey,true)).status).toBe(403);
   await verify(coldkey); await verify(other);
+  await liveApproval(coldkey); await liveApproval(other);
+  expect((await toggle(a,hotkey,true)).status).toBe(409);
+  expect((await signedApplication()).status).toBe(201);
+  const fields={hotkey:strangerHot,...DETAILS}, bHeaders={cookie:b,...origin};
+  const pv=await (await post('/api/agreement/preview',fields,bHeaders)).json();
+  expect((await post('/api/applications',{...fields,accept:true,agreement_version:pv.version,agreement_sha256:pv.sha256},bHeaders)).status).toBe(201);
   expect((await toggle(a,hotkey,true)).status).toBe(409);
   expect((await terms(a)).status).toBe(200);
   expect((await terms(b)).status).toBe(200);
@@ -309,6 +310,7 @@ test('self-service requires verified wallet, fresh ownership and explicit terms;
 test('reviewer can revoke a migrated coldkey with no application while other coldkeys remain active', async () => {
   await verify(coldkey);
   const other = encodeAddress(randomBytes(32),42); await verify(other);
+  await liveApproval(coldkey); await liveApproval(other);
   await sql`INSERT INTO subnet_zdr_providers(hotkey,coldkey,enabled) VALUES(${hotkey},${coldkey},true),(${sibling},${other},true)`;
   const body = {note:'review withdrawn'}, path = '/api/admin/coldkeys/'+coldkey+'/revoke';
   expect((await post(path,body,{cookie:await operatorCookie(),...origin})).status).toBe(401);
@@ -318,40 +320,67 @@ test('reviewer can revoke a migrated coldkey with no application while other col
   expect((await toggle(await operatorCookie(),hotkey,true)).status).toBe(403);
 });
 
-test('v2 uploads and signed originals survive; legacy approval only enables the signed hotkey', async () => {
-  const {id, upload_token} = await (await signedApplication()).json();
-  const v2 = readFileSync(join(root,'agreement/v2.md'),'utf8');
-  await sql`UPDATE provider_applications SET agreement_version='v2',agreement_text=${v2},coldkey=NULL,coldkey_message=NULL,
-    coldkey_signature=NULL,hotkey_message='original challenge',hotkey_signature='original signature' WHERE id=${id}`;
-  expect((await uploadId(id,upload_token)).status).toBe(200);
-  const admin = await adminCookie();
-  expect((await post('/api/admin/applications/'+id+'/decision',{decision:'approve'},{cookie:admin,'x-kitani-admin':'1'})).status).toBe(409);
-  expect((await post('/api/admin/applications/'+id+'/decision',{decision:'approve',confirmed_coldkey:coldkey},{cookie:admin,'x-kitani-admin':'1'})).status).toBe(200);
-  const [app] = await sql`SELECT hotkey_signature,agreement_text,coldkey FROM provider_applications WHERE id=${id}`;
-  expect(app).toEqual({hotkey_signature:'original signature',agreement_text:v2,coldkey});
+test('legacy signed originals remain usable; re-enabling and additional switches require live Sumsub', async () => {
+  const {id} = await (await signedApplication()).json();
+  const text = renderAgreement(readFileSync(join(root,'agreement/v2.md'),'utf8'),{...DETAILS,hotkey},new Date());
+  await sql`UPDATE provider_applications SET agreement_version='v2',agreement_text=${text},agreement_sha256=${sha256hex(text)},coldkey_message=NULL,
+    coldkey_signature=NULL,hotkey_message='prior challenge',hotkey_signature='prior signature' WHERE id=${id}`;
+  await legacyApproved(id);
+  // Bootstrap an already-enabled switch, as it would exist at migration, and restore its historical approval.
+  await liveApproval(coldkey);
+  await sql`INSERT INTO subnet_zdr_providers(hotkey,coldkey,enabled) VALUES(${hotkey},${coldkey},true)`;
+  await sql`UPDATE subnet_zdr_coldkeys SET verification_method='manual',verification_source='portal_manual_review' WHERE coldkey=${coldkey}`;
+  await sql`UPDATE provider_sumsub_enrollments SET environment='sandbox' WHERE coldkey=${coldkey}`;
   const c = await operatorCookie();
-  expect((await (await dashboard(c)).json()).miners.map((m:any)=>m.enabled)).toEqual([true,false]);
-  expect((await toggle(c,sibling,true)).status).toBe(409);
+  expect((await (await dashboard(c)).json())).toMatchObject({verification_status:'verified',zdr_agreement_signed:true,live_sumsub_approved:false});
+  expect((await terms(c)).status).toBe(200);
+  expect((await toggle(c,hotkey,true)).status).toBe(200);
+  expect((await toggle(c,sibling,true)).status).toBe(403);
+  expect((await toggle(c,hotkey,false)).status).toBe(200);
+  expect((await toggle(c,hotkey,true)).status).toBe(403);
+  expect((await sql`SELECT hotkey_signature FROM provider_applications WHERE id=${id}`)[0].hotkey_signature).toBe('prior signature');
 });
 
-test('application approval cannot follow a transferred hotkey, overwrite revocation, or revoke a different verification source', async () => {
-  const {id,upload_token} = await (await signedApplication()).json();
-  await uploadId(id,upload_token);
-  const admin = await adminCookie();
-  const decide = (decision:string) => post('/api/admin/applications/'+id+'/decision',{decision},{cookie:admin,'x-kitani-admin':'1'});
-  owners.set(hotkey,encodeAddress(randomBytes(32),42));
-  expect((await decide('approve')).status).toBe(409);
-  expect((await sql`SELECT coldkey FROM subnet_zdr_coldkeys`).length).toBe(0);
-  owners.set(hotkey,coldkey);
+test('manual verifications without a full signed agreement can sign now; revoked verifications cannot', async () => {
   await verify(coldkey);
-  await sql`UPDATE subnet_zdr_coldkeys SET status='revoked' WHERE coldkey=${coldkey}`;
-  expect((await decide('approve')).status).toBe(409);
-  expect((await (await dashboard(await operatorCookie())).json()).verification_status).toBe('revoked');
-  // Simulate independent approval by another reviewer with a different source record.
-  await sql`UPDATE subnet_zdr_coldkeys SET status='verified' WHERE coldkey=${coldkey}`;
-  expect((await decide('approve')).status).toBe(200);
-  expect((await decide('revoke')).status).toBe(409);
-  expect((await sql`SELECT status FROM subnet_zdr_coldkeys WHERE coldkey=${coldkey}`)[0].status).toBe('verified');
+  expect((await signedApplication()).status).toBe(201);
+  const admin = await adminCookie();
+  const ban = await post('/api/admin/coldkeys/'+coldkey+'/revoke',{note:'suspended'},{cookie:admin,'x-kitani-admin':'1'});
+  expect(ban.status).toBe(200);
+  expect((await signedApplication()).status).toBe(403);
+  expect((await sql`SELECT verification_source FROM subnet_zdr_coldkeys WHERE coldkey=${coldkey}`)[0].verification_source).toBe('reviewer_revoked');
+});
+
+test('a live name mismatch lets only the signer correct a name with a new immutable signed agreement',async () => {
+  const {id} = await (await signedApplication()).json();
+  const old = (await sql`SELECT agreement_text,agreement_sha256,signed_at,coldkey_signature,signer_name FROM provider_applications WHERE id=${id}`)[0];
+  const cookie = await operatorCookie(), otherCookie = await operatorCookie(sr25519PairFromSeed(randomBytes(32)));
+  const url = '/api/operator/agreement-correction?id='+id;
+  const config = {environment:'production' as const,level:'test',token:'prd:test',secret:'fixture',identityKey:randomBytes(32),webhookSecret:'fixture',sandboxColdkeys:new Set<string>()};
+  app = createApp({...deps,sumsub:config});
+  expect((await call(url,{headers:{cookie}})).status).toBe(409);
+  await sql`INSERT INTO provider_sumsub_enrollments(environment,coldkey,status,reason,reviewed_agreement_id)
+    VALUES('production',${coldkey},'review','identity_name_mismatch',${id})`;
+  expect((await call(url,{headers:{cookie:otherCookie}})).status).toBe(409);
+  expect((await call(url)).status).toBe(401);
+  app = createApp({...deps,sumsub:{...config,environment:'sandbox',sandboxColdkeys:new Set([coldkey])}});
+  expect((await call(url,{headers:{cookie}})).status).toBe(409);
+  app = createApp({...deps,sumsub:config});
+  expect(await (await call(url,{headers:{cookie}})).json()).toEqual({signer_name:DETAILS.signer_name,legal_name:DETAILS.legal_name,individual_operator:false});
+  const changed = {correct_application_id:id,hotkey,signer_name:'Erika Anna Muster',legal_name:'Different company',hosting_provider:'Injected host',email:'tampered@example.invalid'};
+  const hdr = {...origin,cookie};
+  const preview = await (await post('/api/agreement/preview',changed,hdr)).json();
+  expect(preview.text).toContain(DETAILS.legal_name); expect(preview.text).toContain(DETAILS.hosting_provider);
+  expect(preview.text).not.toContain('Injected host'); expect(preview.text).not.toContain(changed.legal_name);
+  const submit = () => post('/api/applications',{...changed,accept:true,agreement_version:preview.version,agreement_sha256:preview.sha256},hdr);
+  const response = await Promise.all([submit(),submit()]);
+  expect(response.map(r=>r.status).sort()).toEqual([201,409]);
+  expect((await call(url,{headers:{cookie}})).status).toBe(409);
+  expect((await sql`SELECT agreement_text,agreement_sha256,signed_at,coldkey_signature,signer_name FROM provider_applications WHERE id=${id}`)[0]).toEqual(old);
+  const [revision] = await sql`SELECT id,signer_name,email,legal_name FROM provider_applications WHERE id<>${id}`;
+  expect(revision).toMatchObject({signer_name:changed.signer_name,email:DETAILS.email,legal_name:DETAILS.legal_name});
+  expect((await sql`SELECT detail FROM provider_audit WHERE action='agreement_corrected' AND application_id=${revision.id}`)[0].detail).toBe(id);
+  expect(await (await call('/api/operator/verification',{headers:{cookie}})).json()).toMatchObject({action:'recheck',reason:'identity_name_mismatch'});
 });
 
 test('wallet challenges are rate-limited and cannot be created cross-origin', async () => {

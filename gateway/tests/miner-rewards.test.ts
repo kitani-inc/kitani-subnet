@@ -340,3 +340,27 @@ for (const link of ['hotkey', 'coldkey'] as const) test(`capacity_v3 excludes ${
   expect(refunded.summary.usage_micro_usd).toBe(0);
   expect(refunded.summary.recovered_micro_usd).toBe(700000);
 });
+
+test('signed capacity_v3 epoch burns unverified capacity but settles the same cash-backed request', async () => {
+  const epoch = 950001, ms = 4320000, hot = 'unsigned-miner', job = 'unsigned-funded-job';
+  const at = new Date(epoch * ms + 1000);
+  await sql`INSERT INTO subnet_capacity_identity_policy DEFAULT VALUES`;
+  try {
+    await sql`INSERT INTO subnet_reward_quotes VALUES(${epoch},100000000,${new Date(epoch*ms-1000)},100,20)`;
+    await sql`INSERT INTO subnet_checks(hotkey,epoch,kind,ok,detail) SELECT ${hot},${epoch},'liveness',true,
+      ${'miner_version=0.2.5;readiness_v1=5'+'c'.repeat(47)+',100'} FROM generate_series(1,13)`;
+    for (const quarter of [0,1]) {
+      await storeCapacityWindow(sql,{started:(epoch-1)*ms+quarter*ms/4+100,
+        eligible:1,attempted:1,usable:true,rates:{[hot]:12}},ms);
+    }
+    await sql`INSERT INTO jobs(id,status,charged_cost_usd) VALUES(${job},'completed',4)`;
+    await sql`INSERT INTO subnet_served(job_id,hotkey,model,epoch,usd) VALUES(${job},${hot},'test',${epoch},4)`;
+    await sql`INSERT INTO subnet_funding_events(job_id,delta,funded_at,occurred_at) VALUES(${job},4000000,${at},${at})`;
+    const scorer = new Epochs(sql,'42'.repeat(32),132,360,'burn',()=>(epoch+1)*ms,1,300,{from:epoch,shadow:false});
+    scorer.verifyRewardBurn = async () => 123;
+    const result = JSON.parse((await scorer.close(epoch)).payload);
+    expect(result.scoring).toBe('capacity_v3');
+    expect(result.rewards).toMatchObject({capacity_micro_usd:0, identity_withheld_micro_usd:75000000, usage_micro_usd:2800000, burn_micro_usd:97200000});
+    expect(result.weights).toEqual([{hotkey:'burn',weight:0.972},{hotkey:hot,weight:0.028}]);
+  } finally { await sql`TRUNCATE subnet_capacity_identity_policy`; }
+});

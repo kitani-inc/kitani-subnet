@@ -10,7 +10,7 @@ services:
     image: kitani-subnet-gateway:${TAG:-latest}
     command: ["bun", "/seed/dev-seed.ts"]
     environment: { DATABASE_URL: "postgres://kitani:dev-only@postgres:5432/kitani_subnet_test" }
-    volumes: [./dev-seed.ts:/seed/dev-seed.ts:ro, ../gateway/tests/api-schema.sql:/seed/api-schema.sql:ro]
+    volumes: [./dev-seed.ts:/seed/dev-seed.ts:ro, ../gateway/tests/api-schema.sql:/seed/api-schema.sql:ro, ../provider/schema:/seed/provider-schema:ro]
     depends_on: { postgres: { condition: service_healthy } }
     networks: [internal]
   gateway:
