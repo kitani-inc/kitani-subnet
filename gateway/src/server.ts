@@ -1,3 +1,4 @@
+import { startMinerBanRefresh } from './miner-bans';
 import { loadFairProfiles } from './fair-capacity';
 import { qualifiedRates, sampleServing, type ServingWindow } from './serving-capacity';
 import { RewardCapacity } from './reward-capacity';
@@ -419,4 +420,6 @@ every(config.livenessSeconds, h => hub.liveness(h));
 if (pilotSetting) every(300, h => hub.refreshOpenDevice(h));
 every(config.verifySeconds, h => hub.reverify(h));
 setInterval(() => hub.expire(), 60_000);
+// Operator bans from api2 (subnet_miner_bans) on top of KITANI_BANNED_*: newly banned miners are disconnected.
+startMinerBanRefresh(sql, () => hub.enforceBans());
 console.log(`kitani-subnet gateway on :${server.port} netuid=${config.netuid} tee=${config.tee} epoch_pubkey=${epochs.publicKey}`);

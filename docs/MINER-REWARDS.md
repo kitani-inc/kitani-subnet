@@ -83,3 +83,17 @@ Qualified ordinary open-tier picks use the rate of each available hotkey on the 
 The signed reward summary reports `fair_status`, `fair_from_epoch`, `fair_eligible`, `fair_covered` and `fair_serving_windows`. With complete eligible coverage, measured work and earning-epoch uptime allocate the 75% capacity pool. With partial coverage, only the previously earned capacity budget of the measured cohort is redistributed. The uncovered miners keep the existing calculation, including its coldkey grouping. With insufficient evidence the summary reports `awaiting_matched_serving_evidence`. Paid usage, refund recovery, version deductions and the burn destination retain their existing rules. A matched profile measures delivered service under the tested loads. It cannot identify a physical GPU.
 
 To roll back for future epochs, clear `KITANI_JOINT_CAPACITY_FROM_EPOCH` and recreate only the gateway. The prior signed results remain immutable.
+
+### Self traffic and bans
+
+A job earns no usage credit, in any scoring mode, when the paying account is linked to the serving miner.
+An account is linked to a wallet when an operator ties them in api2, or when the wallet paid the account in
+TAO or alpha. The miner is linked when its hotkey, or the coldkey in its liveness readiness evidence, is one
+of those wallets. Such requests are never routed to a linked miner in the first place: api2 sends the
+account's wallets in `x-kitani-avoid-wallets`. The signed result reports `self_traffic.excluded_jobs` and
+`excluded_usd` when any job was left out.
+
+Miners banned in api2's `subnet_miner_bans`, or in `KITANI_BANNED_HOTKEYS` / `KITANI_BANNED_COLDKEYS`, are
+refused at connection, skipped by routing, disconnected within a minute of a new ban, and gated at epoch
+close, so their weight is zero. A coldkey ban covers every hotkey whose readiness evidence names it.
+Conversation affinity is scoped to the paying account.

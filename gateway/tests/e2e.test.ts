@@ -17,6 +17,8 @@ import { toyGenerate } from './fake-miner';
 import { RateLimiter } from '../src/limits';
 import { Metrics } from '../src/metrics';
 import { connectMiner, makeFingerprint } from './fake-miner';
+import { setDatabaseBans } from '../src/miner-bans';
+import { encodeAddress } from '@polkadot/util-crypto';
 
 const MODEL = 'openai/gpt-oss-20b', INTERNAL = 'internal-test-key';
 const sql = testDatabase();
@@ -1026,3 +1028,32 @@ for (const [name, script] of uncheckables) for (const stream of [false, true])
     expect(await missingRecorded()).toBe(0);                                          // vLLM 0.27 does this honestly
     expect(hub.miners().find(x => x.hotkey === m.hotkey)?.models).toEqual([MODEL]);   // keeps serving
   });
+
+test('self traffic: a request never reaches a miner linked to the paying account, by hotkey or coldkey', async () => {
+  const cold = encodeAddress(new Uint8Array(32).fill(7), 42);
+  const a = await join_(honest), b = await join_(honest);
+  expect([a.verdict.type, b.verdict.type]).toEqual(['admit', 'admit']);
+  hub['byHotkey'].get(a.m.hotkey)!.owner = cold;   // registry owner of miner A
+  const send = (avoid: string, job: string) => fetch(base + '/internal/v1/chat/completions', { method: 'POST',
+    headers: { authorization: `Bearer ${INTERNAL}`, 'content-type': 'application/json', 'x-kitani-job-id': job,
+      'x-kitani-customer': 'user:attacker', 'x-kitani-avoid-wallets': avoid }, body: JSON.stringify(msg) });
+  for (let i = 0; i < 12; i++) expect((await send(cold, 'self_' + i)).status).toBe(200);
+  await Bun.sleep(50);
+  const served = await sql`SELECT DISTINCT hotkey FROM subnet_served WHERE job_id LIKE 'self_%'`;
+  expect(served.map((r: any) => r.hotkey)).toEqual([b.m.hotkey]);
+  // Every free miner is linked: the subnet declines (429) and api2 serves the request elsewhere.
+  expect((await send(`${cold},${b.m.hotkey}`, 'self_all')).status).toBe(429);
+  expect((await send('not-an-address', 'self_bad')).status).toBe(422);
+});
+
+test('self traffic: an operator ban disconnects a connected miner and keeps it out of routing', async () => {
+  const a = await join_(honest);
+  expect(a.verdict.type).toBe('admit');
+  try {
+    setDatabaseBans([a.m.hotkey], []);
+    expect(hub.pick(MODEL)).toBeNull();
+    hub.enforceBans();
+    await Bun.sleep(50);
+    expect(hub.miners().some(x => x.hotkey === a.m.hotkey)).toBe(false);
+  } finally { setDatabaseBans([], []); }
+});

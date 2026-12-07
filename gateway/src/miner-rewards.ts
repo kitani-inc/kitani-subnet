@@ -174,6 +174,7 @@ export async function rewardSettlement(
   apply: boolean,
   samples = new Map<string, VersionCounts>(),
   transition?: { from: number; fairFrom?:number; checks: Parameters<typeof readinessShares>[0] },
+  selfLinkedJobs: readonly string[] = [],
 ) {
   const start = new Date(epoch * epochMs),
     end = new Date((epoch + 1) * epochMs);
@@ -233,6 +234,8 @@ export async function rewardSettlement(
     SELECT s.hotkey,f.delta,floor(extract(epoch FROM f.funded_at)*1000/${epochMs})::bigint original_epoch
     FROM subnet_funding_events f JOIN subnet_served s ON s.job_id=f.job_id JOIN jobs j ON j.id=f.job_id
     WHERE f.occurred_at>=${reversalStart} AND f.occurred_at<${end} AND j.status='completed' AND coalesce(j.provider_earnings_usd,0)=0
+      -- Self traffic (the paying account is linked to the serving miner) earns no usage credit.
+      AND f.job_id NOT IN (SELECT jsonb_array_elements_text(${JSON.stringify(selfLinkedJobs)}::text::jsonb))
   ) SELECT a.hotkey,coalesce(sum(a.delta) FILTER(WHERE original_epoch=${epoch}),0)::text cash,
     round(coalesce(sum(-a.delta::numeric*p.usage_value/nullif(p.gross_cash,0)) FILTER(WHERE a.delta<0 AND original_epoch<${epoch}),0))::text AS reversal
     FROM amounts a LEFT JOIN subnet_reward_accounts p ON p.hotkey=a.hotkey AND p.epoch=a.original_epoch

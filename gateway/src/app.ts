@@ -15,6 +15,7 @@ import { MIN_SPOT_POSITIONS, minerRequest, type Position } from './verify';
 import type { RateLimiter } from './limits';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import type { Metrics } from './metrics';
+import { parseAvoidWallets } from './miner-bans';
 
 const MAX_OUTPUT = 32_768;
 const DEFAULT_OUTPUT = 4_096;
@@ -126,11 +127,13 @@ function tiersFor(request: Request, fallback: 'private' | 'open' = 'private') {
 
 /** Identifies a conversation by its stable start (system prompt + first user message), which every later turn
  *  repeats, so its requests go to the miner whose prefix cache already holds it. Kept in memory only, hashed. */
-function affinityKey(body: any): string | undefined {
+/** Conversation affinity, scoped to the customer: one account's prefix never pins another account's
+ *  requests, so a miner cannot claim a popular prefix by serving it once for itself. */
+function affinityKey(body: any, customer = ''): string | undefined {
   const msgs = Array.isArray(body?.messages) ? body.messages : [];
   const end = msgs.findIndex((m: any) => m?.role === 'user');
   if (end < 0) return undefined;
-  return createHash('sha256').update(JSON.stringify([body.model, body.tools ?? null, msgs.slice(0, end + 1)])).digest('base64url');
+  return createHash('sha256').update(JSON.stringify([customer, body.model, body.tools ?? null, msgs.slice(0, end + 1)])).digest('base64url');
 }
 
 const JOB_ID = /^[A-Za-z0-9_.:-]{1,128}$/;
@@ -159,6 +162,12 @@ export async function chat(deps: AppDeps, request: Request, zdr=false): Promise<
   const tiers = tiersFor(request, zdr?'open':deps.defaultTier);
   // `X-Kitani-Routing: ttft` (api2's ttft-first mode): prefer the miner with the lowest measured time to first token.
   const fastest = request.headers.get('x-kitani-routing')?.trim().toLowerCase() === 'ttft';
+  // Self traffic: api2 sends every wallet linked to the paying account. Miners whose hotkey or
+  // coldkey is one of them never serve the request.
+  let avoid: Set<string>;
+  try { avoid = parseAvoidWallets(request.headers.get('x-kitani-avoid-wallets')); }
+  catch { throw new ApiError(422, 'x-kitani-avoid-wallets is invalid.'); }
+  const customer = (request.headers.get('x-kitani-customer') ?? '').slice(0, 200);
   const window = zdr ? deps.supportWindow : undefined;
   const count = (hotkey:string,field:'eligible'|'picked'|'served') => {
     if (!window) return;
@@ -178,7 +187,10 @@ export async function chat(deps: AppDeps, request: Request, zdr=false): Promise<
       try {allowed=await deps.zdrPolicy.approvedHotkeys(hotkey => deps.hub.sessionOwner(hotkey), true);}
       catch {throw unavailable('ZDR approvals are unavailable.');}
     }
-    return deps.hub.pick(body.model,tiers,exclude,allowed,affinityKey(body),fastest,window && !exclude ? hot=>count(hot,'eligible') : undefined);
+    const linked = deps.hub.linkedHotkeys(avoid);
+    if (linked.size && !exclude) deps.metrics?.inc('kitani_subnet_self_linked_skips_total');
+    const skip = linked.size ? new Set([...linked, ...(exclude ?? [])]) : exclude;
+    return deps.hub.pick(body.model,tiers,skip,allowed,affinityKey(body, customer),fastest,window && !exclude ? hot=>count(hot,'eligible') : undefined);
   };
   if (!deps.hub.models(tiers).includes(body.model)) throw unavailable(`No subnet miner serves ${body.model}.`);
   if (Number(body.n ?? 1) !== 1) throw new ApiError(422, 'n must be 1.');
