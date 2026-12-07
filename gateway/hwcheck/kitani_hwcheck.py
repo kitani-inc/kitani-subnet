@@ -278,7 +278,8 @@ def is_inference(p: dict) -> bool:
 
 def zdr_findings(procs: list[dict], ports: list[int], mounts: list[str], logins: list[dict], gpu_pids: set[int],
                  inference_port: int | None, ssh_port: int, self_pids: set[int], read_environ=None) -> list[dict]:
-    """Each finding is a code the gateway treats as a ZDR failure, plus evidence. `read_environ(pid)`
+    """Findings include ZDR failures and review warnings; a proxy or extra port alone is not capture.
+    The gateway owns the classification. `read_environ(pid)`
     returns the variables of a process or None when this user may not read them (another user's)."""
     found = []
     names = {}
@@ -295,7 +296,7 @@ def zdr_findings(procs: list[dict], ports: list[int], mounts: list[str], logins:
         if base in EBPF or base.endswith("-bpfcc") or "/usr/share/bcc/" in joined or "bpftrace" in joined:
             found.append({"code": "ebpf_tracing", "pid": p["pid"], "tool": base})
         if base in PROXIES:
-            found.append({"code": "proxy_process", "pid": p["pid"], "tool": base})
+            found.append({"code": "proxy_process", "pid": p["pid"], "tool": base, "severity": "warning"})
         if is_inference(p):
             if p["tracer"]:
                 found.append({"code": "inference_traced", "pid": p["pid"], "tracer": p["tracer"]})
@@ -317,7 +318,7 @@ def zdr_findings(procs: list[dict], ports: list[int], mounts: list[str], logins:
     allowed = {ssh_port} | ({inference_port} if inference_port else set())
     for port in ports:
         if port not in allowed:
-            found.append({"code": "extra_listener", "port": port})
+            found.append({"code": "extra_listener", "port": port, "severity": "warning"})
     if any(o.startswith("hidepid=") and o != "hidepid=0" or o == "subset=pid" for o in mounts):
         found.append({"code": "proc_hidepid", "options": [o for o in mounts if o.startswith(("hidepid", "subset"))]})
     if logins:

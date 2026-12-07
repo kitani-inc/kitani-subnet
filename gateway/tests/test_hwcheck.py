@@ -65,7 +65,7 @@ class Zdr(unittest.TestCase):
                                read_environ=hw.environ_reader(root), **args)
 
     def codes(self, findings):
-        return sorted({f["code"] for f in findings if f.get("severity") != "info"})
+        return sorted({f["code"] for f in findings if f.get("severity") not in {"info", "warning"}})
 
     def test_clean_box_has_no_failures(self):
         with tempfile.TemporaryDirectory() as root:
@@ -108,9 +108,22 @@ class Zdr(unittest.TestCase):
             rec = struct.pack(hw.UTMP_FORMAT, hw.USER_PROCESS, 700, b"pts/0", b"ts/0", b"alice", b"203.0.113.9", 0, 0, 0, 0, 0, 0, 0, 0, 0, b"")
             write(root, "run/utmp", rec)
             codes = self.codes(self.scan(root, gpu_pids={100, 600}))
-            self.assertEqual(codes, sorted(["packet_capture", "proxy_process", "tracer_process", "ebpf_tracing", "inference_traced",
-                                            "request_logging_flag", "request_logging_env", "foreign_gpu_process", "extra_listener",
+            self.assertEqual(codes, sorted(["packet_capture", "tracer_process", "ebpf_tracing", "inference_traced",
+                                            "request_logging_flag", "request_logging_env", "foreign_gpu_process",
                                             "proc_hidepid", "interactive_login", "interactive_ssh_session"]))
+
+    def test_proxy_and_listener_presence_are_review_warnings_but_capture_still_fails(self):
+        with tempfile.TemporaryDirectory() as root:
+            proc(root, 100, "VLLM::EngineCor", "VLLM::EngineCore", environ=["PATH=/usr/bin"])
+            proc(root, 200, "cloudflared", "/usr/bin/cloudflared tunnel run")
+            write(root, "proc/net/tcp", "  sl  local_address rem_address   st\n   0: 00000000:1F90 00000000:0000 0A\n")
+            findings = self.scan(root, gpu_pids={100})
+            self.assertEqual(self.codes(findings), [])
+            self.assertEqual({f["code"] for f in findings if f.get("severity") == "warning"},
+                             {"proxy_process", "extra_listener"})
+            # A dual-use routing process is different from an explicit interception tool.
+            proc(root, 201, "mitmdump", "/usr/bin/mitmdump --mode reverse:http://127.0.0.1:8000")
+            self.assertEqual(self.codes(self.scan(root, gpu_pids={100})), ["packet_capture"])
 
     def test_unreadable_environment_is_reported_as_info_only(self):
         with tempfile.TemporaryDirectory() as root:

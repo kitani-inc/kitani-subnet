@@ -78,14 +78,15 @@ GPU never goes idle, a slow time is only a warning (`busy_timing`).
 
 ### Extra checks for ZDR miners
 
-A miner that serves zero-data-retention traffic also gets a scan of what its login can see. Any of
-these fails the check, and the miner loses ZDR routing (`subnet_zdr_providers.enabled = false`,
-`operator_blocked = true`) until an operator reviews it:
+A miner that serves zero-data-retention traffic also gets a scan of what its login can see. From
+the enforcement epoch, failures below fail the check and remove ZDR routing
+(`subnet_zdr_providers.enabled = false`, `operator_blocked = true`) pending operator review.
+Rows explicitly marked **Review warning** do not fail the check:
 
 | Code | What was seen |
 | --- | --- |
 | `packet_capture` | tcpdump, tshark, dumpcap, wireshark, ngrep, mitmproxy, sslsniff, sslsplit |
-| `proxy_process` | nginx, haproxy, envoy, socat, caddy, traefik, tinyproxy, squid, privoxy, mitmproxy/mitmdump/mitmweb |
+| `proxy_process` | **Review warning:** a proxy/tunnel process such as nginx, caddy or cloudflared; presence alone does not prove capture. Explicit interception tools also produce `packet_capture`. |
 | `tracer_process` | gdb, strace, ltrace, perf, py-spy, frida |
 | `inference_traced` | the inference server has a non-zero `TracerPid` |
 | `ebpf_tracing` | bpftrace, bpftool, bcc tools (`*-bpfcc`, `/usr/share/bcc/`) |
@@ -93,9 +94,15 @@ these fails the check, and the miner loses ZDR routing (`subnet_zdr_providers.en
 | `request_logging_env` | environment variables that do the same (`VLLM_LOGGING_LEVEL=DEBUG`, `VLLM_DEBUG_LOG_API_SERVER_RESPONSE`, ...) |
 | `foreign_gpu_process` | a GPU process that is not the inference server |
 | `unaccounted_vram` | GPU memory in use that no visible process accounts for (another container or VM) |
-| `extra_listener` | a listening TCP port other than SSH and the inference port |
+| `extra_listener` | **Review warning:** a listening TCP port other than SSH and the inference port; it may be a serving or management endpoint. |
 | `proc_hidepid` | `/proc` mounted with `hidepid` or `subset=pid`, which hides other processes from the scan |
 | `interactive_login`, `interactive_ssh_session` | someone else logged in on a terminal |
+
+Proxy and listener warnings stay visible in the status endpoint and logs but do not fail a check or
+revoke ZDR. Passing a check never grants or restores ZDR approval. Capture, inference tracing, request
+logging, hidden processes and foreign GPU work retain their failure classification. The gateway
+classifies findings by code and does not accept a report's severity field as permission to downgrade
+a failure.
 
 The scan only sees what a non-root user in the login's namespaces can see. Run the inference server
 under a user the checker can inspect: the same login, or with a readable `/proc/<pid>/environ`. If the
@@ -162,7 +169,7 @@ It then reads one line naming the output entries to return, answers it, frees GP
 Source: [`gateway/hwcheck/kitani_hwcheck.py`](../gateway/hwcheck/kitani_hwcheck.py), built by
 `gateway/src/hardware.ts` (`remoteCommand`). The current hash is printed by `kitani-miner-hardware info`
 and `GET /v1/subnet/hardware/checker`. At this commit it is
-`d5a51f4598b9412ab878a0f7b9b27a2f81aed670673047a411d44a35493cbf37`.
+`9bd2ab6ad07eac5b363eea7751dd017dab427063a237348b47bf4859a722a02a`.
 
 ## Effect on rewards
 
@@ -210,7 +217,7 @@ image and SSH access have been separately validated.
 
 ## Measured rollout status (December 7, 2026)
 
-The initial rollout is **shadow**, with no required epoch. Failures do not revoke ZDR or gate rewards.
+The initial rollout used **shadow**, with no required epoch. Check `/v1/subnet/hardware/checker` for the current mode and required epoch. During shadow mode or active grace, failures do not revoke ZDR or gate rewards.
 Hardware probe success is not a ZDR approval: process and listener findings must be reviewed separately.
 
 The published checker ran as a non-root user on rented real GPUs. Every run returned all 128 sampled
@@ -237,5 +244,4 @@ Before enforcement:
 The live GH200 Qwen miner completed signed registration and its automatic SSH check on December 7.
 Identity and matrix verification passed (2.1816 TFLOP/s, 95.6 GiB). The initial checker mislabeled
 `VLLM::EngineCore` as foreign; exact vLLM engine process titles are now recognized. The host's
-Cloudflared proxy and additional listening services remain ZDR findings pending policy review.
-This is not a fully passing ZDR check, and enforcement remains disabled.
+Cloudflared proxy and additional listening services remain visible review warnings. They do not prove capture and no longer fail the hardware check; explicit capture and request logging remain failures. Passing hardware verification does not grant or restore ZDR approval.
