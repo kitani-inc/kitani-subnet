@@ -13,7 +13,7 @@ test('timed windows use visible tokens, exclude peer prefill and require recover
 });
 
 test('skipped reservations return a reason for both directions without dispatch',async () => {
-  for (const reason of ['preemptible_probe_unavailable','routes_busy','offline_or_peer_group_changed']) {
+  for (const reason of ['preemptible_probe_unavailable','routes_busy','offline_or_draining','offline_or_peer_group_changed']) {
     const hub = {reserveEssayPair:() => reason} as unknown as Hub;
     const result = await runEssayPair(hub,{keys:['a','b'],model:'test/model'},count,()=>false);
     expect(result.forward.streams).toBe(0);

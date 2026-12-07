@@ -429,7 +429,6 @@ export class Hub {
     for (const s of this.byHotkey.values()) {
       const m = s.models.get(model);
       if (s.state !== 'serving' || s.draining || !m?.verified || m.holding || !tiers.has(s.tier) || exclude?.has(s.hello!.hotkey) || (allowed && !allowed.has(s.hello!.hotkey))) continue;
-      // A ban added after the miner connected applies at once, before the refresh disconnects it.
       if (isBlockedMiner(s.hello!.hotkey, s.owner)) continue;
       if (m.max > m.active) {
         if (s.essayAudit?.pauseRouting) { audit = s.essayAudit.controller; continue; }
@@ -676,6 +675,25 @@ export class Hub {
     for (const s of this.byHotkey.values())
       if (s.hello && (wallets.has(s.hello.hotkey) || (s.owner !== undefined && wallets.has(s.owner)))) out.add(s.hello.hotkey);
     return out;
+  }
+  /** Serving miners and what they advertise, for hardware checks: a capacity change triggers a recheck. */
+  hardwareView(): { hotkey: string; capacity: string; declaredDevices?: number; tee: boolean }[] {
+    return [...this.byHotkey.values()].filter(s => s.state === 'serving' && s.hello).map(s => ({
+      hotkey: s.hello!.hotkey, declaredDevices: s.hello!.gpu_work_devices,
+      // Informational only: TEE miners are SSH-checked too.
+      tee: !!this.o.attestor && s.tier === 'private' && s.attestedAt !== undefined,
+      capacity: [s.tier, s.hello!.gpu_work_devices ?? '', ...[...s.models].map(([id, m]) => id + '=' + m.max).sort()].join('|') }));
+  }
+  /** Stop routing new requests to a miner for a hardware check and wait (up to `waitMs`) for its
+   *  in-flight requests to finish, so the timed proof runs on an idle GPU. */
+  async holdForCheck(hotkey: string, waitMs: number): Promise<{ idle: boolean; release(): void }> {
+    const s = this.byHotkey.get(hotkey);
+    if (!s) return { idle: false, release() {} };
+    const slots = [...s.models.values()].filter(m => !m.holding);
+    for (const m of slots) m.holding = true;
+    const until = this.now() + waitMs;
+    while ([...s.models.values()].some(m => m.active > 0) && this.now() < until && this.byHotkey.get(hotkey) === s) await Bun.sleep(250);
+    return { idle: [...s.models.values()].every(m => m.active === 0), release() { for (const m of slots) m.holding = false; } };
   }
   /** Disconnect sessions banned since they connected; they are refused again on reconnect. */
   enforceBans() {

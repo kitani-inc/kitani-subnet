@@ -10,9 +10,12 @@ COPY --from=dependencies /app/node_modules ./node_modules
 COPY package.json ./
 COPY src ./src
 COPY schema ./schema
+# SSH hardware verification: the checker uploaded to miners, and the OpenSSH client that runs it.
+COPY hwcheck/kitani_hwcheck.py ./hwcheck/kitani_hwcheck.py
+RUN apt-get update && apt-get install -y --no-install-recommends openssh-client && rm -rf /var/lib/apt/lists/*
 # Fingerprints hold the hidden probe prompts: mounted at runtime, never baked into the image.
 RUN mkdir -p /app/fingerprints /app/tokenizers /var/lib/kitani-capacity && chown bun /var/lib/kitani-capacity /app/fingerprints /app/tokenizers && chmod 700 /var/lib/kitani-capacity
-RUN install -d -m 0700 -o bun /run/kitani-audit
+RUN install -d -m 0700 -o bun /run/kitani-audit && install -d -m 0700 -o bun /var/lib/kitani-hardware
 USER bun
 ENV NODE_ENV=production PORT=8090
 EXPOSE 8090

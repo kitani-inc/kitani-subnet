@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, beforeEach, expect, spyOn, test } from 'bun:test';
 import { createPublicKey, verify } from 'node:crypto';
 import { join } from 'node:path';
-import { testDatabase, initializeTestDatabase } from './db';
+import { enableZdr, testDatabase, initializeTestDatabase } from './db';
 import { ContextLimits } from '../src/context';
 import { Attestor } from '../src/attestation';
 import { GpuWorkPilot, type GpuRoundReport } from '../src/gpu-work-pilot';
@@ -20,7 +20,7 @@ import { connectMiner, makeFingerprint } from './fake-miner';
 import { setDatabaseBans } from '../src/miner-bans';
 import { encodeAddress } from '@polkadot/util-crypto';
 
-const MODEL = 'openai/gpt-oss-20b', INTERNAL = 'internal-test-key';
+const MODEL = 'openai/gpt-oss-20b', INTERNAL = 'internal-test-key', TEE_GPU = 'GPU-0a1b2c3d-0000-1111-2222-33334444aaaa';
 const sql = testDatabase();
 let clock = Date.UTC(2026, 11, 2);
 const epochs = new Epochs(sql, '22'.repeat(32), 129, 360, 'OWNER', () => clock);
@@ -31,7 +31,7 @@ const attestor = new Attestor('http://attest', (async (_: string, init: any) => 
   if (b.tdx_quote === 'ee01') return Response.json({ok:false,reason:'quote_invalid:failed to fetch collateral'});
   if (b.tdx_quote === 'ee02') return Response.json({ok:false,reason:'gpu_invalid:NRAS rejected the evidence'});
   const ok = b.tdx_quote.includes(b.expected_report_data);
-  return Response.json(ok ? { ok: true, gpus: 1 } : { ok: false, reason: 'report_data_mismatch' });
+  return Response.json(ok ? { ok: true, gpus: 1, gpu_uuids: [TEE_GPU] } : { ok: false, reason: 'report_data_mismatch' });
 }) as any);
 const registered = new Set<string>();
 const seeded = new Map<string, string>();
@@ -62,7 +62,7 @@ beforeEach(async () => {
   await sql`INSERT INTO models(id,context_length) VALUES(${MODEL},32768)`;
   deps.internalKey = INTERNAL; deps.defaultTier = undefined; context['context' as never] && (context as any).context.clear();
   deps.zdrPolicy = undefined; deps.spot = undefined; deps.limits = undefined; deps.metrics = undefined; deps.metricsToken = undefined; deps.draining = false;
-  (hub as any).o.allowSameIpPeers = false;
+  (hub as any).o.allowSameIpPeers = false; (hub as any).o.onAttested = undefined;
 });
 const join_ = async (b: any, models = [MODEL]) => { const m = await connectMiner(wsUrl, models, b); miners.push(m); return { m, verdict: await m.admitted }; };
 // api2 calling the gateway: internal key, its job id, the customer's request.
@@ -598,14 +598,6 @@ async function joinZdr(profile: typeof honest | typeof open, coldkey = owner) {
   try { return await join_(profile); } finally { hub['o'].isRegistered = original; }
 }
 
-async function enableZdr(hotkey: string, coldkey: string) {
-  await sql`INSERT INTO subnet_zdr_coldkeys(coldkey, status, verification_method, verification_source)
-    VALUES (${coldkey}, 'verified', 'sumsub', 'sumsub:production') ON CONFLICT DO NOTHING`;
-  await sql`INSERT INTO provider_sumsub_enrollments(environment,coldkey,status)
-    VALUES ('production',${coldkey},'approved') ON CONFLICT DO NOTHING`;
-  await sql`INSERT INTO subnet_zdr_providers(hotkey, coldkey, enabled) VALUES (${hotkey}, ${coldkey}, true)
-    ON CONFLICT (hotkey) DO UPDATE SET coldkey = EXCLUDED.coldkey, enabled = true, updated_at = now()`;
-}
 
 test('ZDR checks ownership, coldkey verification, blocks and per-hotkey consent on each dispatch', async () => {
   const { m } = await joinZdr(open);
@@ -615,7 +607,7 @@ test('ZDR checks ownership, coldkey verification, blocks and per-hotkey consent 
   deps.zdrPolicy = policy;
   expect((await zdrChat('wrong')).status).toBe(401);
   expect((await zdrChat()).status).toBe(429);
-  await enableZdr(m.hotkey, owner);
+  await enableZdr(sql, m.hotkey, owner);
   expect([...await policy.approvedHotkeys()]).toEqual([m.hotkey]);
 
   let replays = 0;
@@ -643,7 +635,7 @@ test('ownership reconciliation preserves valid enabled siblings when another hot
   const { m: first } = await joinZdr(open);
   const { m: sibling } = await joinZdr(open);
   const { m: moved } = await joinZdr(open);
-  for (const miner of [first, sibling, moved]) await enableZdr(miner.hotkey, owner);
+  for (const miner of [first, sibling, moved]) await enableZdr(sql, miner.hotkey, owner);
   const owners = { [first.hotkey]: owner, [sibling.hotkey]: owner, [moved.hotkey]: nextOwner };
   const policy = new DatabaseZdrPolicy(sql, async () => ({ owners, block: 100, synced_at: Date.now() / 1000 + 1 }));
   expect(await policy.disableObsoleteBindings()).toBe(1);
@@ -657,7 +649,7 @@ test('a transferred key loses the old grant and its old socket cannot use a new 
   let observedAt = Date.now() / 1000 - 60;
   const policy = new DatabaseZdrPolicy(sql, async () => ({ owners, synced_at: observedAt, block: 100 }));
   deps.zdrPolicy = policy;
-  await enableZdr(m.hotkey, owner);
+  await enableZdr(sql, m.hotkey, owner);
   owners[m.hotkey] = nextOwner;
   expect((await zdrChat()).status).toBe(429);
   expect(await policy.disableObsoleteBindings()).toBe(0); // The grant is newer than this snapshot.
@@ -668,14 +660,14 @@ test('a transferred key loses the old grant and its old socket cannot use a new 
   expect((await zdrChat()).status).toBe(429);
 
   owners[m.hotkey] = nextOwner;
-  await enableZdr(m.hotkey, nextOwner);
+  await enableZdr(sql, m.hotkey, nextOwner);
   expect((await policy.approvedHotkeys()).has(m.hotkey)).toBe(true);
   expect((await zdrChat()).status).toBe(429); // Socket still belongs to its old registration.
 });
 
 test('support reports effective consent read-only; dispatch persists a newly observed transfer', async () => {
   const { m } = await joinZdr(open);
-  await enableZdr(m.hotkey, owner);
+  await enableZdr(sql, m.hotkey, owner);
   const owners = { [m.hotkey]: nextOwner };
   const policy = new DatabaseZdrPolicy(sql, async () => ({ owners, block: 101, synced_at: Date.now() / 1000 + 0.5 }));
   deps.zdrPolicy = policy;
@@ -706,7 +698,7 @@ test('a genuinely attested miner also needs current ZDR consent', async () => {
   deps.zdrPolicy = new DatabaseZdrPolicy(sql, async () => ({ owners: { [m.hotkey]: owner }, block: 100, synced_at: Date.now() / 1000 }));
   expect(hub.teeVerified(m.hotkey)).toBe(true);
   expect((await zdrChat()).status).toBe(429);
-  await enableZdr(m.hotkey, owner);
+  await enableZdr(sql, m.hotkey, owner);
   const r = await zdrChat();
   expect(r.status).toBe(200);
   expect(r.headers.get('x-kitani-tier')).toBe('private');
