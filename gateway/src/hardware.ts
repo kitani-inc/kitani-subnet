@@ -228,7 +228,7 @@ export function evaluate(report: any, ctx: {
     const procs: any[] = Array.isArray(g.processes) ? g.processes : [];
     const kinds = procs.map(p => (report.gpu_processes ?? []).find((q: any) => q.pid === p.pid));
     if (kinds.filter(k => k?.inference).length > 1) failures.add('gpu_shared');
-    if (kinds.some(k => k && !k.inference)) { warnings.add('foreign_gpu_process'); zdr.add('foreign_gpu_process'); }
+    if (kinds.some(k => k && !k.inference && k.miner !== true)) { warnings.add('foreign_gpu_process'); zdr.add('foreign_gpu_process'); }
     if (procs.length && procs.every(p => Number.isFinite(p.used))) {
       const unaccounted = Number(g.memory_used) - procs.reduce((a, p) => a + Number(p.used), 0);
       if (unaccounted > Math.max(2 * 2 ** 30, 0.05 * Number(g.memory_total))) { warnings.add('unaccounted_vram'); zdr.add('unaccounted_vram'); }

@@ -559,3 +559,13 @@ test('duplicate entries or conflicting UUID/bus identities cannot satisfy a clai
   expect(judge(failedProof, { claimed: [UUID1] }).failures).toContain('proof_failed:insufficient_free_vram');
   expect(judge(report(NONCE), { claimed: [UUID1, UUID1] }).failures).toContain('duplicate_gpu');
 });
+
+
+test('official miner GPU process is allowed without allowing arbitrary Python', () => {
+  const r = report(NONCE, [gpu(UUID1, '0000:01:00.0')], {
+    gpu_processes: [{ pid: 100, name: 'python', inference: false, miner: true }],
+  });
+  expect(judge(r, { zdr: true }).ok).toBe(true);
+  Object.assign(r.gpu_processes[0], { miner: false });
+  expect(judge(r, { zdr: true }).failures).toContain('zdr:foreign_gpu_process');
+});
