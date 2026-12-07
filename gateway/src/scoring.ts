@@ -236,7 +236,7 @@ export class Epochs {
         if (apply || this.rewards.shadow) {
           const from = this.rewards.transitionFrom;
           const transition = from !== undefined && epoch >= from ? { from, checks, fairFrom:this.rewards.fairFrom } : undefined;
-          const settle = (db: SQL) => rewardSettlement(db, epoch, this.epochBlocks * 12000, this.ownerHotkey, stats, apply, samples, transition, self.jobs, identity, this.rewards?.paidFrom);
+          const settle = (db: SQL) => rewardSettlement(db, epoch, this.epochBlocks * 12000, this.ownerHotkey, stats, apply, samples, transition, self.jobs, identity, this.rewards?.paidFrom, this.rewards?.identityRedistributeFrom);
           if (apply) {
             try {
               const payout = await tx.savepoint(sp => settle(sp as unknown as SQL));

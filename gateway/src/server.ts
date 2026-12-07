@@ -74,6 +74,12 @@ if(paidSetting) {
   rewards.paidFrom=Number(paidSetting);
   await sql`SELECT 1 FROM subnet_paid_rosters LIMIT 0`;
 }
+const identityRedistribute=process.env.KITANI_IDENTITY_REDISTRIBUTE_FROM_EPOCH;
+if(identityRedistribute) {
+  if(!/^[1-9]\d{0,8}$/.test(identityRedistribute)||!rewards?.transitionFrom||Number(identityRedistribute)<rewards.transitionFrom)
+    throw Error('Invalid identity capacity redistribution epoch');
+  rewards.identityRedistributeFrom=Number(identityRedistribute);
+}
 let paidRosters:PaidRosters|undefined;
 if (rewards) {
   if (config.netuid !== 132 || !config.ownerHotkey) throw Error('Capacity rewards require SN132 and its burn hotkey');
