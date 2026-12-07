@@ -446,7 +446,7 @@ export function serve(deps: AppDeps, port: number) {
         }
         if (url.pathname === '/v1/subnet/epochs/latest' && request.method === 'GET') return Response.json(await deps.epochs.latest());
         if (url.pathname === '/v1/subnet/leaderboard' && request.method === 'GET' && url.searchParams.get('view') === 'capacity')
-          return Response.json(deps.paidRosters?.view() ?? {policy:'off'}, {headers:{'cache-control':'no-store'}});
+          return Response.json((url.searchParams.has('hotkey')?deps.paidRosters?.lookup((url.searchParams.get('hotkey')??'').slice(0,64)):deps.paidRosters?.view()) ?? {policy:'off'}, {headers:{'cache-control':'no-store'}});
         if (url.pathname === '/v1/subnet/leaderboard' && request.method === 'GET' && url.searchParams.get('view') === 'demand') {
           const now = Date.now();
           if (!demandCache || now >= demandCache.until) {

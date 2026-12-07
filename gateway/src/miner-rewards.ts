@@ -1,4 +1,4 @@
-import { readRoster, rosterCapacity, rosterReadiness } from './paid-roster';
+import { planRoster, readRoster, rosterCapacity, rosterReadiness } from './paid-roster';
 import type { SQL } from 'bun';
 import type { IdentitySamples } from './reward-identity';
 import { fairScores, loadFairProfiles } from './fair-capacity';
@@ -213,7 +213,8 @@ export async function rewardSettlement(
   let paidSummary: {allocation_basis?:string;paid_roster_status:string;paid_roster_epoch:number;paid_positions:number;paid_units:number;target_units:number;paid_roster_blockers:string[]} | undefined;
   let usePaidRoster=false;
   if(paidRosterFrom!==undefined&&epoch>=paidRosterFrom) {
-    const plan=await readRoster(sql,epoch,epochMs);
+    const published=await readRoster(sql,epoch,epochMs);
+    const plan=published??planRoster(epoch,[],epoch*epochMs);
     if(!plan||!transition)throw Error('paid_roster_unavailable');
     const readiness=rosterReadiness(plan);usePaidRoster=readiness.ready;
     if(usePaidRoster) {
@@ -221,7 +222,7 @@ export async function rewardSettlement(
       const paid=rosterCapacity(plan,stats,owners);scale=paid.scale;
       for(const [key,score] of paid.scores)capacity.set(key,score);
     }
-    paidSummary={...(usePaidRoster?{allocation_basis:'paid_positions_v1'}:{}),paid_roster_status:usePaidRoster?'active':'waiting_for_coverage',paid_roster_epoch:epoch,paid_positions:plan.members.length,paid_units:plan.filledUnits,target_units:plan.totalUnits,paid_roster_blockers:readiness.blockers};
+    paidSummary={...(usePaidRoster?{allocation_basis:'paid_positions_v1'}:{}),paid_roster_status:usePaidRoster?'active':published?'waiting_for_coverage':'no_announced_assignment',paid_roster_epoch:epoch,paid_positions:plan.members.length,paid_units:plan.filledUnits,target_units:plan.totalUnits,paid_roster_blockers:readiness.blockers};
   }
   if(!usePaidRoster && transition && epoch >= transition.from) {
     const { shares, groups, owners } = readinessShares(transition.checks, stats, owner);

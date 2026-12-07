@@ -370,7 +370,8 @@ test('paid roster settlement preserves old payouts while unfilled, then pays ass
   expect(active.weights.find(w=>w.hotkey===glm.hotkey)!.weight).toBeCloseTo(6/98);
   // Epoch identity is mandatory: never infer yesterday's assignments from today's plan.
   await sql`DELETE FROM subnet_paid_rosters WHERE epoch=${epoch+1}`;
-  await expect(rewardSettlement(sql,epoch+1,ms,'burn',stats,false,new Map(),{from:epoch,checks},[],undefined,epoch)).rejects.toThrow('paid_roster_unavailable');
+  const missed=await rewardSettlement(sql,epoch+1,ms,'burn',stats,false,new Map(),{from:epoch,checks},[],undefined,epoch);
+  expect(missed.summary.paid_roster_status).toBe('no_announced_assignment');
 });
 
 test('identity reserve goes only to fully eligible capacity and never lifts the usage cap',()=>{

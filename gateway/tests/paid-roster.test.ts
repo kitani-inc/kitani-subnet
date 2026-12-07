@@ -88,12 +88,31 @@ test('replay requires publication before the epoch and a matching epoch identity
   await sql`DELETE FROM subnet_paid_rosters WHERE epoch=${epoch}`;
 });
 test('an empty next-epoch roster is frozen, remains inactive and is not regenerated',async()=>{
-  let now=epoch*ms-600000;
+  let now=epoch*ms-86_400_000-600000;
   const manager=new PaidRosters(sql,epoch,ms,()=>[],()=>now);
   await manager.refresh();expect(manager.preview!.members).toHaveLength(0);
   expect(await readRoster(sql,epoch,ms)).toEqual(manager.preview);
   const frozen=manager.preview;
+  expect(manager.view().upcoming?.epoch).toBe(epoch);
+  expect((await readRoster(sql,epoch+19,ms))?.members).toEqual(frozen?.members);
+  expect(await readRoster(sql,epoch+20,ms)).toBeUndefined();
   now+=301000;await manager.refresh();expect(manager.preview).toEqual(frozen);
   now=epoch*ms+1000;await manager.refresh();expect(manager.active()).toBeUndefined();
   expect(manager.view().activation).toContain('previous allocation');
+});
+
+test('qualification admits just one of twenty selections and rotates eligible owners',()=>{
+  const manager=new PaidRosters(sql,epoch,ms,()=>[],()=>123);
+  const candidate=completeCandidates()[0];
+  Object.assign(manager,{lastPreview:123,candidates:['a','b','blocked'].map(h=>({...candidate,owner:h,hotkey:h,requests:0}))});
+  const choices=Array.from({length:40},()=>manager.trial(candidate.model,[['a',4],['b',4]]));
+  expect(choices.filter(Boolean)).toEqual(['a','b']);
+  expect(choices[19]).toBe('a');
+});
+test('a missed notice window cannot publish a late assignment',async()=>{
+  const first=epoch+100;
+  const manager=new PaidRosters(sql,first,ms,()=>[],()=>first*ms-1);
+  await manager.refresh();
+  expect(await readRoster(sql,first,ms)).toBeUndefined();
+  expect(manager.view().upcoming).toBeNull();
 });

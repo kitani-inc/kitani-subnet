@@ -50,7 +50,7 @@ Known miner-linked customers are excluded; this cannot prove that every undisclo
 self-funded account has been found. Requests/prompts/responses are never read.
 
 Selection fills the scarcest model first, prefers operator diversity, then higher
-observed concurrency (capped at the reference), lower p95 completion time and hotkey
+observed concurrency (capped at the reference), lower measured normalized service time (prompt-adjusted time to first token plus the time to decode 32 tokens) and hotkey
 order. One hotkey or physical GPU cannot earn positions across several models.
 Distinct verified GPUs belonging to one operator can qualify for multiple positions.
 There is no guaranteed assignment or income; do not rent equipment on that assumption.
@@ -61,21 +61,32 @@ There is no guaranteed assignment or income; do not rent equipment on that assum
 cutoff. Leave it unset to disable the feature. Publish targets and give advance notice
 before that epoch. The existing SSH hardware deadline is independent and unchanged.
 
-Every roster is frozen in `subnet_paid_rosters` before its earning epoch, in the last
-15 minutes before the boundary. Published snapshots cannot be updated or deleted by
-the application role. Candidate previews can change until frozen. The public view is:
+Operators can check the [paid roster and hotkey lookup](https://subnet.kitani.ai/#roster).
+The page distinguishes the current assignment, the next published assignment, and a provisional
+preview. Enter a public hotkey to see qualification progress per model. For review, email
+outreach@kitani.ai with the hotkey, model and epoch.
 
-`GET /v1/subnet/leaderboard?view=capacity`
+Assignments last 20 epochs (24 hours at the configured tempo). The gateway publishes the
+whole term in one database transaction at least 24 hours before it begins. A missed
+publication retains the previous payout formula for the affected term. Ordinary selection
+cannot demote an assigned miner during its term. Integrity, privacy, service availability
+and hardware checks continue throughout. The database application role can only read or
+insert snapshots.
 
-It exposes target/filled positions, readiness blockers, public hotkeys and assignment
-roles. It omits operator coldkeys and GPU identifiers. It is not cached.
+Every twentieth qualifying routing decision offers an opportunity to a healthy, verified
+miner still below 100 funded requests. Opportunities rotate across available owners and
+their hotkeys, respecting privacy, capacity, affinity and fastest-routing requests.
+Qualification traffic earns the usual usage award on funded work. The opportunity depends
+on real customer demand. Reliability also uses gateway dispatch failures and timeouts,
+including failed attempts with no charge. With 20 or more attempts, failures above 1%
+exclude a candidate. Dispatch observations cover the most recent 24 hourly buckets
+since gateway startup. Speed ranking uses observations from at least five timed responses.
 
 The new allocation applies only when the frozen roster covers **all five models**:
 all primary and reserve positions, primary demonstrated slots >=125% of baseline
 p99, at least two operators per model, and >=80% of reference GPU units overall.
 An unready snapshot keeps the prior allocation for that epoch and reports
-`paid_roster_status=waiting_for_coverage`. It also leaves routing unchanged. A missing
-snapshot after the earliest epoch defers settlement rather than inventing assignments.
+`paid_roster_status=waiting_for_coverage`. It also leaves routing unchanged. A missing snapshot retains the prior formula.
 The same prospective rule is evaluated each epoch; a coverage shortfall restores the
 previous allocation for that epoch. Existing signed epochs are never rewritten.
 
