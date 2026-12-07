@@ -1,4 +1,5 @@
 import { startMinerBanRefresh } from './miner-bans';
+import { hardwareConfig, HardwareStore, HardwareVerifier, loadChecker, SshRunner } from './hardware';
 import { loadFairProfiles } from './fair-capacity';
 import { qualifiedRates, sampleServing, type ServingWindow } from './serving-capacity';
 import { RewardCapacity } from './reward-capacity';
@@ -207,7 +208,43 @@ const minerUids = registryDisabled ? undefined : async () => {
   if (!response.ok) throw new Error(`Registry UID lookup returned ${response.status}`);
   return await response.json() as Record<string, number>;
 };
-const deps = { minerUids, zdrPolicy, context, hub, epochs, spot, tokenizers, metrics, metricsToken: config.metricsToken, draining: false, trustProxy: config.trustProxy, defaultTier: config.defaultTier,
+// SSH hardware verification (docs/HARDWARE.md). Off unless KITANI_HARDWARE_MODE is shadow or active.
+const hwConfig = hardwareConfig(process.env);
+let hardware: { config: NonNullable<typeof hwConfig>; store: HardwareStore; checker: Awaited<ReturnType<typeof loadChecker>> } | undefined;
+if (hwConfig) {
+  try { await sql.unsafe(await Bun.file(join(import.meta.dir, '../schema/106-hardware.sql')).text()); }
+  catch (e: any) {
+    if (e?.errno !== '42501') throw e;
+    await sql`SELECT 1 FROM subnet_hardware_hosts, subnet_gpu_claims, subnet_hardware_results LIMIT 0`;
+  }
+  if (!(await Bun.file(hwConfig.keyFile).exists())) throw new Error('KITANI_HARDWARE_SSH_KEY_FILE not found: the operator installs the checker key');
+  hardware = { config: hwConfig, store: new HardwareStore(sql), checker: await loadChecker() };
+  if (hwConfig.requiredFrom !== undefined) epochs.hardwareRequired = { from: hwConfig.requiredFrom, passed: (a, b) => hardware!.store.passed(a, b) };
+  const runner = new SshRunner(hwConfig.keyFile, hwConfig.stateDir);
+  let zdrMiners: ReadonlySet<string> = new Set();
+  const verifier = new HardwareVerifier({
+    mode: hwConfig.mode, store: hardware.store, runner, checker: hardware.checker, floors: hwConfig.floors,
+    currentEpoch: () => epochs.current(), requiredFrom: hwConfig.requiredFrom, concurrency: hwConfig.concurrency,
+    meanIntervalMs: hwConfig.meanIntervalMs, forget: hotkey => runner.forget(hotkey),
+    hooks: {
+      miners: () => hub.hardwareView().map(m => ({ ...m, zdr: zdrMiners.has(m.hotkey) })),
+      hold: (hotkey, waitMs) => hub.holdForCheck(hotkey, waitMs),
+      record: (hotkey, ok, detail) => epochs.recordCheck(hotkey, 'hardware', ok, undefined, detail),
+    },
+  });
+  const tick = async () => {
+    if (deps.draining) return;
+    try {
+      zdrMiners = await zdrPolicy.approvedHotkeys(h => hub.sessionOwner(h)).catch(() => zdrMiners);
+      await verifier.tick();
+    } catch (e: any) { console.error('hardware_tick_failed', e?.message); }
+  };
+  // In-flight hotkeys and the concurrency cap are guarded by the verifier; slow checks must not
+  // delay a newly registered host when a slot is available.
+  setInterval(() => void tick(), 15_000).unref();
+  console.info(JSON.stringify({ event: 'hardware_verification', mode: hwConfig.mode, checker_sha256: hardware.checker.sha256, required_from_epoch: hwConfig.requiredFrom ?? null }));
+}
+const deps = { hardware, minerUids, zdrPolicy, context, hub, epochs, spot, tokenizers, metrics, metricsToken: config.metricsToken, draining: false, trustProxy: config.trustProxy, defaultTier: config.defaultTier,
   limits: { handshakes: new RateLimiter(30, 30) }, supportToken:process.env.KITANI_SUPPORT_GATEWAY_TOKEN, internalKey: config.internalKey };
 await startMinerBanRefresh(sql, () => hub.enforceBans());
 const server = serve(deps, config.port);

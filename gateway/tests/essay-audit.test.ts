@@ -12,20 +12,18 @@ test('timed windows use visible tokens, exclude peer prefill and require recover
   expect(essayWindows(points,'x'.repeat(265),count,1100,1600,1610,2700).during).toBeNull();
 });
 
-test('offline, busy and legacy peers are skipped in both directions before dispatch',async () => {
-  for (const state of [{version:'0.2.2',active:0,peer:'shared'}, {version:'0.2.5',active:1,peer:'shared'}, {version:'0.2.5',active:0,peer:null}]) {
-    const hub = {auditPeer:() => state.peer,supportState:() => ({serving:true,tier:'open',version:state.version,
-      supportsServingProbe:true,models:[{id:'test/model',verified:true,max:2,active:state.active}]})} as unknown as Hub;
+test('reservation failures skip both directions before dispatch',async () => {
+  for (const status of ['offline_or_draining','routes_busy','preemptible_probe_unavailable']) {
+    const hub = {reserveEssayPair:() => status} as unknown as Hub;
     const result = await runEssayPair(hub,{keys:['a','b'],model:'test/model'},count,()=>false);
-    expect(result.forward.streams).toBe(0);
-    expect(result.reverse.streams).toBe(0);
-    expect(result.forward.status).toBe(result.reverse.status);
+    expect(result.forward).toMatchObject({streams:0,status});
+    expect(result.reverse).toMatchObject({streams:0,status});
   }
 });
 
 test('loss of the idle session interrupts the stream and yields no throughput verdict',async () => {
   let eligible = true;
-  const hub = {auditPeer:()=>'shared',supportState:()=>({serving:true,tier:'open',version:'0.2.5',supportsServingProbe:true,
+  const hub = {reserveEssayPair:()=>()=>eligible,auditPeer:()=>'shared',supportState:()=>({serving:true,tier:'open',version:'0.2.5',supportsServingProbe:true,
     models:[{id:'test/model',verified:true,max:2,active:eligible?0:1}]}),capacityObservation:()=>({uninterrupted:()=>eligible}),
     async *serveCapacityProbe(_key:string,_body:unknown,signal:AbortSignal) {
       yield {choices:[{delta:{content:'Cats'}}]};
@@ -36,5 +34,5 @@ test('loss of the idle session interrupts the stream and yields no throughput ve
   } as unknown as Hub;
   const result = await runEssayPair(hub,{keys:['a','b'],model:'test/model'},count,()=>false);
   expect(result.forward).toMatchObject({status:'customer_or_route_interruption',streams:1});
-  expect(result.reverse).toMatchObject({status:'routes_busy',streams:0});
+  expect(result.reverse).toMatchObject({status:'customer_or_route_interruption',streams:0});
 });

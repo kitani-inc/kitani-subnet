@@ -676,6 +676,25 @@ export class Hub {
       if (s.hello && (wallets.has(s.hello.hotkey) || (s.owner !== undefined && wallets.has(s.owner)))) out.add(s.hello.hotkey);
     return out;
   }
+  /** Serving miners and what they advertise, for hardware checks: a capacity change triggers a recheck. */
+  hardwareView(): { hotkey: string; capacity: string; declaredDevices?: number; tee: boolean }[] {
+    return [...this.byHotkey.values()].filter(s => s.state === 'serving' && s.hello).map(s => ({
+      hotkey: s.hello!.hotkey, declaredDevices: s.hello!.gpu_work_devices,
+      // Informational only: TEE miners are SSH-checked too.
+      tee: !!this.o.attestor && s.tier === 'private' && s.attestedAt !== undefined,
+      capacity: [s.tier, s.hello!.gpu_work_devices ?? '', ...[...s.models].map(([id, m]) => id + '=' + m.max).sort()].join('|') }));
+  }
+  /** Stop routing new requests to a miner for a hardware check and wait (up to `waitMs`) for its
+   *  in-flight requests to finish, so the timed proof runs on an idle GPU. */
+  async holdForCheck(hotkey: string, waitMs: number): Promise<{ idle: boolean; release(): void }> {
+    const s = this.byHotkey.get(hotkey);
+    if (!s) return { idle: false, release() {} };
+    const slots = [...s.models.values()].filter(m => !m.holding);
+    for (const m of slots) m.holding = true;
+    const until = this.now() + waitMs;
+    while ([...s.models.values()].some(m => m.active > 0) && this.now() < until && this.byHotkey.get(hotkey) === s) await Bun.sleep(250);
+    return { idle: [...s.models.values()].every(m => m.active === 0), release() { for (const m of slots) m.holding = false; } };
+  }
   /** Disconnect sessions banned since they connected; they are refused again on reconnect. */
   enforceBans() {
     for (const s of [...this.sessions.values()])

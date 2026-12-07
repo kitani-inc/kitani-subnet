@@ -8,6 +8,6 @@ export function testDatabase() {
   return database(url);
 }
 export async function initializeTestDatabase(sql: ReturnType<typeof database>) {
-  for (const f of ['tests/api-schema.sql', 'schema/100-subnet.sql', 'schema/101-subnet-zdr.sql', 'schema/104-coldkey-zdr.sql']) await sql.unsafe(await Bun.file(join(import.meta.dir, '..', f)).text());
-  await sql.unsafe('TRUNCATE models, jobs, api_keys, subnet_served, subnet_checks, subnet_epochs, subnet_verifications, subnet_zdr_providers, subnet_zdr_coldkeys, subnet_zdr_legacy_migration, subnet_miner_bans, subnet_customer_wallets');
+  for (const f of ['tests/api-schema.sql', 'schema/100-subnet.sql', 'schema/101-subnet-zdr.sql', 'schema/104-coldkey-zdr.sql', '../provider/schema/103-provider.sql', '../provider/schema/104-provider-coldkeys.sql', 'schema/106-verified-capacity.sql', 'schema/106-hardware.sql']) await sql.unsafe(await Bun.file(join(import.meta.dir, '..', f)).text());
+  await sql.unsafe('TRUNCATE models, jobs, api_keys, subnet_served, subnet_checks, subnet_epochs, subnet_verifications, subnet_zdr_providers, subnet_zdr_coldkeys, subnet_zdr_legacy_migration, subnet_miner_bans, subnet_customer_wallets, subnet_hardware_hosts, subnet_gpu_claims, subnet_hardware_results, subnet_capacity_identity_policy');
 }

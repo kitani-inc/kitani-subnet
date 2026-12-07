@@ -15,6 +15,7 @@ test = ["pytest"]
 [project.scripts]
 kitani-miner = "kitani_miner.main:main"
 kitani-miner-check = "kitani_miner.check:main"
+kitani-miner-hardware = "kitani_miner.hardware:main"
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 

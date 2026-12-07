@@ -85,6 +85,8 @@ The image accepts only these keys. Use a dedicated hotkey for each machine.
   the token-spread test again.
 - Usage is counted by the gateway with the model's own tokenizer; what your server reports is ignored.
 - Set `max_concurrency` to what your GPU can sustain. Timeouts and errors move traffic to others.
+- Hardware: once enabled, the gateway verifies your GPUs over SSH with a published checker. One GPU
+  counts for one hotkey only, and a failed check zeroes the epoch. See [HARDWARE.md](HARDWARE.md).
 - Several gateways for redundancy: pass `--gateway` more than once; concurrency is split between them.
 
 ## 5. Troubleshooting

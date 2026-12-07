@@ -16,6 +16,7 @@ import type { RateLimiter } from './limits';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import type { Metrics } from './metrics';
 import { parseAvoidWallets } from './miner-bans';
+import { hardwareRoutes, type HardwareConfig, type HardwareStore } from './hardware';
 
 const MAX_OUTPUT = 32_768;
 const DEFAULT_OUTPUT = 4_096;
@@ -40,6 +41,8 @@ export interface AppDeps {
   defaultTier?: 'private' | 'open';
   /** Each model's own tokenizer, for billing. */
   tokenizers?: Map<string, { count(text: string): number }>;
+  /** SSH hardware verification (docs/HARDWARE.md); unset = its endpoints answer 404. */
+  hardware?: { config: HardwareConfig; store: HardwareStore; checker: { sha256: string } };
 }
 
 export function clientIp(request: Request, peer: string, trustProxy: boolean) {
@@ -434,6 +437,10 @@ export function serve(deps: AppDeps, port: number) {
           if (!deps.metrics || !deps.metricsToken || request.headers.get('authorization') !== `Bearer ${deps.metricsToken}`)
             return new Response('Not found', { status: 404 });
           return new Response(deps.metrics.render(), { headers: { 'content-type': 'text/plain; version=0.0.4' } });
+        }
+        if (url.pathname.startsWith('/v1/subnet/hardware')) {
+          const ip = clientIp(request, server.requestIP(request)?.address ?? '', !!deps.trustProxy);
+          return (await hardwareRoutes(request, url, { ...deps.hardware, allow: () => !deps.limits || deps.limits.handshakes.take(ip) }))!;
         }
         if (url.pathname === '/v1/subnet/epochs/latest' && request.method === 'GET') return Response.json(await deps.epochs.latest());
         if (url.pathname === '/v1/subnet/leaderboard' && request.method === 'GET' && url.searchParams.get('view') === 'demand') {

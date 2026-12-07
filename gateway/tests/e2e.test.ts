@@ -20,7 +20,7 @@ import { connectMiner, makeFingerprint } from './fake-miner';
 import { setDatabaseBans } from '../src/miner-bans';
 import { encodeAddress } from '@polkadot/util-crypto';
 
-const MODEL = 'openai/gpt-oss-20b', INTERNAL = 'internal-test-key';
+const MODEL = 'openai/gpt-oss-20b', INTERNAL = 'internal-test-key', TEE_GPU = 'GPU-0a1b2c3d-0000-1111-2222-33334444aaaa';
 const sql = testDatabase();
 let clock = Date.UTC(2026, 11, 2);
 const epochs = new Epochs(sql, '22'.repeat(32), 129, 360, 'OWNER', () => clock);
@@ -31,7 +31,7 @@ const attestor = new Attestor('http://attest', (async (_: string, init: any) => 
   if (b.tdx_quote === 'ee01') return Response.json({ok:false,reason:'quote_invalid:failed to fetch collateral'});
   if (b.tdx_quote === 'ee02') return Response.json({ok:false,reason:'gpu_invalid:NRAS rejected the evidence'});
   const ok = b.tdx_quote.includes(b.expected_report_data);
-  return Response.json(ok ? { ok: true, gpus: 1 } : { ok: false, reason: 'report_data_mismatch' });
+  return Response.json(ok ? { ok: true, gpus: 1, gpu_uuids: [TEE_GPU] } : { ok: false, reason: 'report_data_mismatch' });
 }) as any);
 const registered = new Set<string>();
 const seeded = new Map<string, string>();
@@ -62,7 +62,7 @@ beforeEach(async () => {
   await sql`INSERT INTO models(id,context_length) VALUES(${MODEL},32768)`;
   deps.internalKey = INTERNAL; deps.defaultTier = undefined; context['context' as never] && (context as any).context.clear();
   deps.zdrPolicy = undefined; deps.spot = undefined; deps.limits = undefined; deps.metrics = undefined; deps.metricsToken = undefined; deps.draining = false;
-  (hub as any).o.allowSameIpPeers = false;
+  (hub as any).o.allowSameIpPeers = false; (hub as any).o.onAttested = undefined;
 });
 const join_ = async (b: any, models = [MODEL]) => { const m = await connectMiner(wsUrl, models, b); miners.push(m); return { m, verdict: await m.admitted }; };
 // api2 calling the gateway: internal key, its job id, the customer's request.

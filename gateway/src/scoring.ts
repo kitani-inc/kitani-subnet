@@ -141,6 +141,9 @@ export function computeWeights(
 export class Epochs {
   versionPolicy?: VersionPolicy;
   verifyRewardBurn?: () => Promise<number>;
+  /** From epoch `from`, a miner needs a passing active hardware check (docs/HARDWARE.md) within the
+   *  epoch or the 24 hours before it; otherwise it is gated like any failed check. */
+  hardwareRequired?: { from: number; passed(from: Date, to: Date): Promise<Set<string>> };
   private signer;
   constructor(private sql: SQL, seedHex: string, private netuid: number, private epochBlocks: number, private ownerHotkey: string,
     private now = () => Date.now(), private workFromEpoch = Infinity, private livenessSeconds = 300, private rewards?: RewardMode) { this.signer = signingKey(seedHex); }
@@ -193,6 +196,12 @@ export class Epochs {
     if (existing) return { payload: existing.payload as string, signature: existing.signature as string };
     const checks = await this.sql`SELECT hotkey,CASE WHEN detail LIKE 'admission:%' THEN 'admission' ELSE kind END AS kind,ok,capacity_identity_eligible,CASE WHEN kind='liveness' THEN detail END AS detail
       FROM subnet_checks WHERE epoch=${epoch}`;
+    if (this.hardwareRequired && epoch >= this.hardwareRequired.from) {
+      const epochMs = this.epochBlocks * 12_000;
+      const passed = await this.hardwareRequired.passed(new Date(epoch * epochMs - 24 * 3600_000), new Date((epoch + 1) * epochMs));
+      for (const hotkey of new Set<string>(checks.map((c: any) => String(c.hotkey))))
+        if (!passed.has(hotkey)) checks.push({ hotkey, kind: 'hardware', ok: false, detail: null });
+    }
     // Paid USD per miner = api2's final charge for each job it served; unsettled or failed jobs count 0.
     // The customer is the billing account (every key of one user), or the key when it has no user.
     // Self traffic: jobs paid by an account linked to the serving miner (its hotkey or coldkey) count 0.

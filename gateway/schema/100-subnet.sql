@@ -27,7 +27,7 @@ CREATE TABLE IF NOT EXISTS subnet_epochs (
 );
 ALTER TABLE subnet_checks DROP CONSTRAINT IF EXISTS subnet_checks_kind_check;
 ALTER TABLE subnet_checks ADD CONSTRAINT subnet_checks_kind_check
-  CHECK (kind IN ('liveness','verify','attest','spot','verifier'));
+  CHECK (kind IN ('liveness','verify','attest','spot','verifier','hardware'));
 CREATE INDEX IF NOT EXISTS subnet_checks_hotkey ON subnet_checks(hotkey, created_at);
 -- Verification work done by a miner acting as a spot-check verifier.
 CREATE TABLE IF NOT EXISTS subnet_verifications (
