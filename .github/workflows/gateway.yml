@@ -1,0 +1,35 @@
+name: Gateway
+on:
+  pull_request:
+    paths: ['gateway/**', '.github/workflows/gateway.yml']
+  push:
+    branches: [main]
+    paths: ['gateway/**', '.github/workflows/gateway.yml']
+permissions:
+  contents: read
+jobs:
+  gateway:
+    runs-on: ubuntu-latest
+    container: oven/bun:1.4.2
+    services:
+      postgres:
+        image: postgres:17-bookworm
+        env:
+          POSTGRES_DB: kitani_subnet_test
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ci-only
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      TEST_DATABASE_URL: postgres://postgres:ci-only@postgres:5432/kitani_subnet_test
+    defaults:
+      run:
+        working-directory: gateway
+    steps:
+      - uses: actions/checkout@v4
+      - run: bun install --frozen-lockfile
+      - run: bun run typecheck
+      - run: bun test
