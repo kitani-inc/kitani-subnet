@@ -164,12 +164,12 @@ sha256sum "$d/k.py" | cut -c1-64;
 env -i PATH=/usr/local/bin:/usr/bin:/bin python3 -I "$d/k.py" --nonce <64 hex> [--gpus <uuids>] [--zdr --ssh-port <port> [--inference-port <port>]]
 ```
 
-The checker needs only Python 3 and the NVIDIA driver, with no packages. It prints one JSON report.
+The checker needs only Python 3 and the NVIDIA driver, with no packages. Container-visible claimed GPUs must agree across NVML, procfs and CUDA; extra unclaimed host devices in procfs do not fail the check. The proof needs at least 704 MiB free after CUDA context/module creation, keeping 512 MiB reserved and reusing the fill allocation for its three matrices. It prints one JSON report.
 It then reads one line naming the output entries to return, answers it, frees GPU memory and exits.
 Source: [`gateway/hwcheck/kitani_hwcheck.py`](../gateway/hwcheck/kitani_hwcheck.py), built by
 `gateway/src/hardware.ts` (`remoteCommand`). The current hash is printed by `kitani-miner-hardware info`
 and `GET /v1/subnet/hardware/checker`. At this commit it is
-`9bd2ab6ad07eac5b363eea7751dd017dab427063a237348b47bf4859a722a02a`.
+`c23561823c0a0dbf031f182f88b8a42ab8b5c3a23ed3dcfec5b6f25d008f941a`.
 
 ## Effect on rewards
 

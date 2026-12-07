@@ -505,3 +505,57 @@ test('a warning-only hardware pass never grants or restores ZDR approval', async
   expect((await sql`SELECT enabled,operator_blocked FROM subnet_zdr_providers WHERE hotkey=${A}`)[0])
     .toEqual({ enabled: false, operator_blocked: true });
 });
+
+test('one claimed GPU passes when procfs also exposes unclaimed host GPUs', () => {
+  const r = report(NONCE);
+  r.procfs.push({ uuid: UUID2, bus: '0000:02:00.0', model: 'NVIDIA GeForce RTX 5090' });
+  expect(judge(r, { claimed: [UUID1], declaredDevices: 1 })).toMatchObject({ ok: true, failures: [] });
+  expect(judge(r).ok).toBe(true); // An omitted GPU list means all NVML-visible GPUs, not all host procfs devices.
+  expect(judge(r, { claimed: [UUID1], declaredDevices: 2 }).failures).toContain('fewer_gpus_than_declared');
+});
+
+test('unclaimed host devices do not need matching CUDA/procfs entries or successful proofs', () => {
+  const r = report(NONCE);
+  r.nvml.push(gpu(UUID2, '0000:02:00.0', { mig: true }));
+  r.proofs.push({ uuid: UUID2, error: 'insufficient_free_vram' } as any);
+  expect(judge(r, { claimed: [UUID1] })).toMatchObject({ ok: true, failures: [] });
+  const all = judge(r);
+  expect(all.ok).toBe(false);
+  expect(all.failures).toContain('procfs_nvml_mismatch');
+  expect(all.failures).toContain('cuda_nvml_mismatch');
+  expect(all.failures).toContain('proof_failed:insufficient_free_vram');
+});
+
+test('missing or contradictory claimed CUDA/procfs identity fails even if other host GPUs exist', () => {
+  const other = { uuid: UUID2, bus: '0000:02:00.0', model: 'NVIDIA H100 80GB HBM3' };
+  for (const view of ['procfs', 'cuda'] as const) {
+    for (const replacement of [other, { ...other, uuid: UUID1 }, { ...other, bus: '0000:01:00.0' }]) {
+      const r = report(NONCE);
+      r[view] = [replacement];
+      const v = judge(r, { claimed: [UUID1] });
+      expect(v.ok).toBe(false);
+      expect(v.failures).toContain(view === 'procfs' ? 'procfs_nvml_mismatch' : 'cuda_nvml_mismatch');
+    }
+  }
+  const wrongModel = report(NONCE);
+  wrongModel.procfs[0]!.model = 'NVIDIA GeForce RTX 5090';
+  expect(judge(wrongModel, { claimed: [UUID1] }).failures).toContain('procfs_nvml_mismatch');
+});
+
+test('duplicate entries or conflicting UUID/bus identities cannot satisfy a claimed GPU', () => {
+  for (const view of ['nvml', 'procfs', 'cuda'] as const) {
+    for (const change of [{}, { uuid: UUID2 }, { bus: '0000:02:00.0' }]) {
+      const r = report(NONCE);
+      (r[view] as any[]).push({ ...r[view][0], ...change });
+      const v = judge(r, { claimed: [UUID1] });
+      expect(v.ok).toBe(false);
+      expect(v.failures).toContain(view === 'nvml' ? 'duplicate_gpu' : view === 'procfs' ? 'procfs_nvml_mismatch' : 'cuda_nvml_mismatch');
+    }
+  }
+  const duplicateProof = report(NONCE);
+  duplicateProof.proofs.push({ ...duplicateProof.proofs[0]! });
+  expect(judge(duplicateProof, { claimed: [UUID1] }).failures).toContain('duplicate_gpu_proof');
+  const failedProof = report(NONCE, undefined, { proofs: [{ uuid: UUID1, error: 'insufficient_free_vram' }] });
+  expect(judge(failedProof, { claimed: [UUID1] }).failures).toContain('proof_failed:insufficient_free_vram');
+  expect(judge(report(NONCE), { claimed: [UUID1, UUID1] }).failures).toContain('duplicate_gpu');
+});
