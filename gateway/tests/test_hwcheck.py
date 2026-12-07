@@ -1,0 +1,109 @@
+"""Tests for gateway/hwcheck/kitani_hwcheck.py (stdlib unittest; also runs under pytest).
+NVML and CUDA need a real GPU and are exercised in shadow mode, not here."""
+import importlib.util
+import os
+import struct
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+spec = importlib.util.spec_from_file_location("kitani_hwcheck", os.path.join(HERE, "..", "hwcheck", "kitani_hwcheck.py"))
+hw = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(hw)
+
+
+def write(root, path, data):
+    full = os.path.join(root, path)
+    os.makedirs(os.path.dirname(full), exist_ok=True)
+    with open(full, "wb") as f:
+        f.write(data.encode() if isinstance(data, str) else data)
+
+
+def proc(root, pid, name, cmdline, uid=1000, tracer=0, environ=None):
+    write(root, f"proc/{pid}/status", f"Name:\t{name}\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\nPPid:\t1\nTracerPid:\t{tracer}\n")
+    write(root, f"proc/{pid}/cmdline", "\x00".join(cmdline.split(" ")) + "\x00")
+    if environ is not None:
+        write(root, f"proc/{pid}/environ", "\x00".join(environ) + "\x00")
+
+
+class Fill(unittest.TestCase):
+    def test_values_are_small_integers_and_match_reference_vectors(self):
+        # The same vectors are asserted in gateway/tests/hardware.test.ts against the TypeScript twin.
+        self.assertEqual([hw.fill_value(0x12345678, i) for i in range(8)], VECTORS)
+        self.assertTrue(all(-2 <= hw.fill_value(7, i) <= 2 for i in range(1000)))
+
+    def test_seeds_come_from_the_nonce(self):
+        self.assertEqual(hw.seeds("01000000" + "02000000" + "0" * 48), (1, 2))
+
+
+VECTORS = [2, -1, 1, 1, 1, -1, -1, 1]   # fill_value(0x12345678, 0..7)
+
+
+class Procfs(unittest.TestCase):
+    def test_reads_model_uuid_and_bus_from_the_kernel_module(self):
+        with tempfile.TemporaryDirectory() as root:
+            write(root, "proc/driver/nvidia/gpus/0000:01:00.0/information",
+                  "Model: \t\t NVIDIA H100 80GB HBM3\nIRQ:   \t\t 18\nGPU UUID: \t GPU-0a1b2c3d-0000-1111-2222-333344445555\n"
+                  "Bus Location: \t 0000:01:00.0\n")
+            self.assertEqual(hw.procfs_gpus(root), [{"bus": "0000:01:00.0", "model": "NVIDIA H100 80GB HBM3",
+                                                     "uuid": "GPU-0a1b2c3d-0000-1111-2222-333344445555"}])
+
+    def test_bus_ids_from_nvml_procfs_and_cuda_compare_equal(self):
+        self.assertEqual(hw.normalise_bus("00000000:01:00.0"), "0000:01:00.0")
+        self.assertEqual(hw.normalise_bus("0000:C1:00.0"), "0000:c1:00.0")
+        self.assertEqual(hw.normalise_bus("01:00.0"), "0000:01:00.0")
+
+    def test_uuid_format_matches_nvml(self):
+        self.assertEqual(hw.format_uuid(bytes(range(16))), "GPU-00010203-0405-0607-0809-0a0b0c0d0e0f")
+
+
+class Zdr(unittest.TestCase):
+    def scan(self, root, **kw):
+        args = dict(gpu_pids=set(), inference_port=8000, ssh_port=22, self_pids={999})
+        args.update(kw)
+        return hw.zdr_findings(hw.processes(root), hw.listeners(root), hw.proc_mount_options(root), hw.utmp_logins(root),
+                               read_environ=hw.environ_reader(root), **args)
+
+    def codes(self, findings):
+        return sorted({f["code"] for f in findings if f.get("severity") != "info"})
+
+    def test_clean_box_has_no_failures(self):
+        with tempfile.TemporaryDirectory() as root:
+            proc(root, 100, "python3", "python3 -m vllm.entrypoints.openai.api_server --model x --port 8000", environ=["PATH=/usr/bin"])
+            proc(root, 999, "python3", "python3 /tmp/k/k.py --nonce x")
+            write(root, "proc/net/tcp", "  sl  local_address rem_address   st\n"
+                  "   0: 00000000:0016 00000000:0000 0A\n   1: 0100007F:1F40 00000000:0000 0A\n   2: 0100007F:1F40 0200007F:9C40 01\n")
+            write(root, "proc/mounts", "proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0\n")
+            self.assertEqual(self.codes(self.scan(root, gpu_pids={100})), [])
+
+    def test_each_kind_of_snooping_is_reported(self):
+        with tempfile.TemporaryDirectory() as root:
+            proc(root, 100, "python3", "python3 -m vllm.entrypoints.openai.api_server --enable-log-requests", tracer=300,
+                 environ=["VLLM_LOGGING_LEVEL=DEBUG"])
+            proc(root, 200, "tcpdump", "/usr/sbin/tcpdump -i lo port 8000")
+            proc(root, 300, "py-spy", "/usr/local/bin/py-spy dump --pid 100")
+            proc(root, 400, "bpftrace", "bpftrace -e uprobe:...")
+            proc(root, 401, "opensnoop-bpfc", "/usr/sbin/opensnoop-bpfcc")
+            proc(root, 500, "mitmdump", "/usr/bin/mitmdump --mode reverse:http://127.0.0.1:8000")
+            proc(root, 600, "python3", "python3 other_job.py")
+            proc(root, 700, "sshd", "sshd: alice@pts/0")
+            write(root, "proc/net/tcp", "  sl  local_address rem_address   st\n   0: 00000000:1F90 00000000:0000 0A\n")
+            write(root, "proc/mounts", "proc /proc proc rw,relatime,hidepid=2 0 0\n")
+            # One utmp USER_PROCESS record for "alice" on pts/0.
+            rec = struct.pack(hw.UTMP_FORMAT, hw.USER_PROCESS, 700, b"pts/0", b"ts/0", b"alice", b"203.0.113.9", 0, 0, 0, 0, 0, 0, 0, 0, 0, b"")
+            write(root, "run/utmp", rec)
+            codes = self.codes(self.scan(root, gpu_pids={100, 600}))
+            self.assertEqual(codes, sorted(["packet_capture", "proxy_process", "tracer_process", "ebpf_tracing", "inference_traced",
+                                            "request_logging_flag", "request_logging_env", "foreign_gpu_process", "extra_listener",
+                                            "proc_hidepid", "interactive_login", "interactive_ssh_session"]))
+
+    def test_unreadable_environment_is_reported_as_info_only(self):
+        with tempfile.TemporaryDirectory() as root:
+            proc(root, 100, "python3", "python3 -m sglang.launch_server --port 8000")
+            findings = self.scan(root, gpu_pids={100})
+            self.assertEqual(self.codes(findings), [])
+            self.assertIn("inference_env_unreadable", {f["code"] for f in findings})
+
+
+if __name__ == "__main__":
+    unittest.main()

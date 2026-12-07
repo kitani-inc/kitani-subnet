@@ -1,4 +1,5 @@
 import type { SQL } from 'bun';
+import type { IdentitySamples } from './reward-identity';
 import { fairScores, loadFairProfiles } from './fair-capacity';
 import type { ServingWindow } from './serving-capacity';
 import type { VersionCounts } from './version-weights';
@@ -37,7 +38,7 @@ export function rewardMode(setting?: string, from?: string, transition?: string,
 }
 
 // Integer microdollars until the final signed weight conversion. Never scale the usage award up.
-export function allocateRewards(pool: bigint, inputs: RewardInput[], owner: string, samples = new Map<string, VersionCounts>(), capacityScale?: number) {
+export function allocateRewards(pool: bigint, inputs: RewardInput[], owner: string, samples = new Map<string, VersionCounts>(), capacityScale?: number, identity?: IdentitySamples) {
   if (pool <= 0n || pool > BigInt(Number.MAX_SAFE_INTEGER) || !owner)
     throw Error('Invalid miner pool or burn destination');
   const capacityBudget = (pool * 75n) / 100n,
@@ -68,11 +69,19 @@ export function allocateRewards(pool: bigint, inputs: RewardInput[], owner: stri
   const denominator = capacityScale === undefined ? totalScore : BigInt(capacityScale);
   let burned = pool;
   let withheld = 0n;
+  let identityWithheld = 0n;
   const weights: { hotkey: string; weight: number }[] = [];
   const accounts: RewardAccount[] = [];
   for (const i of shares) {
     let base = denominator ? (capacityBudget * i.score) / denominator : 0n;
     let usage = totalDue > usageBudget ? (i.due * usageBudget) / totalDue : i.due;
+    const verified = identity?.get(i.hotkey);
+    if (identity && (!verified || verified.eligible < verified.total)) {
+      // A stored capacity window can never replace a liveness check in the earning epoch.
+      const earned = verified ? base * BigInt(verified.eligible) / BigInt(verified.total) : 0n;
+      identityWithheld += base - earned;
+      base = earned;
+    }
     const counts = samples.get(i.hotkey);
     if (counts?.outdated) {
       // Apply the 50% cut only to evidenced old-version time. Store net usage for refunds.
@@ -91,7 +100,7 @@ export function allocateRewards(pool: bigint, inputs: RewardInput[], owner: stri
   }
   if (burned) weights.push({ hotkey: owner, weight: Number(burned) / Number(pool) });
   weights.sort((a, b) => a.hotkey.localeCompare(b.hotkey));
-  return { weights, accounts, burned, withheld };
+  return { weights, accounts, burned, withheld, identityWithheld };
 }
 
 export async function storeCapacityWindow(sql: SQL, w: CapacityWindow, epochMs: number, serving?: ServingWindow) {
@@ -175,6 +184,7 @@ export async function rewardSettlement(
   samples = new Map<string, VersionCounts>(),
   transition?: { from: number; fairFrom?:number; checks: Parameters<typeof readinessShares>[0] },
   selfLinkedJobs: readonly string[] = [],
+  identity?: IdentitySamples,
 ) {
   const start = new Date(epoch * epochMs),
     end = new Date((epoch + 1) * epochMs);
@@ -263,7 +273,7 @@ export async function rewardSettlement(
     for (const d of debts) input(d.hotkey).debit += BigInt(d.debt_micro_usd);
   }
   const pool = BigInt(quote.pool_micro_usd),
-    result = allocateRewards(pool, [...inputs.values()], owner, samples, scale);
+    result = allocateRewards(pool, [...inputs.values()], owner, samples, scale, identity);
   if (apply && result.accounts.length) {
     const rows = result.accounts.map((a) => ({
       epoch,
@@ -290,6 +300,7 @@ export async function rewardSettlement(
       usage_micro_usd: Number(totals.usage),
       recovered_micro_usd: Number(totals.recovered),
       burn_micro_usd: Number(result.burned),
+      identity_withheld_micro_usd: Number(result.identityWithheld),
       version_withheld_micro_usd: Number(result.withheld),
       capacity_windows: usable.length,
       ...(provisional ? { allocation_basis: 'readiness_to_measured_v1', ...provisional } : {}),

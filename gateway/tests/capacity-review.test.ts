@@ -3,6 +3,7 @@ import { Database } from 'bun:sqlite';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { skippedEssay } from '../src/essay-audit';
 import { CapacityReviewQueue } from '../src/capacity-review';
 import { compareCapacity } from '../src/capacity-canary';
 import { PairChecks, type PairCandidate } from '../src/pair-checks';
@@ -37,12 +38,13 @@ test('a real comparison reaches the private outbox, survives restart, and retrie
         completed:true,tokens:10,first_content_ms:5,elapsed_ms:++n > 2 ? 200 : 100,
       }),false,()=>clock.shift()!);
       const outcome = checks.record(pair, {...timed, observed_at:new Date(now).toISOString(), match:pair.match,
-        endpoints:pair.keys.map(hotkey=>({hotkey,owner:'test-owner',reported_gpu:null}))},rounds => { id = queue.enqueue(pair,rounds); });
+        endpoints:pair.keys.map(hotkey=>({hotkey,owner:'test-owner',reported_gpu:null}))},rounds => { id = queue.enqueue(pair,rounds,'test-setup'); });
       expect(outcome).toBe(i === 2 ? 'capacity_review' : 'measured');
       now += 1800_000;
     }
-    expect(() => queue.enqueue(pair,[])).toThrow();
+    expect(() => queue.enqueue(pair,[],'test-setup')).toThrow();
     expect(id).not.toBe('');
+    await queue.followUp(async () => skippedEssay(pair.keys,'test follow-up'));
     await queue.flush();
     queue.close();
     queue = new CapacityReviewQueue(url,dir,post as typeof fetch);

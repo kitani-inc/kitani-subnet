@@ -86,6 +86,13 @@ export class PairChecks {
     this.salt = db.query<{value:string},[]>("SELECT value FROM schedule_meta WHERE key='salt'").get()!.value;
   }
 
+  setupFingerprint(pair: PairCandidate, slots: ReadonlyMap<string,CapacitySlot>) {
+    const [a,b] = pair.keys.map(k => slots.get(k));
+    if (a?.model !== pair.model || b?.model !== pair.model) return undefined;
+    const config = [a,b].map(s => [s.hotkey,s.peer,s.owner ?? null,s.gpu ?? null,s.slots ?? null]);
+    return createHmac('sha256',this.salt).update(JSON.stringify(config)).digest('hex');
+  }
+
   next(slots: CapacitySlot[], sampleModel?: string): Selection | undefined {
     const now = this.now();
     this.db.query('DELETE FROM capacity_pairs WHERE at < ?').run(now - RETENTION);
@@ -108,14 +115,6 @@ export class PairChecks {
       const left = models.get(model)?.get(a), right = models.get(model)?.get(b);
       if (left && right) nominated.set(h.id, {model,keys:[a,b],match:matchFor(left,right) ?? 'previous_nomination'});
     }
-    const setupOf = (pair: PairCandidate) => {
-      const routes = models.get(pair.model)!;
-      const config = pair.keys.map(key => {
-        const s = routes.get(key)!;
-        return [key,s.peer,s.owner ?? null,s.gpu ?? null,s.slots ?? null];
-      });
-      return createHmac('sha256',this.salt).update(JSON.stringify(config)).digest('hex');
-    };
     const lastUse = (key: string) => tested.get(key) ?? -Infinity;
     // Give a different operator or address first choice when otherwise equally eligible.
     const groupIds = (s: CapacitySlot) => [
@@ -127,7 +126,7 @@ export class PairChecks {
     const due = [];
     for (const [id,pair] of nominated) {
       const h = history.get(id);
-      const setup = setupOf(pair);
+      const setup = this.setupFingerprint(pair,models.get(pair.model)!)!;
       if (h && h.state !== 'changed' && (h.setup !== setup || h.state === 'sample')) {
         // Latch a detected change even when the endpoints are still cooling down or another pair is selected.
         this.db.query("UPDATE capacity_pairs SET state='changed', rounds='[]', reported=0 WHERE id=?").run(id);
@@ -178,7 +177,7 @@ export class PairChecks {
     const p = selected, sampled = p.mode === 'sampled_inference_pair';
     // Reserve before dispatch. A restart mid-round leaves a bounded retry delay.
     this.db.transaction(() => {
-      const id = pairId(p), setup = setupOf(p);
+      const id = pairId(p), setup = this.setupFingerprint(p,models.get(p.model)!)!;
       const prior = history.get(id);
       const keep = prior && prior.setup === setup && prior.state !== 'sample' && !sampled && now - prior.at < 24*HOUR;
       this.db.query(`INSERT INTO capacity_pairs(id,setup,at,due,state) VALUES(?,?,?,?,?)

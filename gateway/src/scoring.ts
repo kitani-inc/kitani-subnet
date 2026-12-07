@@ -1,5 +1,6 @@
 import { countVersionSamples, MINIMUM_REWARD_VERSION, OUTDATED_FACTOR, versionAdjustment, type VersionPolicy, type VersionCounts } from './version-weights';
 import { rewardSettlement, type RewardMode } from './miner-rewards';
+import { capacityIdentitySamples, type IdentitySamples } from './reward-identity';
 import { isBlockedMiner } from './miner-bans';
 import { ApiError } from './lib/errors';
 import type { SQL } from 'bun';
@@ -21,6 +22,7 @@ export interface EpochResult {
   scoring?: 'legacy' | 'work_v2' | 'capacity_v3';
   rewards?: Awaited<ReturnType<typeof rewardSettlement>>['summary'];
   reward_preview?: Awaited<ReturnType<typeof rewardSettlement>> | {unavailable:string};
+  identity_withheld_weight?: number;
   preview_weights?: { hotkey: string; weight: number }[];
   /** Jobs left out of usage because the paying account is linked to the serving miner. */
   self_traffic?: { excluded_jobs: number; excluded_usd: number };
@@ -82,6 +84,7 @@ export function computeWeights(
   workBased = false,
   expectedLiveness = 1,
   owners: ReadonlyMap<string, string> = new Map(),
+  identity?: IdentitySamples,
 ) {
   const stats: EpochResult['stats'] = {};
   const live = new Map<string, [number, number]>();
@@ -110,25 +113,37 @@ export function computeWeights(
   const eligible = Object.entries(stats).filter(([, s]) => !s.gated);
   const upTotal = eligible.reduce((a, [, s]) => a + s.uptime, 0), usdTotal = eligible.reduce((a, [, s]) => a + s.usd, 0);
   const workTotal = eligible.reduce((a, [h]) => a + (work.get(h) ?? 0), 0);
+  let identityWithheld = 0;
   const raw = eligible.map(([hotkey, s]) => {
     const usageShare = usdTotal ? s.usd / usdTotal : 0;
     const verifierShare = workTotal ? (work.get(hotkey) ?? 0) / workTotal : 0;
     const uptimeShare = upTotal ? s.uptime / upTotal : 0;
-    const weight = workBased
-      ? s.uptime * (0.95 * usageShare + 0.05 * verifierShare)
-      : 0.3 * uptimeShare + 0.65 * usageShare + 0.05 * verifierShare;
-    return { hotkey, weight };
+    const usageWeight = workBased ? s.uptime * 0.95 * usageShare : 0.65 * usageShare;
+    const nonUsageWeight = workBased ? s.uptime * 0.05 * verifierShare : 0.3 * uptimeShare + 0.05 * verifierShare;
+    const sample = identity?.get(hotkey);
+    const cut = sample ? nonUsageWeight * (sample.total - sample.eligible) / sample.total : 0;
+    identityWithheld += cut;
+    return { hotkey, weight: usageWeight + (nonUsageWeight - cut) };
   });
+  if (identityWithheld > 0) {
+    if (!ownerHotkey) throw Error('version_burn_destination_unverified');
+    const burn = raw.find(r => r.hotkey === ownerHotkey);
+    if (burn) burn.weight += identityWithheld;
+    else raw.push({hotkey: ownerHotkey, weight: identityWithheld});
+  }
   const total = raw.reduce((a, r) => a + r.weight, 0);
   const weights = total > 0
     ? raw.filter(r => r.weight > 0).map(r => ({ hotkey: r.hotkey, weight: r.weight / total })).sort((a, b) => a.hotkey.localeCompare(b.hotkey))
     : (ownerHotkey ? [{ hotkey: ownerHotkey, weight: 1 }] : []);
-  return { weights, stats };
+  return { weights, stats, identityWithheld: total > 0 ? identityWithheld / total : 0 };
 }
 
 export class Epochs {
   versionPolicy?: VersionPolicy;
   verifyRewardBurn?: () => Promise<number>;
+  /** From epoch `from`, a miner needs a passing active hardware check (docs/HARDWARE.md) within the
+   *  epoch or the 24 hours before it; otherwise it is gated like any failed check. */
+  hardwareRequired?: { from: number; passed(from: Date, to: Date): Promise<Set<string>> };
   private signer;
   constructor(private sql: SQL, seedHex: string, private netuid: number, private epochBlocks: number, private ownerHotkey: string,
     private now = () => Date.now(), private workFromEpoch = Infinity, private livenessSeconds = 300, private rewards?: RewardMode) { this.signer = signingKey(seedHex); }
@@ -179,8 +194,14 @@ export class Epochs {
     if (epoch >= this.current()) throw new Error('epoch_not_finished');
     const [existing] = await this.sql`SELECT payload,signature FROM subnet_epochs WHERE epoch=${epoch}`;
     if (existing) return { payload: existing.payload as string, signature: existing.signature as string };
-    const checks = await this.sql`SELECT hotkey,CASE WHEN detail LIKE 'admission:%' THEN 'admission' ELSE kind END AS kind,ok,CASE WHEN kind='liveness' THEN detail END AS detail
+    const checks = await this.sql`SELECT hotkey,CASE WHEN detail LIKE 'admission:%' THEN 'admission' ELSE kind END AS kind,ok,capacity_identity_eligible,CASE WHEN kind='liveness' THEN detail END AS detail
       FROM subnet_checks WHERE epoch=${epoch}`;
+    if (this.hardwareRequired && epoch >= this.hardwareRequired.from) {
+      const epochMs = this.epochBlocks * 12_000;
+      const passed = await this.hardwareRequired.passed(new Date(epoch * epochMs - 24 * 3600_000), new Date((epoch + 1) * epochMs));
+      for (const hotkey of new Set<string>(checks.map((c: any) => String(c.hotkey))))
+        if (!passed.has(hotkey)) checks.push({ hotkey, kind: 'hardware', ok: false, detail: null });
+    }
     // Paid USD per miner = api2's final charge for each job it served; unsettled or failed jobs count 0.
     // The customer is the billing account (every key of one user), or the key when it has no user.
     // Self traffic: jobs paid by an account linked to the serving miner (its hotkey or coldkey) count 0.
@@ -195,10 +216,13 @@ export class Epochs {
     const work = (await this.sql`SELECT hotkey,COUNT(*)::int AS n FROM subnet_verifications WHERE epoch=${epoch} GROUP BY hotkey`)
       .map((r: any) => ({ hotkey: r.hotkey, n: Number(r.n) }));
     const expected = expectedLivenessChecks(this.epochBlocks, this.livenessSeconds);
-    const { weights, stats } = computeWeights(checks as any, served, this.ownerHotkey, work, false, expected, owners);
-    const fair = computeWeights(checks as any, served, this.ownerHotkey, work, true, expected, owners);
+    const identity = capacityIdentitySamples(checks as any);
+    const { weights, stats, identityWithheld } = computeWeights(checks as any, served, this.ownerHotkey, work, false, expected, owners, identity);
+    const fair = computeWeights(checks as any, served, this.ownerHotkey, work, true, expected, owners, identity);
     const active = epoch >= this.workFromEpoch;
     const result: EpochResult = { protocol: 'kitani-subnet/v1/epoch', netuid: this.netuid, epoch, weights: active ? fair.weights : weights, stats, scoring: active ? 'work_v2' : 'legacy', preview_weights: fair.weights };
+    const withheld = active ? fair.identityWithheld : identityWithheld;
+    if (withheld) result.identity_withheld_weight = withheld;
     if (self.jobs.length) result.self_traffic = { excluded_jobs: self.jobs.length, excluded_usd: self.usd };
     // Commit the signature and refund carry together, in epoch order.
     return this.sql.begin(async tx => {
@@ -212,13 +236,14 @@ export class Epochs {
         if (apply || this.rewards.shadow) {
           const from = this.rewards.transitionFrom;
           const transition = from !== undefined && epoch >= from ? { from, checks, fairFrom:this.rewards.fairFrom } : undefined;
-          const settle = (db: SQL) => rewardSettlement(db, epoch, this.epochBlocks * 12000, this.ownerHotkey, stats, apply, samples, transition, self.jobs);
+          const settle = (db: SQL) => rewardSettlement(db, epoch, this.epochBlocks * 12000, this.ownerHotkey, stats, apply, samples, transition, self.jobs, identity);
           if (apply) {
             try {
               const payout = await tx.savepoint(sp => settle(sp as unknown as SQL));
               result.scoring = 'capacity_v3';
               result.weights = payout.weights;
               result.rewards = payout.summary;
+              delete result.identity_withheld_weight; // capacity_v3 reports the exact withheld microdollars
             } catch (error) {
               if (!(error instanceof Error) || !['reward_pool_quote_unavailable','reward_capacity_coverage_unavailable'].includes(error.message)) throw error;
               // A missing prerequisite can defer settlement once the transition starts.
@@ -237,7 +262,7 @@ export class Epochs {
           }
         }
       }
-      if (!policy && result.rewards?.allocation_basis) {
+      if (!policy && (result.rewards?.allocation_basis || result.rewards?.identity_withheld_micro_usd || result.identity_withheld_weight)) {
         try {
           if (!this.verifyRewardBurn) throw Error('Missing SN132 burn verifier');
           await this.verifyRewardBurn();
@@ -248,7 +273,7 @@ export class Epochs {
           ? {weights: result.weights, withheld: result.rewards.version_withheld_micro_usd / result.rewards.pool_micro_usd}
           : versionAdjustment(result.weights, samples, this.ownerHotkey);
         let block: number | null = null;
-        if (adjustment.withheld || result.rewards) {
+        if (adjustment.withheld || result.rewards || result.identity_withheld_weight) {
           try { block = await policy.verifyBurn(); }
           catch (cause) { throw new Error('version_burn_destination_unverified', { cause }); }
         }
