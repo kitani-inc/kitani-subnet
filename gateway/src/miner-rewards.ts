@@ -1,3 +1,4 @@
+import { readRoster, rosterCapacity, rosterReadiness } from './paid-roster';
 import type { SQL } from 'bun';
 import type { IdentitySamples } from './reward-identity';
 import { fairScores, loadFairProfiles } from './fair-capacity';
@@ -21,7 +22,7 @@ interface RewardAccount {
   recovered: bigint;
   debt: bigint;
 }
-export type RewardMode = { from: number; shadow: boolean; transitionFrom?: number; fairFrom?: number };
+export type RewardMode = { from: number; shadow: boolean; transitionFrom?: number; fairFrom?: number; paidFrom?: number };
 export function rewardMode(setting?: string, from?: string, transition?: string, fair?: string): RewardMode | undefined {
   if (fair && (!transition || !/^[1-9]\d{0,8}$/.test(fair) || Number(fair) < Number(transition)))
     throw Error('Joint capacity must start at or after the reward transition epoch');
@@ -185,6 +186,7 @@ export async function rewardSettlement(
   transition?: { from: number; fairFrom?:number; checks: Parameters<typeof readinessShares>[0] },
   selfLinkedJobs: readonly string[] = [],
   identity?: IdentitySamples,
+  paidRosterFrom?: number,
 ) {
   const start = new Date(epoch * epochMs),
     end = new Date((epoch + 1) * epochMs);
@@ -199,7 +201,20 @@ export async function rewardSettlement(
   let provisional: { readiness_groups: number; measured_groups: number; measured_miners: number; measured_windows: number; measured_fraction_of_capacity: number } | undefined;
   let fairSummary: {fair_from_epoch:number;fair_status:string;fair_eligible:number;fair_covered:number;
     fair_serving_windows:number;allocation_basis?:string} | undefined;
-  if (transition && epoch >= transition.from) {
+  let paidSummary: {allocation_basis?:string;paid_roster_status:string;paid_roster_epoch:number;paid_positions:number;paid_units:number;target_units:number;paid_roster_blockers:string[]} | undefined;
+  let usePaidRoster=false;
+  if(paidRosterFrom!==undefined&&epoch>=paidRosterFrom) {
+    const plan=await readRoster(sql,epoch,epochMs);
+    if(!plan||!transition)throw Error('paid_roster_unavailable');
+    const readiness=rosterReadiness(plan);usePaidRoster=readiness.ready;
+    if(usePaidRoster) {
+      const {owners}=readinessShares(transition.checks,stats,owner);
+      const paid=rosterCapacity(plan,stats,owners);scale=paid.scale;
+      for(const [key,score] of paid.scores)capacity.set(key,score);
+    }
+    paidSummary={...(usePaidRoster?{allocation_basis:'paid_positions_v1'}:{}),paid_roster_status:usePaidRoster?'active':'waiting_for_coverage',paid_roster_epoch:epoch,paid_positions:plan.members.length,paid_units:plan.filledUnits,target_units:plan.totalUnits,paid_roster_blockers:readiness.blockers};
+  }
+  if(!usePaidRoster && transition && epoch >= transition.from) {
     const { shares, groups, owners } = readinessShares(transition.checks, stats, owner);
     const blend = transitionCapacity({epoch, from: transition.from, epochMs, readiness: shares, owners, stats, windows, owner});
     scale = blend.scale;
@@ -218,7 +233,7 @@ export async function rewardSettlement(
       }
     }
     for (const [key,score] of scores) capacity.set(key,score);
-  } else {
+  } else if(!usePaidRoster) {
     if (usable.length < 2) throw Error('reward_capacity_coverage_unavailable');
     const scores = new Map<string, { rate: number; n: number }>();
     for (const w of usable)
@@ -304,8 +319,9 @@ export async function rewardSettlement(
       version_withheld_micro_usd: Number(result.withheld),
       capacity_windows: usable.length,
       ...(provisional ? { allocation_basis: 'readiness_to_measured_v1', ...provisional } : {}),
-      capacity_epoch: epoch - 1,
+      capacity_epoch: usePaidRoster ? epoch : epoch - 1,
       ...fairSummary,
+      ...paidSummary,
       quoted_at: new Date(quote.quoted_at).toISOString(),
     },
   };
