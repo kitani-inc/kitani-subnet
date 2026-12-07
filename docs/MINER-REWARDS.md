@@ -97,3 +97,9 @@ Miners banned in api2's `subnet_miner_bans`, or in `KITANI_BANNED_HOTKEYS` / `KI
 refused at connection, skipped by routing, disconnected within a minute of a new ban, and gated at epoch
 close, so their weight is zero. A coldkey ban covers every hotkey whose readiness evidence names it.
 Conversation affinity is scoped to the paying account.
+
+Self-traffic exclusions also cover requests served in an earlier epoch but settled in the earning
+epoch. Coldkey links use the serving epoch's recorded ownership evidence. Refund reversals still
+recover previously awarded usage credit even if the payer is subsequently linked to the miner.
+Database bans must load successfully before the gateway starts accepting connections; a missing
+pre-migration ban table retains the environment-only behavior.

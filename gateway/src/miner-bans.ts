@@ -39,8 +39,10 @@ export async function refreshMinerBans(sql: SQL): Promise<boolean> {
   return changed;
 }
 
-/** Refresh every minute; `onChange` disconnects newly banned miners. */
-export function startMinerBanRefresh(sql: SQL, onChange: () => void, everyMs = 60_000) {
+/** Await the initial load before listening. A failed initial read prevents startup; later failures
+ * retain the loaded bans. `onChange` disconnects newly banned miners on subsequent refreshes. */
+export async function startMinerBanRefresh(sql: SQL, onChange: () => void, everyMs = 60_000) {
+  await refreshMinerBans(sql);
   let running = false;
   const tick = async () => {
     if (running) return;
@@ -49,7 +51,6 @@ export function startMinerBanRefresh(sql: SQL, onChange: () => void, everyMs = 6
     catch (error) { console.warn('miner ban refresh failed; keeping the previous list:', error instanceof Error ? error.message : 'unknown error'); }
     finally { running = false; }
   };
-  void tick();
   const timer = setInterval(tick, everyMs);
   return () => clearInterval(timer);
 }

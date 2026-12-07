@@ -204,6 +204,7 @@ const minerUids = registryDisabled ? undefined : async () => {
 };
 const deps = { minerUids, zdrPolicy, context, hub, epochs, spot, tokenizers, metrics, metricsToken: config.metricsToken, draining: false, trustProxy: config.trustProxy, defaultTier: config.defaultTier,
   limits: { handshakes: new RateLimiter(30, 30) }, supportToken:process.env.KITANI_SUPPORT_GATEWAY_TOKEN, internalKey: config.internalKey };
+await startMinerBanRefresh(sql, () => hub.enforceBans());
 const server = serve(deps, config.port);
 
 // A return to a previous coldkey must require a fresh opt-in after we observe an ownership change.
@@ -420,6 +421,4 @@ every(config.livenessSeconds, h => hub.liveness(h));
 if (pilotSetting) every(300, h => hub.refreshOpenDevice(h));
 every(config.verifySeconds, h => hub.reverify(h));
 setInterval(() => hub.expire(), 60_000);
-// Operator bans from api2 (subnet_miner_bans) on top of KITANI_BANNED_*: newly banned miners are disconnected.
-startMinerBanRefresh(sql, () => hub.enforceBans());
 console.log(`kitani-subnet gateway on :${server.port} netuid=${config.netuid} tee=${config.tee} epoch_pubkey=${epochs.publicKey}`);

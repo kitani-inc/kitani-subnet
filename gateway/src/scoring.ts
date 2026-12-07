@@ -264,22 +264,51 @@ export class Epochs {
   }
 
   /**
-   * Jobs served in `epoch` whose paying account is linked to the serving miner: the account's linked
+   * Jobs served or positively funded in `epoch` whose paying account is linked to the serving miner: linked
    * wallets (api2's subnet_customer_wallets: operator links and TAO/alpha senders) include the miner's
-   * hotkey or the coldkey it reported in this epoch's liveness evidence. Without api2 migration 028 the
+   * hotkey or the coldkey reported in the serving epoch's liveness evidence. Without api2 migration 028 the
    * view is absent and nothing is excluded (the previous behaviour); that is logged.
    */
   async selfLinkedJobs(epoch: number, owners: ReadonlyMap<string, string>): Promise<{ jobs: string[]; usd: number }> {
     const [present] = await this.sql`SELECT to_regclass('subnet_customer_wallets') IS NOT NULL AS ok`;
     if (!present?.ok) { console.warn('self_traffic_unavailable: subnet_customer_wallets is missing'); return { jobs: [], usd: 0 }; }
-    const pairs = [...owners].map(([hotkey, coldkey]) => ({ hotkey, coldkey }));
+    // Settlement may occur after serving (including across an epoch boundary). Include every
+    // positive funding event credited in this epoch, not just requests served in it.
+    let fundedJobs: string[] = [];
+    if (this.rewards && (epoch >= this.rewards.from || this.rewards.shadow)) {
+      const [funding] = await this.sql`SELECT to_regclass('subnet_funding_events') IS NOT NULL AS ok`;
+      if (funding?.ok) {
+        const ms = this.epochBlocks * 12000;
+        const rows = await this.sql`SELECT DISTINCT job_id FROM subnet_funding_events
+          WHERE delta>0 AND funded_at>=${new Date(epoch*ms)} AND funded_at<${new Date((epoch+1)*ms)}
+            AND occurred_at>=${new Date(epoch*ms)} AND occurred_at<${new Date((epoch+1)*ms)}`;
+        fundedJobs = rows.map((r: any) => String(r.job_id));
+      }
+    }
+    const pairs = [...owners].map(([hotkey, coldkey]) => ({ epoch, hotkey, coldkey }));
+    // Resolve delayed jobs against the serving epoch's ownership evidence, not today's owner.
+    if (fundedJobs.length) {
+      const historical = await this.sql`SELECT c.epoch,c.hotkey,c.kind,c.detail FROM subnet_checks c
+        WHERE c.kind='liveness' AND c.epoch<>${epoch} AND EXISTS (
+          SELECT 1 FROM subnet_served s WHERE s.epoch=c.epoch AND s.hotkey=c.hotkey
+            AND s.job_id IN (SELECT jsonb_array_elements_text(${JSON.stringify(fundedJobs)}::text::jsonb)))
+        ORDER BY c.id`;
+      const epochs = new Map<number, typeof historical>();
+      for (const c of historical) {
+        const n = Number(c.epoch), list = epochs.get(n) ?? [];
+        list.push(c); epochs.set(n, list);
+      }
+      for (const [n, checks] of epochs)
+        for (const [hotkey, coldkey] of ownersFrom(checks as any)) pairs.push({ epoch:n, hotkey, coldkey });
+    }
     const rows = await this.sql`WITH owners AS (
-        SELECT * FROM jsonb_to_recordset(${JSON.stringify(pairs)}::text::jsonb) AS o(hotkey text, coldkey text))
+        SELECT * FROM jsonb_to_recordset(${JSON.stringify(pairs)}::text::jsonb) AS o(epoch bigint, hotkey text, coldkey text))
       SELECT DISTINCT s.job_id, COALESCE(j.charged_cost_usd,0)::float8 AS usd FROM subnet_served s
       JOIN jobs j ON j.id=s.job_id JOIN api_keys k ON k.id=j.api_key_id
       JOIN subnet_customer_wallets w ON w.user_id=k.user_id
-      LEFT JOIN owners o ON o.hotkey=s.hotkey
-      WHERE s.epoch=${epoch} AND (w.wallet=s.hotkey OR w.wallet=o.coldkey)`;
+      LEFT JOIN owners o ON o.hotkey=s.hotkey AND o.epoch=s.epoch
+      WHERE (s.epoch=${epoch} OR s.job_id IN (SELECT jsonb_array_elements_text(${JSON.stringify(fundedJobs)}::text::jsonb)))
+        AND (w.wallet=s.hotkey OR w.wallet=o.coldkey)`;
     return { jobs: rows.map((r: any) => String(r.job_id)), usd: rows.reduce((a: number, r: any) => a + (r.usd ? Number(r.usd) : 0), 0) };
   }
 

@@ -302,3 +302,41 @@ test('matched serving policy activates at its earning epoch, preserves GPU rows 
   expect(signed.weights.find((w:{hotkey:string})=>w.hotkey==='known-b').weight).toBe(.1875);
   expect(signed.rewards.burn_micro_usd).toBe(25000000);
 });
+
+for (const link of ['hotkey', 'coldkey'] as const) test(`capacity_v3 excludes ${link}-linked jobs settled after their serving epoch`, async () => {
+  const epoch = link === 'hotkey' ? 940001 : 940002, ms = 4320000;
+  const hot = '5' + (link === 'hotkey' ? 'A' : 'B').repeat(47), cold = '5' + 'C'.repeat(47);
+  const key = `delayed-${link}`, buyer = key, delayed = key+'-old', current = key+'-new', honest = key+'-honest';
+  await sql`INSERT INTO api_keys VALUES (${key},${buyer}),(${key+'-other'},'unrelated')`;
+  await sql`INSERT INTO subnet_customer_wallets VALUES (${buyer},${link === 'hotkey' ? hot : cold})`;
+  for (const [job, apiKey, servedEpoch, usd] of [[delayed,key,epoch-1,10],[current,key,epoch,2],[honest,key+'-other',epoch-1,4]] as const) {
+    await sql`INSERT INTO jobs(id,api_key_id,status,charged_cost_usd) VALUES (${job},${apiKey},'completed',${usd})`;
+    await sql`INSERT INTO subnet_served(job_id,hotkey,model,epoch,usd) VALUES (${job},${hot},'test',${servedEpoch},${usd})`;
+    await sql`INSERT INTO subnet_funding_events(job_id,delta,funded_at,occurred_at)
+      VALUES (${job},${usd*1000000},${new Date(epoch*ms+1000)},${new Date(epoch*ms+1000)})`;
+  }
+  await sql`INSERT INTO subnet_reward_quotes VALUES (${epoch},100000000,${new Date(epoch*ms-1000)},100,20)`;
+  for (const n of [epoch-1,epoch])
+    await sql`INSERT INTO subnet_checks(hotkey,epoch,kind,ok,detail) SELECT ${hot},${n},'liveness',true,
+      ${'miner_version=0.2.5;readiness_v1='+cold+',100'} FROM generate_series(1,13)`;
+  for (let i=0;i<2;i++) await storeCapacityWindow(sql,{started:(epoch-1)*ms+i*ms/4+100,
+    eligible:1,attempted:1,usable:true,rates:{[hot]:1}},ms);
+  const e = new Epochs(sql,'42'.repeat(32),132,360,'owner',()=>(epoch+1)*ms,Infinity,300,{from:epoch,shadow:false});
+  const signed = await e.close(epoch), p = JSON.parse(signed.payload);
+  expect(p.scoring).toBe('capacity_v3');
+  expect(p.self_traffic).toEqual({excluded_jobs:2,excluded_usd:12});
+  expect(p.rewards.usage_micro_usd).toBe(2800000); // Only the unrelated customer's $4.
+  expect(await e.close(epoch)).toEqual(signed); // Existing signatures stay immutable.
+  const [account] = await sql`SELECT gross_cash::text,usage_value::text FROM subnet_reward_accounts WHERE epoch=${epoch} AND hotkey=${hot}`;
+  expect(account).toEqual({gross_cash:'4000000',usage_value:'2800000'});
+  // Linking a payer later must not forgive a reversal of an earlier credited reward.
+  await sql`INSERT INTO subnet_funding_events(job_id,delta,funded_at,occurred_at)
+    VALUES (${honest},-1000000,${new Date((epoch-2)*ms+1000)},${new Date(epoch*ms+2000)})`;
+  await sql`INSERT INTO subnet_reward_accounts VALUES (${epoch-2},${hot},1000000,700000,0)`;
+  // A same-epoch refund of excluded self-traffic must not produce a negative cash balance.
+  await sql`INSERT INTO subnet_funding_events(job_id,delta,funded_at,occurred_at)
+    VALUES (${current},-2000000,${new Date(epoch*ms+1000)},${new Date(epoch*ms+2000)})`;
+  const refunded = await rewardSettlement(sql,epoch,ms,'owner',{[hot]:{uptime:1,gated:false}},false,new Map(),undefined,[delayed,current,honest]);
+  expect(refunded.summary.usage_micro_usd).toBe(0);
+  expect(refunded.summary.recovered_micro_usd).toBe(700000);
+});

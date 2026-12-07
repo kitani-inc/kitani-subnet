@@ -235,7 +235,9 @@ export async function rewardSettlement(
     FROM subnet_funding_events f JOIN subnet_served s ON s.job_id=f.job_id JOIN jobs j ON j.id=f.job_id
     WHERE f.occurred_at>=${reversalStart} AND f.occurred_at<${end} AND j.status='completed' AND coalesce(j.provider_earnings_usd,0)=0
       -- Self traffic (the paying account is linked to the serving miner) earns no usage credit.
-      AND f.job_id NOT IN (SELECT jsonb_array_elements_text(${JSON.stringify(selfLinkedJobs)}::text::jsonb))
+      -- Reversals must still recover credit awarded before a wallet link was discovered.
+      AND (f.job_id NOT IN (SELECT jsonb_array_elements_text(${JSON.stringify(selfLinkedJobs)}::text::jsonb))
+        OR (f.delta<0 AND f.funded_at<${start}))
   ) SELECT a.hotkey,coalesce(sum(a.delta) FILTER(WHERE original_epoch=${epoch}),0)::text cash,
     round(coalesce(sum(-a.delta::numeric*p.usage_value/nullif(p.gross_cash,0)) FILTER(WHERE a.delta<0 AND original_epoch<${epoch}),0))::text AS reversal
     FROM amounts a LEFT JOIN subnet_reward_accounts p ON p.hotkey=a.hotkey AND p.epoch=a.original_epoch

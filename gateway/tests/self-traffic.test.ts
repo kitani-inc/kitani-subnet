@@ -1,7 +1,7 @@
 import { afterAll, afterEach, beforeEach, expect, test } from 'bun:test';
 import { encodeAddress } from '@polkadot/util-crypto';
 import { Epochs, computeWeights, ownersFrom } from '../src/scoring';
-import { isBlockedMiner, parseAvoidWallets, refreshMinerBans, setDatabaseBans } from '../src/miner-bans';
+import { isBlockedMiner, parseAvoidWallets, refreshMinerBans, startMinerBanRefresh, setDatabaseBans } from '../src/miner-bans';
 import { readinessEvidence } from '../src/reward-readiness';
 import { initializeTestDatabase, testDatabase } from './db';
 
@@ -95,4 +95,14 @@ test('avoid-wallet headers are SS58 only and bounded', () => {
   expect([...parseAvoidWallets(` ${SELF},${SELF_COLD} `)]).toEqual([SELF, SELF_COLD]);
   expect(() => parseAvoidWallets(SELF + ',nope')).toThrow();
   expect(() => parseAvoidWallets(Array.from({ length: 65 }, (_, i) => address(i + 10)).join(','))).toThrow();
+});
+
+
+test('startup waits for database bans and propagates an initial read failure', async () => {
+  await sql`INSERT INTO subnet_miner_bans(account,kind) VALUES (${SELF},'hotkey')`;
+  const stop = await startMinerBanRefresh(sql, () => {}, 60000);
+  try { expect(isBlockedMiner(SELF)).toBe(true); } finally { stop(); }
+  const failure = (async () => { throw Error('test database unavailable'); }) as any;
+  await expect(startMinerBanRefresh(failure, () => {}, 60000)).rejects.toThrow('test database unavailable');
+  expect(isBlockedMiner(SELF)).toBe(true);
 });
