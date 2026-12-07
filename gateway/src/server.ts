@@ -1,3 +1,4 @@
+import { startMinerBanRefresh } from './miner-bans';
 import { loadFairProfiles } from './fair-capacity';
 import { qualifiedRates, sampleServing, type ServingWindow } from './serving-capacity';
 import { RewardCapacity } from './reward-capacity';
@@ -203,6 +204,7 @@ const minerUids = registryDisabled ? undefined : async () => {
 };
 const deps = { minerUids, zdrPolicy, context, hub, epochs, spot, tokenizers, metrics, metricsToken: config.metricsToken, draining: false, trustProxy: config.trustProxy, defaultTier: config.defaultTier,
   limits: { handshakes: new RateLimiter(30, 30) }, supportToken:process.env.KITANI_SUPPORT_GATEWAY_TOKEN, internalKey: config.internalKey };
+await startMinerBanRefresh(sql, () => hub.enforceBans());
 const server = serve(deps, config.port);
 
 // A return to a previous coldkey must require a fresh opt-in after we observe an ownership change.

@@ -22,6 +22,8 @@ export interface EpochResult {
   rewards?: Awaited<ReturnType<typeof rewardSettlement>>['summary'];
   reward_preview?: Awaited<ReturnType<typeof rewardSettlement>> | {unavailable:string};
   preview_weights?: { hotkey: string; weight: number }[];
+  /** Jobs left out of usage because the paying account is linked to the serving miner. */
+  self_traffic?: { excluded_jobs: number; excluded_usd: number };
   weights: { hotkey: string; weight: number }[];   // sums to 1 (or burns to owner)
   stats: Record<string, { uptime: number; usd: number; gated: boolean }>;
 }
@@ -61,6 +63,17 @@ export function customerLimit(spend: number[], cap = CUSTOMER_CAP): number {
   return s[0];
 }
 
+const OWNER_EVIDENCE = /readiness_v1=(5[1-9A-HJ-NP-Za-km-z]{47})/;
+/** Each hotkey's registered coldkey, from the readiness evidence on its liveness checks. */
+export function ownersFrom(checks: { hotkey: string; kind: string; detail?: string | null }[]): Map<string, string> {
+  const owners = new Map<string, string>();
+  for (const c of checks) {
+    const m = c.kind === 'liveness' && c.detail ? OWNER_EVIDENCE.exec(c.detail) : null;
+    if (m) owners.set(c.hotkey, m[1]!);
+  }
+  return owners;
+}
+
 export function computeWeights(
   checks: { hotkey: string; kind: string; ok: boolean }[],
   served: { hotkey: string; usd: number; customer?: string }[],
@@ -68,6 +81,7 @@ export function computeWeights(
   verifications: { hotkey: string; n: number }[] = [],
   workBased = false,
   expectedLiveness = 1,
+  owners: ReadonlyMap<string, string> = new Map(),
 ) {
   const stats: EpochResult['stats'] = {};
   const live = new Map<string, [number, number]>();
@@ -81,7 +95,7 @@ export function computeWeights(
   // Missing checks (offline, draining, connected late) count as failed ones.
   for (const [h, [ok, n]] of live) stats[h].uptime = Math.min(1, ok / Math.max(n, expectedLiveness, 1));
   for (const [hotkey, stat] of Object.entries(stats)) {
-    if (stat.uptime === 0 || isBlockedMiner(hotkey)) stat.gated = true;
+    if (stat.uptime === 0 || isBlockedMiner(hotkey, owners.get(hotkey))) stat.gated = true;
   }
   // The customer limit is set over the miners that qualify: gated miners' traffic neither loosens nor tightens it.
   const customerOf = (s: { customer?: string }) => s.customer ?? '';
@@ -169,18 +183,23 @@ export class Epochs {
       FROM subnet_checks WHERE epoch=${epoch}`;
     // Paid USD per miner = api2's final charge for each job it served; unsettled or failed jobs count 0.
     // The customer is the billing account (every key of one user), or the key when it has no user.
+    // Self traffic: jobs paid by an account linked to the serving miner (its hotkey or coldkey) count 0.
+    const owners = ownersFrom(checks as any);
+    const self = await this.selfLinkedJobs(epoch, owners);
     const served = (await this.sql`SELECT s.hotkey,COALESCE('user:' || k.user_id, 'key:' || j.api_key_id) AS customer,
         COALESCE(SUM(j.charged_cost_usd),0)::float8 AS usd FROM subnet_served s
       LEFT JOIN jobs j ON j.id=s.job_id AND j.status='completed' LEFT JOIN api_keys k ON k.id=j.api_key_id
-      WHERE s.epoch=${epoch} GROUP BY 1,2`)
+      WHERE s.epoch=${epoch} AND s.job_id NOT IN (SELECT jsonb_array_elements_text(${JSON.stringify(self.jobs)}::text::jsonb))
+      GROUP BY 1,2`)
       .map((r: any) => ({ hotkey: r.hotkey, usd: Number(r.usd), customer: r.customer ?? undefined }));
     const work = (await this.sql`SELECT hotkey,COUNT(*)::int AS n FROM subnet_verifications WHERE epoch=${epoch} GROUP BY hotkey`)
       .map((r: any) => ({ hotkey: r.hotkey, n: Number(r.n) }));
     const expected = expectedLivenessChecks(this.epochBlocks, this.livenessSeconds);
-    const { weights, stats } = computeWeights(checks as any, served, this.ownerHotkey, work, false, expected);
-    const fair = computeWeights(checks as any, served, this.ownerHotkey, work, true, expected);
+    const { weights, stats } = computeWeights(checks as any, served, this.ownerHotkey, work, false, expected, owners);
+    const fair = computeWeights(checks as any, served, this.ownerHotkey, work, true, expected, owners);
     const active = epoch >= this.workFromEpoch;
     const result: EpochResult = { protocol: 'kitani-subnet/v1/epoch', netuid: this.netuid, epoch, weights: active ? fair.weights : weights, stats, scoring: active ? 'work_v2' : 'legacy', preview_weights: fair.weights };
+    if (self.jobs.length) result.self_traffic = { excluded_jobs: self.jobs.length, excluded_usd: self.usd };
     // Commit the signature and refund carry together, in epoch order.
     return this.sql.begin(async tx => {
       await tx`SELECT pg_advisory_xact_lock(132031, 0)`;
@@ -193,7 +212,7 @@ export class Epochs {
         if (apply || this.rewards.shadow) {
           const from = this.rewards.transitionFrom;
           const transition = from !== undefined && epoch >= from ? { from, checks, fairFrom:this.rewards.fairFrom } : undefined;
-          const settle = (db: SQL) => rewardSettlement(db, epoch, this.epochBlocks * 12000, this.ownerHotkey, stats, apply, samples, transition);
+          const settle = (db: SQL) => rewardSettlement(db, epoch, this.epochBlocks * 12000, this.ownerHotkey, stats, apply, samples, transition, self.jobs);
           if (apply) {
             try {
               const payout = await tx.savepoint(sp => settle(sp as unknown as SQL));
@@ -242,6 +261,55 @@ export class Epochs {
       await tx`INSERT INTO subnet_epochs(epoch,payload,signature) VALUES(${epoch},${payload},${signature})`;
       return {payload, signature};
     });
+  }
+
+  /**
+   * Jobs served or positively funded in `epoch` whose paying account is linked to the serving miner: linked
+   * wallets (api2's subnet_customer_wallets: operator links and TAO/alpha senders) include the miner's
+   * hotkey or the coldkey reported in the serving epoch's liveness evidence. Without api2 migration 028 the
+   * view is absent and nothing is excluded (the previous behaviour); that is logged.
+   */
+  async selfLinkedJobs(epoch: number, owners: ReadonlyMap<string, string>): Promise<{ jobs: string[]; usd: number }> {
+    const [present] = await this.sql`SELECT to_regclass('subnet_customer_wallets') IS NOT NULL AS ok`;
+    if (!present?.ok) { console.warn('self_traffic_unavailable: subnet_customer_wallets is missing'); return { jobs: [], usd: 0 }; }
+    // Settlement may occur after serving (including across an epoch boundary). Include every
+    // positive funding event credited in this epoch, not just requests served in it.
+    let fundedJobs: string[] = [];
+    if (this.rewards && (epoch >= this.rewards.from || this.rewards.shadow)) {
+      const [funding] = await this.sql`SELECT to_regclass('subnet_funding_events') IS NOT NULL AS ok`;
+      if (funding?.ok) {
+        const ms = this.epochBlocks * 12000;
+        const rows = await this.sql`SELECT DISTINCT job_id FROM subnet_funding_events
+          WHERE delta>0 AND funded_at>=${new Date(epoch*ms)} AND funded_at<${new Date((epoch+1)*ms)}
+            AND occurred_at>=${new Date(epoch*ms)} AND occurred_at<${new Date((epoch+1)*ms)}`;
+        fundedJobs = rows.map((r: any) => String(r.job_id));
+      }
+    }
+    const pairs = [...owners].map(([hotkey, coldkey]) => ({ epoch, hotkey, coldkey }));
+    // Resolve delayed jobs against the serving epoch's ownership evidence, not today's owner.
+    if (fundedJobs.length) {
+      const historical = await this.sql`SELECT c.epoch,c.hotkey,c.kind,c.detail FROM subnet_checks c
+        WHERE c.kind='liveness' AND c.epoch<>${epoch} AND EXISTS (
+          SELECT 1 FROM subnet_served s WHERE s.epoch=c.epoch AND s.hotkey=c.hotkey
+            AND s.job_id IN (SELECT jsonb_array_elements_text(${JSON.stringify(fundedJobs)}::text::jsonb)))
+        ORDER BY c.id`;
+      const epochs = new Map<number, typeof historical>();
+      for (const c of historical) {
+        const n = Number(c.epoch), list = epochs.get(n) ?? [];
+        list.push(c); epochs.set(n, list);
+      }
+      for (const [n, checks] of epochs)
+        for (const [hotkey, coldkey] of ownersFrom(checks as any)) pairs.push({ epoch:n, hotkey, coldkey });
+    }
+    const rows = await this.sql`WITH owners AS (
+        SELECT * FROM jsonb_to_recordset(${JSON.stringify(pairs)}::text::jsonb) AS o(epoch bigint, hotkey text, coldkey text))
+      SELECT DISTINCT s.job_id, COALESCE(j.charged_cost_usd,0)::float8 AS usd FROM subnet_served s
+      JOIN jobs j ON j.id=s.job_id JOIN api_keys k ON k.id=j.api_key_id
+      JOIN subnet_customer_wallets w ON w.user_id=k.user_id
+      LEFT JOIN owners o ON o.hotkey=s.hotkey AND o.epoch=s.epoch
+      WHERE (s.epoch=${epoch} OR s.job_id IN (SELECT jsonb_array_elements_text(${JSON.stringify(fundedJobs)}::text::jsonb)))
+        AND (w.wallet=s.hotkey OR w.wallet=o.coldkey)`;
+    return { jobs: rows.map((r: any) => String(r.job_id)), usd: rows.reduce((a: number, r: any) => a + (r.usd ? Number(r.usd) : 0), 0) };
   }
 
   /** Live view of the current epoch: requests served and USD charged so far per miner. */
