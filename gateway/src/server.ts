@@ -8,7 +8,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { CAPACITY_PILOT_VERSION, configureGpuWork, GpuWorkPilot } from './gpu-work-pilot';
 import { gpuShadowReporter } from './gpu-work-shadow';
 import { startCapacityAudit, type AuditPair } from './capacity-audit';
-import { runEssayPair } from './essay-audit';
+import { runEssayPair, skippedEssay } from './essay-audit';
 import { CapacityReviewQueue } from './capacity-review';
 import { Database } from 'bun:sqlite';
 import { PairChecks, registeredCapacitySlots } from './pair-checks';
@@ -56,6 +56,11 @@ catch(e:any){
   await sql`SELECT hotkey FROM subnet_zdr_providers LIMIT 0`;
 }
 
+// Fail before taking traffic if the deployment has not installed the signed-agreement snapshot.
+await sql`SELECT capacity_identity_eligible FROM subnet_checks LIMIT 0`;
+const [identityTrigger] = await sql`SELECT 1 FROM pg_trigger WHERE tgrelid='subnet_checks'::regclass
+  AND tgname='subnet_snapshot_capacity_identity' AND tgenabled IN ('O','A')`;
+if (!identityTrigger) throw Error('Apply gateway/schema/106-verified-capacity.sql before running this gateway');
 const activation = process.env.KITANI_FAIR_FROM_EPOCH;
 if (activation && !/^[1-9]\d{0,8}$/.test(activation)) throw new Error('Invalid KITANI_FAIR_FROM_EPOCH');
 const registryUrl = process.env.KITANI_SUBNET_REGISTRY_URL ?? 'http://127.0.0.1:8092';
@@ -298,8 +303,25 @@ if (probeKeys.length || automaticPairs) {
   if (hasTargets && ![firstMs,perTokenMs].every(v=>Number.isFinite(v) && v > 0))
     throw new Error('Capacity canary requires both positive latency targets');
   const targets = hasTargets ? {firstMs,perTokenMs} : undefined;
+  const followUp = async () => {
+    if (!reviews || !pairChecks || stopping) return false;
+    const checks = pairChecks;
+    const ran = await reviews.followUp(async (pair,setup) => {
+      const routes = await registeredCapacitySlots(() => hub.idleCapacitySlots()
+        .filter(s => s.model === pair.model && pair.keys.includes(s.hotkey)), registry, registryDisabled);
+      const current = checks.setupFingerprint(pair,new Map(routes.map(s => [s.hotkey,s])));
+      if (!current) return skippedEssay(pair.keys,'routes_not_ready');
+      if (current !== setup) return skippedEssay(pair.keys,'setup_changed');
+      const tokenizer = tokenizers.get(pair.model);
+      if (!tokenizer) return skippedEssay(pair.keys,'tokenizer_unavailable');
+      return runEssayPair(hub,pair,tokenizer,() => stopping,undefined,'confirmed_short_checks');
+    });
+    if (ran) await reviews.flush();
+    return ran;
+  };
   let probing = false;
   const runRound = async (target?: AuditPair, signal?: AbortSignal) => {
+    if (target?.profile === 'live-stream') return hub.observeStreamPair(target.keys,target.model,signal);
     if (target?.profile === 'cat-essay') {
       const tokenizer = tokenizers.get(target.model);
       return tokenizer ? runEssayPair(hub,target,tokenizer,() => stopping,signal) : {status:'tokenizer_unavailable'};
@@ -307,6 +329,7 @@ if (probeKeys.length || automaticPairs) {
     if (!target) useVolunteers = !useVolunteers;
     const automatic = !target && automaticPairs && (!probeKeys.length || !useVolunteers);
     if (automatic && !pairChecks) return;
+    if (automatic && await followUp()) return;
     // Re-read chain ownership independently of the admission cache. Unavailable registry data skips a route.
     const slots = automatic ? await registeredCapacitySlots(() => hub.idleCapacitySlots(), registry, registryDisabled) : [];
     const pair = automatic ? pairChecks!.next(slots,gpuWorkModel) : undefined;
@@ -381,12 +404,17 @@ if (probeKeys.length || automaticPairs) {
         let reportId: string | undefined;
         outcome = pairChecks!.record(pair,evidence,rounds => {
           if (webhookExpected && !reviews) throw Error('Capacity review delivery unavailable');
-          if (reviews) reportId = reviews.enqueue(pair,rounds);
+          if (reviews) {
+            const routes = slots.filter(s => s.model === pair.model);
+            const setup = pairChecks!.setupFingerprint(pair,new Map(routes.map(s => [s.hotkey,s])));
+            if (!setup) throw Error('Missing short-check setup');
+            reportId = reviews.enqueue(pair,rounds,setup);
+          }
           console.info(JSON.stringify({event:'capacity_review',model,hotkeys:keys,rounds}));
         });
         if (reportId) {
-          console.info(JSON.stringify({event:'capacity_review_enqueued',id:reportId}));
-          void reviews!.flush().catch(()=>console.warn('capacity_review_queue_unavailable'));
+          console.info(JSON.stringify({event:'capacity_essay_queued',id:reportId}));
+          await followUp();
         }
       }
       console.info(JSON.stringify({event:'capacity_canary', target_version:CAPACITY_PILOT_VERSION, model, targets, ...comparison, mode:pair?.mode ?? 'volunteer',
@@ -406,7 +434,8 @@ if (probeKeys.length || automaticPairs) {
     finally { probing = false; }
   };
   if (automaticPairs && existsSync('/run/kitani-audit')) {
-    startCapacityAudit(hotkey => hub.auditPeer(hotkey), probeRound);
+    startCapacityAudit(hotkey => hub.auditPeer(hotkey), probeRound, undefined, async (pairs,signal) =>
+      stopping ? {status:'gateway_draining'} : Promise.all(pairs.map(p=>hub.observeStreamPair(p.keys,p.model,signal))));
   }
   const schedule = () => probeRound().catch(() => console.warn('capacity_schedule_unavailable'));
   if (automaticPairs) setTimeout(schedule, 75_000);

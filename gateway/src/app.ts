@@ -77,6 +77,7 @@ export class TokenCounter {
   }
   /** Tokens in the delivered text. */
   delivered() { return this.tokenizer ? this.tokenizer.count(this.text.delivered()) : this.text.count(); }
+  observationCount() { return this.tokenizer && this.text.delivered().length<=32_768 ? this.delivered() : null; }
   private allowance(d: number) {
     // Parser-stripped markup: think tags, end-of-turn, per-tool-call wrapper. Text estimate gets more room.
     return this.tokenizer ? Math.ceil(d * 1.02) + 8 + 16 * this.text.toolCalls : Math.ceil(d * 1.5) + 16 + 16 * this.text.toolCalls;
@@ -220,6 +221,11 @@ export async function chat(deps: AppDeps, request: Request, zdr=false): Promise<
   const abort = new AbortController();
   request.signal.addEventListener('abort', () => abort.abort(), { once: true });
   const counter = new TokenCounter(tk, tools);
+  let observedCount: number | null | undefined;
+  const passiveTokens = tk && !zdr && body.stream === true ? () => {
+    if (observedCount===undefined) observedCount=counter.observationCount();
+    return observedCount;
+  } : undefined;
   const sampleDecode = tk && Math.random() < 0.25 ? {
     firstTokens: (chunk: unknown) => { const first = new TokenCounter(tk, tools); first.add(chunk); return first.delivered(); },
     delivered: () => counter.delivered(),
@@ -232,7 +238,7 @@ export async function chat(deps: AppDeps, request: Request, zdr=false): Promise<
   for (let attempt = 0; attempt < 3 && hotkey && !abort.signal.aborted; attempt++) {
     tried.add(hotkey); tier = deps.hub.tierOf(hotkey) ?? tier;
     try {
-      iterator = deps.hub.serve(hotkey, upstream, abort.signal, {...sampleDecode, promptTokens:inputTokens,
+      iterator = deps.hub.serve(hotkey, upstream, abort.signal, {...sampleDecode, passiveTokens, promptTokens:inputTokens,
         draining:()=>!!deps.draining, first:()=>deps.metrics?.observe('kitani_subnet_ttft_seconds', (performance.now()-started)/1000,{tier})})[Symbol.asyncIterator]();
       // Served means generated: read (and hold) chunks until one carries output the customer receives. A stream that
       // ends first (no chunk, or only empty, role, finish, usage or malformed chunks) served nothing: next miner.
@@ -303,6 +309,7 @@ export async function chat(deps: AppDeps, request: Request, zdr=false): Promise<
           for await (const raw of chunks()) {
             const choice = minerChoice(raw, tools);
             observe(choice); cachedFrom(raw); counter.addChoice(choice);
+            observedCount=undefined;
             if (choice?.finish_reason) finishReason = choice.finish_reason;
             if (choice) controller.enqueue(encodeEvent(clean(choice, jobId, body.model, wantLogprobs)));
           }

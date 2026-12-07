@@ -10,8 +10,7 @@ function readKeys(name: string): Set<string> {
   return new Set(keys);
 }
 
-// Reviewed bans come from two places: the gateway environment (deploy time) and api2's
-// subnet_miner_bans table (operator admin, takes effect within a refresh). Either one blocks.
+// Merge configured bans, API operator bans and permanent provider identity bans.
 const envHotkeys = readKeys('KITANI_BANNED_HOTKEYS');
 const envColdkeys = readKeys('KITANI_BANNED_COLDKEYS');
 let dbHotkeys = new Set<string>(), dbColdkeys = new Set<string>();
@@ -25,9 +24,15 @@ export function isBlockedMiner(hotkey: string, coldkey?: string): boolean {
  *  applied) keeps the environment list only. A failed read throws and the caller keeps the last
  *  list: bans never silently lapse on a transient error. Returns true when the list changed. */
 export async function refreshMinerBans(sql: SQL): Promise<boolean> {
-  const [present] = await sql`SELECT to_regclass('subnet_miner_bans') IS NOT NULL AS ok`;
-  if (!present?.ok) return false;
-  const rows = await sql`SELECT account, kind FROM subnet_miner_bans WHERE lifted_at IS NULL`;
+  const [sources] = await sql`SELECT to_regclass('public.subnet_miner_bans') IS NOT NULL AS api,
+    to_regclass('public.provider_identity_bans') IS NOT NULL AS provider`;
+  if (!sources.api && !sources.provider) return false;
+  const rows = sources.api
+    ? await sql`SELECT account, kind FROM public.subnet_miner_bans WHERE lifted_at IS NULL` : [];
+  if (sources.provider) {
+    const permanent = await sql`SELECT coldkey AS account, 'coldkey' AS kind FROM public.provider_identity_bans`;
+    rows.push(...permanent);
+  }
   const hot = new Set<string>(), cold = new Set<string>();
   for (const r of rows as { account: string; kind: string }[]) {
     if (!SS58.test(r.account)) continue;
