@@ -277,3 +277,28 @@ test('capped full and partial windows retain the lower bound and pay peers after
     expect(result.weights.find(w=>w.hotkey==='peer')?.weight).toBeCloseTo(0.25,6);
   }
 });
+
+test('matched serving policy activates at its earning epoch, preserves GPU rows and signs the measured split once',async()=>{
+  const epoch=930004, ms=4320000;
+  const clock=()=>(epoch+1)*ms;
+  const e=new Epochs(sql,'42'.repeat(32),132,360,'burn',clock,1,300,
+    {from:epoch-4,transitionFrom:epoch-3,fairFrom:epoch,shadow:false});
+  e.verifyRewardBurn=async()=>123;
+  const keys=['known-a','known-b'];
+  await sql`INSERT INTO subnet_reward_quotes VALUES(${epoch},100000000,${new Date(epoch*ms-1000)},100,20)`;
+  for(const key of keys)
+    await sql`INSERT INTO subnet_checks(hotkey,epoch,kind,ok,detail) SELECT ${key},${epoch},'liveness',true,
+      ${'miner_version=0.2.5;readiness_v1='+'5'+'a'.repeat(47)+',300'} FROM generate_series(1,13)`;
+  for(const slot of [epoch*4-6,epoch*4-2]) {
+    const rates={'known-a':90,'known-b':30};
+    await storeCapacityWindow(sql,{started:slot*ms/4,eligible:2,attempted:2,usable:true,rates:{'known-a':2,'known-b':2}},ms,
+      {observedSlot:slot-1,model:'qwen/test',checked:true,complete:true,waves:[{budget:4,rates},{budget:8,rates}]});
+  }
+  const [a,b]=await Promise.all([e.close(epoch),e.close(epoch)]);
+  expect(a.signature).toEqual(b.signature);
+  const signed=JSON.parse(a.payload);
+  expect(signed.rewards).toMatchObject({fair_status:'active',allocation_basis:'matched_serving_v1',fair_covered:2,fair_eligible:2});
+  expect(signed.weights.find((w:{hotkey:string})=>w.hotkey==='known-a').weight).toBe(.5625);
+  expect(signed.weights.find((w:{hotkey:string})=>w.hotkey==='known-b').weight).toBe(.1875);
+  expect(signed.rewards.burn_micro_usd).toBe(25000000);
+});

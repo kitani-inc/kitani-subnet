@@ -1,4 +1,6 @@
 import type { SQL } from 'bun';
+import { fairScores, loadFairProfiles } from './fair-capacity';
+import type { ServingWindow } from './serving-capacity';
 import type { VersionCounts } from './version-weights';
 import type { CapacityWindow } from './reward-capacity';
 import { readinessShares } from './reward-readiness';
@@ -18,8 +20,10 @@ interface RewardAccount {
   recovered: bigint;
   debt: bigint;
 }
-export type RewardMode = { from: number; shadow: boolean; transitionFrom?: number };
-export function rewardMode(setting?: string, from?: string, transition?: string): RewardMode | undefined {
+export type RewardMode = { from: number; shadow: boolean; transitionFrom?: number; fairFrom?: number };
+export function rewardMode(setting?: string, from?: string, transition?: string, fair?: string): RewardMode | undefined {
+  if (fair && (!transition || !/^[1-9]\d{0,8}$/.test(fair) || Number(fair) < Number(transition)))
+    throw Error('Joint capacity must start at or after the reward transition epoch');
   if (transition && (setting !== 'active' || !/^[1-9]\d{0,8}$/.test(transition) || !from || Number(transition) < Number(from)))
     throw Error('Reward transition needs a valid earning epoch at or after reward activation');
   if (!setting || setting === 'off') {
@@ -28,7 +32,7 @@ export function rewardMode(setting?: string, from?: string, transition?: string)
   }
   if (setting === 'shadow' && !from) return { from: Infinity, shadow: true };
   if (setting === 'active' && from && /^[1-9]\d{0,8}$/.test(from))
-    return { from: Number(from), shadow: false, ...(transition ? {transitionFrom: Number(transition)} : {}) };
+    return { from: Number(from), shadow: false, ...(transition ? {transitionFrom: Number(transition)} : {}), ...(fair ? {fairFrom: Number(fair)} : {}) };
   throw Error('Set KITANI_REWARDS_MODE=shadow or active with KITANI_REWARDS_FROM_EPOCH');
 }
 
@@ -90,13 +94,14 @@ export function allocateRewards(pool: bigint, inputs: RewardInput[], owner: stri
   return { weights, accounts, burned, withheld };
 }
 
-export async function storeCapacityWindow(sql: SQL, w: CapacityWindow, epochMs: number) {
+export async function storeCapacityWindow(sql: SQL, w: CapacityWindow, epochMs: number, serving?: ServingWindow) {
   const slot = Math.floor(w.started / (epochMs / 4));
   let evidence: unknown = w.rates;
-  if (w.partialVerified || (w.usable && w.cappedHotkeys?.length)) {
+  if (serving || w.partialVerified || (w.usable && w.cappedHotkeys?.length)) {
     evidence = {
-      format: w.usable ? 'joint-full-v1' : 'joint-partial-v1',
+      format: w.usable ? 'joint-full-v1' : w.partialVerified ? 'joint-partial-v1' : 'no-joint-work-v1',
       rates: w.rates,
+      ...(serving && {serving_v1:serving}),
       ...(w.cappedHotkeys?.length && { capped_hotkeys: w.cappedHotkeys }),
     };
   }
@@ -168,7 +173,7 @@ export async function rewardSettlement(
   stats: EpochStats,
   apply: boolean,
   samples = new Map<string, VersionCounts>(),
-  transition?: { from: number; checks: Parameters<typeof readinessShares>[0] },
+  transition?: { from: number; fairFrom?:number; checks: Parameters<typeof readinessShares>[0] },
 ) {
   const start = new Date(epoch * epochMs),
     end = new Date((epoch + 1) * epochMs);
@@ -181,12 +186,27 @@ export async function rewardSettlement(
   const capacity = new Map<string, number>();
   let scale: number | undefined;
   let provisional: { readiness_groups: number; measured_groups: number; measured_miners: number; measured_windows: number; measured_fraction_of_capacity: number } | undefined;
+  let fairSummary: {fair_from_epoch:number;fair_status:string;fair_eligible:number;fair_covered:number;
+    fair_serving_windows:number;allocation_basis?:string} | undefined;
   if (transition && epoch >= transition.from) {
     const { shares, groups, owners } = readinessShares(transition.checks, stats, owner);
     const blend = transitionCapacity({epoch, from: transition.from, epochMs, readiness: shares, owners, stats, windows, owner});
     scale = blend.scale;
-    for (const [key, score] of blend.scores) capacity.set(key, score);
+    let scores=blend.scores;
     provisional = {readiness_groups: groups, measured_groups: blend.measuredGroups, measured_miners: blend.measuredMiners, measured_windows: blend.measuredWindows, measured_fraction_of_capacity: blend.measuredFraction};
+    if (transition.fairFrom && epoch>=transition.fairFrom) {
+      const profiles=await loadFairProfiles(sql,epoch);
+      const fair=fairScores(profiles,stats,owners,owner,scores);
+      fairSummary={fair_from_epoch:transition.fairFrom, fair_status:'awaiting_matched_serving_evidence',
+        fair_eligible:fair.eligible,fair_covered:fair.covered,fair_serving_windows:profiles.rounds};
+      if (fair.scores) {
+        scores=fair.scores;
+        fairSummary.fair_status=fair.full?'active':'partial';
+        fairSummary.allocation_basis=fair.full?'matched_serving_v1':'partial_matched_serving_v1';
+        if (fair.full) provisional=undefined;
+      }
+    }
+    for (const [key,score] of scores) capacity.set(key,score);
   } else {
     if (usable.length < 2) throw Error('reward_capacity_coverage_unavailable');
     const scores = new Map<string, { rate: number; n: number }>();
@@ -269,6 +289,7 @@ export async function rewardSettlement(
       capacity_windows: usable.length,
       ...(provisional ? { allocation_basis: 'readiness_to_measured_v1', ...provisional } : {}),
       capacity_epoch: epoch - 1,
+      ...fairSummary,
       quoted_at: new Date(quote.quoted_at).toISOString(),
     },
   };

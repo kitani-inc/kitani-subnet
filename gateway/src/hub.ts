@@ -42,6 +42,7 @@ export interface HubOptions {
   attestationTtlMs: number;
   /** Accept miners without a TEE ('open' tier). Their traffic is only sent to customers who opt in. */
   openTier?: boolean;
+  fairRouting?: () => {perModel:ReadonlyMap<string,ReadonlyMap<string,number>>} | undefined;
   /** Tests only: allow verifiers on the same IP as the miner they check (everything is localhost). */
   allowSameIpPeers?: boolean;
   requestTimeoutMs?: number;
@@ -460,6 +461,21 @@ export class Hub {
       if (best) return key ? this.remember(key, best) : best;
     }
     r = fastest ? (this.o.random ?? Math.random)() : r;
+    const profile=this.o.fairRouting?.()?.perModel.get(model);
+    if (profile) {
+      const admitted=[...this.byHotkey.values()].filter(s=>s.tier==='open' && s.state==='serving' && !s.draining && s.models.get(model)?.verified);
+      // Do not attach yesterday's comparison to a different roster, or change
+      // the relative priority of private and open sessions in a mixed-tier pick.
+      if (admitted.length===profile.size && admitted.every(s=>profile.has(s.hello!.hotkey)) &&
+          free.every(([h])=>this.byHotkey.get(h)?.tier==='open')) {
+        const sum=free.reduce((n,[h])=>n+profile.get(h)!,0);
+        let draw=r*sum;
+        for (const [i,[h]] of free.entries()) {
+          draw-=profile.get(h)!;
+          if (draw<0 || i===free.length-1) return key ? this.remember(key,h) : h;
+        }
+      }
+    }
     // The ordinary pick (including exploration) allocates by registered owner for open
     // hardware. Ten replicas of one endpoint must not buy ten minimum shares.
     const groups = new Map<string, [string, number][]>();
