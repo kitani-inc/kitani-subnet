@@ -286,7 +286,10 @@ MINER_ENTRY_SHA256 = "a0ebca60c580731bb32445ae515b04a7255826d26483fcab06727c7d43
 
 def is_miner(p: dict, procs: list[dict]) -> bool:
     argv = p.get("argv", [])
-    code_index = 3 if len(argv) > 2 and argv[1:3] == ["-u", "-c"] else 2
+    prefix = argv[1:argv.index("-c")] if "-c" in argv else None
+    if prefix not in ([], ["-u"], ["-I", "-B"]):
+        return False
+    code_index = 2 + len(prefix)
     parent = next((q for q in procs if q["pid"] == p.get("ppid")), None)
     parent_argv = parent.get("argv", []) if parent else []
     parent_entry = bool(parent and (tool_name(parent) == "kitani-miner" or
