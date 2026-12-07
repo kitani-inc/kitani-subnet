@@ -9,5 +9,9 @@ export function testDatabase() {
 }
 export async function initializeTestDatabase(sql: ReturnType<typeof database>) {
   for (const f of ['tests/api-schema.sql', 'schema/100-subnet.sql', 'schema/101-subnet-zdr.sql', 'schema/104-coldkey-zdr.sql', '../provider/schema/103-provider.sql', '../provider/schema/104-provider-coldkeys.sql', 'schema/106-verified-capacity.sql', 'schema/106-hardware.sql']) await sql.unsafe(await Bun.file(join(import.meta.dir, '..', f)).text());
-  await sql.unsafe('TRUNCATE models, jobs, api_keys, subnet_served, subnet_checks, subnet_epochs, subnet_verifications, subnet_zdr_providers, subnet_zdr_coldkeys, subnet_zdr_legacy_migration, subnet_miner_bans, subnet_customer_wallets, subnet_hardware_hosts, subnet_gpu_claims, subnet_hardware_results, subnet_capacity_identity_policy');
+  await sql.begin(async tx => {
+    const migration=await Bun.file(join(import.meta.dir,'../schema/107-paid-rosters.sql')).text();
+    await tx.unsafe(migration.replace(/^BEGIN;\n/,'').replace(/COMMIT;\s*$/,'').replace(/^(?:GRANT|REVOKE).*subnet_paid_rosters.*;$/gm,''));
+  });
+  await sql.unsafe('TRUNCATE models, jobs, api_keys, subnet_served, subnet_checks, subnet_epochs, subnet_verifications, subnet_zdr_providers, subnet_zdr_coldkeys, subnet_zdr_legacy_migration, subnet_miner_bans, subnet_customer_wallets, subnet_hardware_hosts, subnet_gpu_claims, subnet_hardware_results, subnet_capacity_identity_policy, subnet_paid_rosters');
 }

@@ -1,3 +1,4 @@
+import {PaidRosters,planRoster} from '../src/paid-roster';
 import { afterAll, beforeAll, beforeEach, expect, spyOn, test } from 'bun:test';
 import { createPublicKey, verify } from 'node:crypto';
 import { join } from 'node:path';
@@ -1056,4 +1057,20 @@ test('self traffic: an operator ban disconnects a connected miner and keeps it o
     await Bun.sleep(50);
     expect(hub.miners().some(x => x.hotkey === a.m.hotkey)).toBe(false);
   } finally { setDatabaseBans([], []); }
+});
+
+
+test('public paid-capacity endpoint is uncached and exposes coverage without private GPU or owner data',async()=>{
+  const from=Math.floor(clock/4320000)+40;
+  const roster=new PaidRosters(sql,from,4320000,()=>[],()=>clock);
+  roster.preview=planRoster(from,[{hotkey:'public-hotkey',owner:'private-owner',gpus:['private-gpu'],model:'qwen/qwen4-35b-a3b',observedSlots:4,requests:100,success:1,p95Seconds:1}],clock);
+  deps.paidRosters=roster;
+  try {
+    const response=await fetch(base+'/v1/subnet/leaderboard?view=capacity');
+    expect(response.status).toBe(200);expect(response.headers.get('cache-control')).toBe('no-store');
+    const text=await response.text(),body=JSON.parse(text);
+    expect(body.from_epoch).toBe(from);expect(body.active).toBeNull();expect(body.preview.ready).toBe(false);
+    expect(body.preview.members[0].hotkey).toBe('public-hotkey');
+    expect(text).not.toContain('private-owner');expect(text).not.toContain('private-gpu');
+  } finally {deps.paidRosters=undefined;}
 });

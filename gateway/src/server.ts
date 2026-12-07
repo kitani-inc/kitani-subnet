@@ -1,3 +1,4 @@
+import { PaidRosters } from './paid-roster';
 import { startMinerBanRefresh } from './miner-bans';
 import { hardwareConfig, HardwareStore, HardwareVerifier, loadChecker, SshRunner } from './hardware';
 import { loadFairProfiles } from './fair-capacity';
@@ -67,6 +68,13 @@ if (activation && !/^[1-9]\d{0,8}$/.test(activation)) throw new Error('Invalid K
 const registryUrl = process.env.KITANI_SUBNET_REGISTRY_URL ?? 'http://127.0.0.1:8092';
 const rewards = rewardMode(process.env.KITANI_REWARDS_MODE, process.env.KITANI_REWARDS_FROM_EPOCH, process.env.KITANI_REWARDS_TRANSITION_FROM_EPOCH, process.env.KITANI_JOINT_CAPACITY_FROM_EPOCH);
 const epochMs = config.epochBlocks * 12_000;
+const paidSetting=process.env.KITANI_PAID_ROSTER_FROM_EPOCH;
+if(paidSetting) {
+  if(!/^[1-9]\d{0,8}$/.test(paidSetting)||!rewards?.transitionFrom||Number(paidSetting)<rewards.transitionFrom)throw Error('Invalid paid roster activation');
+  rewards.paidFrom=Number(paidSetting);
+  await sql`SELECT 1 FROM subnet_paid_rosters LIMIT 0`;
+}
+let paidRosters:PaidRosters|undefined;
 if (rewards) {
   if (config.netuid !== 132 || !config.ownerHotkey) throw Error('Capacity rewards require SN132 and its burn hotkey');
   await sql`SELECT 1 FROM subnet_capacity_rounds, subnet_reward_quotes, subnet_reward_accounts, subnet_funding_events LIMIT 0`;
@@ -148,6 +156,7 @@ let previousServing: ServingWindow | undefined;
 let servingInProgress=false;
 const hub: Hub = new Hub({
   fairRouting:activePlan,
+  paidRoster:()=>paidRosters?.active(),
   gpuWorkPilot: rewards ? new RewardCapacity(window => {
     const slot=Math.floor(window.started/(epochMs/4));
     const previous=previousServing?.observedSlot===slot-1 ? previousServing : undefined;
@@ -244,7 +253,12 @@ if (hwConfig) {
   setInterval(() => void tick(), 15_000).unref();
   console.info(JSON.stringify({ event: 'hardware_verification', mode: hwConfig.mode, checker_sha256: hardware.checker.sha256, required_from_epoch: hwConfig.requiredFrom ?? null }));
 }
-const deps = { hardware, minerUids, zdrPolicy, context, hub, epochs, spot, tokenizers, metrics, metricsToken: config.metricsToken, draining: false, trustProxy: config.trustProxy, defaultTier: config.defaultTier,
+if(rewards?.paidFrom) {
+  paidRosters=new PaidRosters(sql,rewards.paidFrom,epochMs,()=>hub.miners().filter(m=>!m.draining&&m.version&&Bun.semver.satisfies(m.version,'>=0.2.5')).map(m=>({hotkey:m.hotkey,owner:hub.sessionOwner(m.hotkey)??'',models:m.models})).filter(m=>m.owner));
+  const refresh=()=>paidRosters!.refresh().catch(e=>console.error('paid_roster_refresh_failed',e.message));
+  await refresh();setInterval(()=>void refresh(),30_000).unref();
+}
+const deps = { paidRosters, hardware, minerUids, zdrPolicy, context, hub, epochs, spot, tokenizers, metrics, metricsToken: config.metricsToken, draining: false, trustProxy: config.trustProxy, defaultTier: config.defaultTier,
   limits: { handshakes: new RateLimiter(30, 30) }, supportToken:process.env.KITANI_SUPPORT_GATEWAY_TOKEN, internalKey: config.internalKey };
 await startMinerBanRefresh(sql, () => hub.enforceBans());
 const server = serve(deps, config.port);

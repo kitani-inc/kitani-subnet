@@ -1,3 +1,4 @@
+import {planRoster,ROSTER_TARGETS} from '../src/paid-roster';
 import { afterAll, beforeAll, expect, test } from 'bun:test';
 import { allocateRewards, minerPoolQuote, rewardMode, rewardSettlement, storeCapacityWindow } from '../src/miner-rewards';
 import { Epochs } from '../src/scoring';
@@ -339,4 +340,35 @@ for (const link of ['hotkey', 'coldkey'] as const) test(`capacity_v3 excludes ${
   const refunded = await rewardSettlement(sql,epoch,ms,'owner',{[hot]:{uptime:1,gated:false}},false,new Map(),undefined,[delayed,current,honest]);
   expect(refunded.summary.usage_micro_usd).toBe(0);
   expect(refunded.summary.recovered_micro_usd).toBe(700000);
+});
+
+
+test('paid roster settlement preserves old payouts while unfilled, then pays assigned positions prospectively',async()=>{
+  const epoch=960001,ms=4320000;
+  const owner='5'+'a'.repeat(47),other='5'+'b'.repeat(47);
+  const checks=[{hotkey:'outside',kind:'liveness',ok:true,detail:'miner_version=0.2.5;readiness_v1='+owner+',100'}];
+  const stats:Record<string,{uptime:number;gated:boolean}>={outside:{uptime:1,gated:false}};
+  for(const n of [epoch,epoch+1])await sql`INSERT INTO subnet_reward_quotes VALUES(${n},98000000,${new Date(n*ms-1000)},100,20)`;
+  const empty=planRoster(epoch,[]);
+  await sql`INSERT INTO subnet_paid_rosters(epoch,published_at,plan) VALUES(${epoch},${new Date(epoch*ms-10000)},${JSON.stringify(empty)}::text::jsonb)`;
+  const previous=await rewardSettlement(sql,epoch,ms,'burn',stats,false,new Map(),{from:epoch,checks});
+  const waiting=await rewardSettlement(sql,epoch,ms,'burn',stats,false,new Map(),{from:epoch,checks},[],undefined,epoch);
+  expect(waiting.weights).toEqual(previous.weights);
+  expect(waiting.summary.paid_roster_status).toBe('waiting_for_coverage');
+  expect(waiting.summary.allocation_basis).toBe('readiness_to_measured_v1');
+  const plan=planRoster(epoch+1,ROSTER_TARGETS.flatMap((t,j)=>Array.from({length:t.primary+t.reserve},(_,i)=>({
+    hotkey:`r-${j}-${i}`,owner:i%2?owner:other,model:t.model,gpus:Array.from({length:t.gpuUnits},(_,g)=>`gpu-${j}-${i}-${g}`),
+    observedSlots:t.slots,requests:100,success:1,p95Seconds:10,
+  }))));
+  await sql`INSERT INTO subnet_paid_rosters(epoch,published_at,plan) VALUES(${epoch+1},${new Date((epoch+1)*ms-10000)},${JSON.stringify(plan)}::text::jsonb)`;
+  for(const m of plan.members){stats[m.hotkey]={uptime:1,gated:false};checks.push({hotkey:m.hotkey,kind:'liveness',ok:true,detail:'miner_version=0.2.5;readiness_v1='+m.owner+',100'});}
+  const active=await rewardSettlement(sql,epoch+1,ms,'burn',stats,false,new Map(),{from:epoch,checks},[],undefined,epoch);
+  expect(active.summary).toMatchObject({allocation_basis:'paid_positions_v1',paid_roster_status:'active',capacity_micro_usd:73500000,burn_micro_usd:24500000});
+  expect(active.weights.some(w=>w.hotkey==='outside')).toBe(false);
+  const qwen=plan.members.find(m=>m.units===1)!,glm=plan.members.find(m=>m.units===4)!;
+  expect(active.weights.find(w=>w.hotkey===qwen.hotkey)!.weight).toBeCloseTo(1.5/98);
+  expect(active.weights.find(w=>w.hotkey===glm.hotkey)!.weight).toBeCloseTo(6/98);
+  // Epoch identity is mandatory: never infer yesterday's assignments from today's plan.
+  await sql`DELETE FROM subnet_paid_rosters WHERE epoch=${epoch+1}`;
+  await expect(rewardSettlement(sql,epoch+1,ms,'burn',stats,false,new Map(),{from:epoch,checks},[],undefined,epoch)).rejects.toThrow('paid_roster_unavailable');
 });

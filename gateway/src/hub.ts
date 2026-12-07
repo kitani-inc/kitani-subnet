@@ -1,3 +1,4 @@
+import { rosterPreference, type PaidRoster } from './paid-roster';
 import { isBlockedMiner } from './miner-bans';
 import { PassivePair, type StreamTap } from './passive-pair';
 import { CAPACITY_PILOT_VERSION, type GpuWorkPilot } from './gpu-work-pilot';
@@ -42,6 +43,7 @@ export interface HubOptions {
   attestationTtlMs: number;
   /** Accept miners without a TEE ('open' tier). Their traffic is only sent to customers who opt in. */
   openTier?: boolean;
+  paidRoster?: () => PaidRoster | undefined;
   fairRouting?: () => {perModel:ReadonlyMap<string,ReadonlyMap<string,number>>} | undefined;
   /** Tests only: allow verifiers on the same IP as the miner they check (everything is localhost). */
   allowSameIpPeers?: boolean;
@@ -437,7 +439,8 @@ export class Hub {
         const pool = quality.deprioritized ? degraded : healthy;
         pool.push([s.hello!.hotkey, m.max - m.active]); }
     }
-    const free = healthy.length ? healthy : degraded;
+    const free = rosterPreference(healthy.length ? healthy : degraded,this.o.paidRoster?.(),model,
+      h=>[...(this.byHotkey.get(h)?.models.values()??[])].reduce((n,m)=>n+m.active,0),h=>this.sessionOwner(h));
     if (!free.length && audit) {
       // The two reserved sessions may include the last free route for this customer's tier or ZDR policy.
       audit.abort('customer_needs_route');

@@ -236,7 +236,7 @@ export class Epochs {
         if (apply || this.rewards.shadow) {
           const from = this.rewards.transitionFrom;
           const transition = from !== undefined && epoch >= from ? { from, checks, fairFrom:this.rewards.fairFrom } : undefined;
-          const settle = (db: SQL) => rewardSettlement(db, epoch, this.epochBlocks * 12000, this.ownerHotkey, stats, apply, samples, transition, self.jobs, identity);
+          const settle = (db: SQL) => rewardSettlement(db, epoch, this.epochBlocks * 12000, this.ownerHotkey, stats, apply, samples, transition, self.jobs, identity, this.rewards?.paidFrom);
           if (apply) {
             try {
               const payout = await tx.savepoint(sp => settle(sp as unknown as SQL));
@@ -245,7 +245,7 @@ export class Epochs {
               result.rewards = payout.summary;
               delete result.identity_withheld_weight; // capacity_v3 reports the exact withheld microdollars
             } catch (error) {
-              if (!(error instanceof Error) || !['reward_pool_quote_unavailable','reward_capacity_coverage_unavailable'].includes(error.message)) throw error;
+              if (!(error instanceof Error) || !['reward_pool_quote_unavailable','reward_capacity_coverage_unavailable','paid_roster_unavailable'].includes(error.message)) throw error;
               // A missing prerequisite can defer settlement once the transition starts.
               if (epoch >= (this.rewards.transitionFrom ?? Infinity)) throw error;
               const [previous] = await tx`SELECT 1 FROM subnet_epochs WHERE payload::jsonb->>'scoring'='capacity_v3' LIMIT 1`;
@@ -356,7 +356,7 @@ export class Epochs {
         await this.close(closable);
       } catch (error) {
         if (!(error instanceof Error) || (error.message !== 'version_burn_destination_unverified' && (!this.rewards || closable < this.rewards.from ||
-            !['reward_pool_quote_unavailable','reward_capacity_coverage_unavailable'].includes(error.message)))) throw error;
+            !['reward_pool_quote_unavailable','reward_capacity_coverage_unavailable','paid_roster_unavailable'].includes(error.message)))) throw error;
         // Validators retain their last authentic signature and apply their own freshness checks.
         console.warn('reward_epoch_skipped', closable, error.message);
       }
