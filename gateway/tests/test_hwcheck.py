@@ -156,6 +156,24 @@ class Zdr(unittest.TestCase):
     def codes(self, findings):
         return sorted({f["code"] for f in findings if f.get("severity") not in {"info", "warning"}})
 
+    def test_exact_official_miner_bootstrap_is_allowed_but_still_scanned(self):
+        entry = 'import kitani_miner,runpy,sys\nslot=sys.argv.pop(1)\nif slot: kitani_miner.__path__.insert(0,slot)\nrunpy.run_module("kitani_miner.main",run_name="__main__")\n'
+        parent = {"pid": 10, "uid": 1000, "cmdline": "/opt/bin/kitani-miner --wallet example"}
+        child = {"pid": 11, "ppid": 10, "uid": 1000, "name": "python", "cmdline": "python -c " + entry,
+                 "argv": ["python", "-c", entry, ""], "tracer": 0}
+        self.assertTrue(hw.is_miner(child, [parent, child]))
+        for changed in [dict(child, argv=["python", "-c", entry + "print(1)", ""]),
+                        dict(child, uid=2000), dict(child, ppid=99),
+                        dict(child, argv=["python", "-c", "import kitani_miner", ""])]:
+            self.assertFalse(hw.is_miner(changed, [parent, changed]))
+        parent = dict(parent, name="kitani-miner", tracer=0)
+        findings = hw.zdr_findings([parent, child], [], [], [], {11}, 8000, 22, {999}, lambda pid: [])
+        self.assertNotIn("foreign_gpu_process", self.codes(findings))
+        findings = hw.zdr_findings([parent, dict(child, tracer=42)], [], [], [], {11}, 8000, 22, {999},
+                                  lambda pid: ["VLLM_LOGGING_LEVEL=DEBUG"])
+        self.assertIn("inference_traced", self.codes(findings))
+        self.assertIn("request_logging_env", self.codes(findings))
+
     def test_clean_box_has_no_failures(self):
         with tempfile.TemporaryDirectory() as root:
             proc(root, 100, "python3", "python3 -m vllm.entrypoints.openai.api_server --model x --port 8000", environ=["PATH=/usr/bin"])

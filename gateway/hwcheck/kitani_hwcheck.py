@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import ctypes
 import glob
+import hashlib
 import json
 import os
 import re
@@ -195,9 +196,10 @@ def processes(root: str = "/") -> list[dict]:
         if status is None:
             continue
         fields = dict(line.split(":", 1) for line in status.splitlines() if ":" in line)
-        cmdline = (read(os.path.join(path, "cmdline")) or "").replace("\x00", " ").strip()
+        argv = (read(os.path.join(path, "cmdline")) or "").split("\x00")
+        cmdline = " ".join(argv).strip()
         uid = fields.get("Uid", "").split()
-        out.append({"pid": pid, "name": fields.get("Name", "").strip(), "cmdline": cmdline[:2000],
+        out.append({"pid": pid, "name": fields.get("Name", "").strip(), "cmdline": cmdline[:2000], "argv": argv,
                     "uid": int(uid[0]) if uid else -1, "tracer": int((fields.get("TracerPid") or "0").strip() or 0),
                     "ppid": int((fields.get("PPid") or "0").strip() or 0)})
     return sorted(out, key=lambda p: p["pid"])
@@ -276,6 +278,20 @@ def is_inference(p: dict) -> bool:
     return bool(INFERENCE.search(p["cmdline"]) or VLLM_ENGINE.fullmatch(p["cmdline"]))
 
 
+# Exact published kitani_miner.patches.ENTRY bootstrap; do not allow arbitrary Python
+# just because its command line mentions the miner. This is process classification,
+# not cryptographic attestation of a root-controlled host or its installed package.
+MINER_ENTRY_SHA256 = "a0ebca60c580731bb32445ae515b04a7255826d26483fcab06727c7d437fd55f"
+
+
+def is_miner(p: dict, procs: list[dict]) -> bool:
+    argv = p.get("argv", [])
+    parent = next((q for q in procs if q["pid"] == p.get("ppid")), None)
+    return bool(len(argv) >= 4 and re.fullmatch(r"python(?:3(?:[.][0-9]+)?)?", os.path.basename(argv[0]))
+                and argv[1] == "-c" and hashlib.sha256(argv[2].encode()).hexdigest() == MINER_ENTRY_SHA256
+                and parent and tool_name(parent) == "kitani-miner" and parent.get("uid") == p.get("uid"))
+
+
 def zdr_findings(procs: list[dict], ports: list[int], mounts: list[str], logins: list[dict], gpu_pids: set[int],
                  inference_port: int | None, ssh_port: int, self_pids: set[int], read_environ=None) -> list[dict]:
     """Findings include ZDR failures and review warnings; a proxy or extra port alone is not capture.
@@ -297,7 +313,7 @@ def zdr_findings(procs: list[dict], ports: list[int], mounts: list[str], logins:
             found.append({"code": "ebpf_tracing", "pid": p["pid"], "tool": base})
         if base in PROXIES:
             found.append({"code": "proxy_process", "pid": p["pid"], "tool": base, "severity": "warning"})
-        if is_inference(p):
+        if is_inference(p) or is_miner(p, procs):
             if p["tracer"]:
                 found.append({"code": "inference_traced", "pid": p["pid"], "tracer": p["tracer"]})
             if LOGGING_FLAGS.search(p["cmdline"]):
@@ -313,7 +329,7 @@ def zdr_findings(procs: list[dict], ports: list[int], mounts: list[str], logins:
             found.append({"code": "process_traced", "pid": p["pid"], "tracer": p["tracer"], "severity": "info"})
     for pid in sorted(gpu_pids - self_pids):
         p = next((q for q in procs if q["pid"] == pid), None)
-        if p is None or not is_inference(p):
+        if p is None or not (is_inference(p) or is_miner(p, procs)):
             found.append({"code": "foreign_gpu_process", "pid": pid, "tool": names.get(pid, "?")})
     allowed = {ssh_port} | ({inference_port} if inference_port else set())
     for port in ports:
@@ -597,7 +613,7 @@ def main(argv: list[str]) -> int:
     procs = processes()
     report["proc_mounts"] = proc_mount_options()
     gpu_pids = {p["pid"] for g in report["nvml"] for p in g["processes"]}
-    report["gpu_processes"] = [{"pid": p["pid"], "name": tool_name(p), "inference": is_inference(p)}
+    report["gpu_processes"] = [{"pid": p["pid"], "name": tool_name(p), "inference": is_inference(p), "miner": is_miner(p, procs)}
                                for p in procs if p["pid"] in gpu_pids]
     if args.zdr:
         me = os.getpid()

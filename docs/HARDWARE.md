@@ -92,7 +92,7 @@ Rows explicitly marked **Review warning** do not fail the check:
 | `ebpf_tracing` | bpftrace, bpftool, bcc tools (`*-bpfcc`, `/usr/share/bcc/`) |
 | `request_logging_flag` | vLLM/SGLang flags that log requests or outputs (`--enable-log-requests`, `--enable-log-outputs`, `--log-requests`, debug log levels) |
 | `request_logging_env` | environment variables that do the same (`VLLM_LOGGING_LEVEL=DEBUG`, `VLLM_DEBUG_LOG_API_SERVER_RESPONSE`, ...) |
-| `foreign_gpu_process` | a GPU process that is not the inference server |
+| `foreign_gpu_process` | a GPU process that is neither the inference server nor the exact official miner bootstrap under its same-user supervisor |
 | `unaccounted_vram` | GPU memory in use that no visible process accounts for (another container or VM) |
 | `extra_listener` | **Review warning:** a listening TCP port other than SSH and the inference port; it may be a serving or management endpoint. |
 | `proc_hidepid` | `/proc` mounted with `hidepid` or `subset=pid`, which hides other processes from the scan |
@@ -169,7 +169,7 @@ It then reads one line naming the output entries to return, answers it, frees GP
 Source: [`gateway/hwcheck/kitani_hwcheck.py`](../gateway/hwcheck/kitani_hwcheck.py), built by
 `gateway/src/hardware.ts` (`remoteCommand`). The current hash is printed by `kitani-miner-hardware info`
 and `GET /v1/subnet/hardware/checker`. At this commit it is
-`c23561823c0a0dbf031f182f88b8a42ab8b5c3a23ed3dcfec5b6f25d008f941a`.
+`f7de9eb3b14cb67a0e25549edbb9958060a8ccc2c98dc11ceeab79523f4e3da3`.
 
 ## Effect on rewards
 
