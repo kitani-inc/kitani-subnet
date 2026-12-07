@@ -2,7 +2,7 @@ import type { SQL } from 'bun';
 import type { VersionCounts } from './version-weights';
 import type { CapacityWindow } from './reward-capacity';
 import { readinessShares } from './reward-readiness';
-import { transitionCapacity, type RewardWindowRow } from './reward-transition';
+import { fullWindowRates, transitionCapacity, type RewardWindowRow } from './reward-transition';
 
 export interface RewardInput {
   hotkey: string;
@@ -92,7 +92,14 @@ export function allocateRewards(pool: bigint, inputs: RewardInput[], owner: stri
 
 export async function storeCapacityWindow(sql: SQL, w: CapacityWindow, epochMs: number) {
   const slot = Math.floor(w.started / (epochMs / 4));
-  const evidence = !w.usable && w.partialVerified ? { format: 'joint-partial-v1', rates: w.rates } : w.rates;
+  let evidence: unknown = w.rates;
+  if (w.partialVerified || (w.usable && w.cappedHotkeys?.length)) {
+    evidence = {
+      format: w.usable ? 'joint-full-v1' : 'joint-partial-v1',
+      rates: w.rates,
+      ...(w.cappedHotkeys?.length && { capped_hotkeys: w.cappedHotkeys }),
+    };
+  }
   await sql`INSERT INTO subnet_capacity_rounds(slot,observed_at,eligible,attempted,verified,usable,rates)
     VALUES(${slot},${new Date(w.started)},${w.eligible},${w.attempted},${Object.keys(w.rates).length},${w.usable},${JSON.stringify(evidence)}::text::jsonb)
     ON CONFLICT(slot) DO NOTHING`;
@@ -184,7 +191,7 @@ export async function rewardSettlement(
     if (usable.length < 2) throw Error('reward_capacity_coverage_unavailable');
     const scores = new Map<string, { rate: number; n: number }>();
     for (const w of usable)
-      for (const [key, rate] of Object.entries(w.rates as Record<string, number>)) {
+      for (const [key, rate] of Object.entries(fullWindowRates(w.rates) as Record<string, number>)) {
         if (!Number.isFinite(rate) || rate <= 0) throw Error('invalid_verified_capacity');
         const s = scores.get(key) ?? { rate: 0, n: 0 };
         s.rate += rate;

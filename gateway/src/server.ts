@@ -106,7 +106,7 @@ const hub = new Hub({
   gpuWorkPilot: rewards ? new RewardCapacity(window => {
     void storeCapacityWindow(sql, window, epochMs)
       .then(() => console.info(JSON.stringify({event: 'reward_capacity_window', eligible: window.eligible,
-        attempted: window.attempted, verified: Object.keys(window.rates).length, usable: window.usable})))
+        attempted: window.attempted, verified: Object.keys(window.rates).length, capped: window.cappedHotkeys?.length ?? 0, usable: window.usable})))
       .catch(error => console.error('reward_capacity_store_failed', error.message));
   }) : gpuWorkModel ? new GpuWorkPilot(gpuWorkModel,
     gpuShadowReporter(sql, config.netuid, epochs.publicKey, () => epochs.current())) : undefined,

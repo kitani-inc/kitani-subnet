@@ -56,18 +56,28 @@ test('one common roster, unique live challenges, partial service coverage and ca
   expect(saved).toHaveLength(1);
   expect(saved[0]).toMatchObject({ eligible: 3, attempted: 3, usable: true, rates: { A: 2, B: 1 } });
 });
-test('busy peers, duplicate identities, clock skew, measurement ceiling and local failures cannot fabricate weight', () => {
-  for (const reason of ['busy', 'duplicate', 'skew', 'ceiling', 'local']) {
+test('busy peers, duplicate identities, clock skew and local failures cannot fabricate weight', () => {
+  for (const reason of ['busy', 'duplicate', 'skew', 'local']) {
     const { saved, sampler, miner, finish } = rig();
     const a = miner('A', false, reason === 'skew' ? 310 : 0),
       b = miner(reason === 'duplicate' ? 'A' : 'B', reason === 'busy');
     sampler.start([a, b]);
     if (reason === 'busy') expect(b.frames).toHaveLength(0);
     if (reason !== 'duplicate') {
-      finish(a, reason === 'ceiling' ? GPU_WORK_MAX_PRODUCTS : 2, reason === 'local');
+      finish(a, GPU_WORK_MAX_PRODUCTS, reason === 'local');
       if (reason !== 'busy') finish(b, 3);
     }
     expect(saved).toHaveLength(1);
     expect(saved[0].usable).toBe(false);
+    expect(saved[0].cappedHotkeys).toBeUndefined();
   }
+});
+
+test('a verified capped miner earns a lower bound and the uncapped peer keeps its sample', () => {
+  const { saved, sampler, miner, finish } = rig();
+  const a = miner('A'), b = miner('B');
+  sampler.start([a,b]);
+  finish(a,GPU_WORK_MAX_PRODUCTS);
+  finish(b,30);
+  expect(saved[0]).toMatchObject({usable:true,cappedHotkeys:['A'],rates:{A:128/3,B:10}});
 });

@@ -253,3 +253,27 @@ test('partial rounds survive the database round trip, unmarked raw partials neve
   expect(payout.weights.find(x=>x.hotkey==='a')?.weight).toBeCloseTo(0.1875);
   expect(payout.weights.find(x=>x.hotkey==='b')?.weight).toBeCloseTo(0.5625);
 });
+
+test('capped full and partial windows retain the lower bound and pay peers after storage', async () => {
+  const epoch = 920002, ms = 4320000;
+  await sql`INSERT INTO subnet_reward_quotes VALUES(${epoch},100000000,${new Date(epoch * ms - 12000)},100,20)`;
+  for (let quarter = 0; quarter < 3; quarter++) {
+    const full = quarter < 2;
+    await storeCapacityWindow(sql, {started:(epoch-1)*ms+quarter*ms/4+100, eligible:full ? 2 : 6,attempted:2,
+      usable:full, partialVerified:!full, cappedHotkeys:['fast'], rates:{fast:128/3, peer:64/3}},ms);
+  }
+  const rows = await sql`SELECT rates FROM subnet_capacity_rounds WHERE slot>=${(epoch-1)*4} AND slot<${epoch*4} ORDER BY slot`;
+  expect(rows.map((r: any) => [r.rates.format,r.rates.capped_hotkeys])).toEqual([
+    ['joint-full-v1',['fast']], ['joint-full-v1',['fast']], ['joint-partial-v1',['fast']]
+  ]);
+  const stats = {fast:{uptime:1,gated:false},peer:{uptime:1,gated:false}};
+  const checks = Object.keys(stats).map((hotkey,i) => ({hotkey,kind:'liveness',ok:true,
+    detail:'miner_version=0.2.5;readiness_v1=5'+(i?'b':'a').repeat(47)+',100'}));
+  const mixed = await rewardSettlement(sql, epoch, ms, 'owner', stats, false, new Map(), {from:epoch-200, checks});
+  const fullOnly = await rewardSettlement(sql, epoch, ms, 'owner', stats, false);
+  expect(mixed.summary.measured_windows).toBe(3);
+  for (const result of [mixed,fullOnly]) {
+    expect(result.weights.find(w=>w.hotkey==='fast')?.weight).toBeCloseTo(0.5,6);
+    expect(result.weights.find(w=>w.hotkey==='peer')?.weight).toBeCloseTo(0.25,6);
+  }
+});
