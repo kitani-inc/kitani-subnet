@@ -1,3 +1,5 @@
+import { loadFairProfiles } from './fair-capacity';
+import { qualifiedRates, sampleServing, type ServingWindow } from './serving-capacity';
 import { RewardCapacity } from './reward-capacity';
 import { rewardMode, quoteNextEpoch, storeCapacityWindow } from './miner-rewards';
 import { randomBytes, randomInt } from 'node:crypto';
@@ -56,7 +58,7 @@ catch(e:any){
 const activation = process.env.KITANI_FAIR_FROM_EPOCH;
 if (activation && !/^[1-9]\d{0,8}$/.test(activation)) throw new Error('Invalid KITANI_FAIR_FROM_EPOCH');
 const registryUrl = process.env.KITANI_SUBNET_REGISTRY_URL ?? 'http://127.0.0.1:8092';
-const rewards = rewardMode(process.env.KITANI_REWARDS_MODE, process.env.KITANI_REWARDS_FROM_EPOCH, process.env.KITANI_REWARDS_TRANSITION_FROM_EPOCH);
+const rewards = rewardMode(process.env.KITANI_REWARDS_MODE, process.env.KITANI_REWARDS_FROM_EPOCH, process.env.KITANI_REWARDS_TRANSITION_FROM_EPOCH, process.env.KITANI_JOINT_CAPACITY_FROM_EPOCH);
 const epochMs = config.epochBlocks * 12_000;
 if (rewards) {
   if (config.netuid !== 132 || !config.ownerHotkey) throw Error('Capacity rewards require SN132 and its burn hotkey');
@@ -102,9 +104,58 @@ const pilotKeys = pilotSetting === 'all-approved' ? null : new Set(pilotSetting.
 const zdrPolicy = new DatabaseZdrPolicy(sql, () => readOwnerSnapshot(registryUrl, config.netuid));
 const gpuWorkModel = configureGpuWork(process.env);
 if (gpuWorkModel && (!fingerprints.has(gpuWorkModel) || !config.openTier)) throw Error('GPU work pilot needs a supported open-tier model');
-const hub = new Hub({
+type Plan = Awaited<ReturnType<typeof loadFairProfiles>> & {epoch:number};
+async function loadRouting(epoch:number):Promise<Plan> { return {epoch,...await loadFairProfiles(sql,epoch)}; }
+let routingPlan: Plan | undefined;
+let nextPlan: Plan | undefined;
+let loadingPlan=false;
+async function refreshRoutingPlan() {
+  if (!rewards?.fairFrom || !rewards.transitionFrom || loadingPlan) return;
+  const epoch=epochs.current();
+  if (nextPlan?.epoch===epoch) {
+    routingPlan=nextPlan; nextPlan=undefined;
+    console.info(JSON.stringify({event:'fair_capacity_epoch',epoch,qualified_models:routingPlan.perModel.size,qualified_windows:routingPlan.rounds}));
+  }
+  loadingPlan=true;
+  try {
+    // Preload the upcoming policy after its final sampling window was written.
+    if (epoch>=rewards.fairFrom && routingPlan?.epoch!==epoch) {
+      routingPlan=await loadRouting(epoch);
+      console.info(JSON.stringify({event:'fair_capacity_epoch',epoch,qualified_models:routingPlan.perModel.size,qualified_windows:routingPlan.rounds}));
+    }
+    if (epoch+1>=rewards.fairFrom && !nextPlan) {
+      const [last]=await sql`SELECT 1 FROM subnet_capacity_rounds WHERE slot=${epoch*4+3}`;
+      if (last) nextPlan=await loadRouting(epoch+1);
+    }
+  } finally {loadingPlan=false;}
+}
+if (rewards?.fairFrom) {
+  await refreshRoutingPlan();
+  setInterval(()=>void refreshRoutingPlan().catch(e=>console.error('fair_routing_refresh_failed',e.message)),15_000).unref();
+}
+function activePlan() {
+  const epoch=epochs.current();
+  return nextPlan?.epoch===epoch ? nextPlan : routingPlan?.epoch===epoch ? routingPlan : undefined;
+}
+let previousServing: ServingWindow | undefined;
+let servingInProgress=false;
+const hub: Hub = new Hub({
+  fairRouting:activePlan,
   gpuWorkPilot: rewards ? new RewardCapacity(window => {
-    void storeCapacityWindow(sql, window, epochMs)
+    const slot=Math.floor(window.started/(epochMs/4));
+    const previous=previousServing?.observedSlot===slot-1 ? previousServing : undefined;
+    // Saving the financial proof is independent of the slower serving experiment.
+    // Attach the preceding slot's completed observation to this append-only row.
+    if (rewards.fairFrom && Math.floor(slot/4)>=rewards.fairFrom && !servingInProgress) {
+      servingInProgress=true;
+      void sampleServing(hub,tokenizers,slot,()=>stopping || Math.floor(Date.now()/(epochMs/4))!==slot,reference,fingerprints)
+        .then(sample=>{
+          previousServing=sample;
+          console.info(JSON.stringify({event:'fair_serving_window',slot,model:sample?.model,complete:sample?.complete,
+            loads:sample?.waves.map(w=>w.budget),reference_configured:!!reference,reference_checked:sample?.checked,qualified:!!(sample && qualifiedRates(sample))}));
+        }).catch(()=>console.warn('fair_serving_window_interrupted')).finally(()=>{servingInProgress=false;});
+    }
+    void storeCapacityWindow(sql,window,epochMs,previous)
       .then(() => console.info(JSON.stringify({event: 'reward_capacity_window', eligible: window.eligible,
         attempted: window.attempted, verified: Object.keys(window.rates).length, capped: window.cappedHotkeys?.length ?? 0, usable: window.usable})))
       .catch(error => console.error('reward_capacity_store_failed', error.message));

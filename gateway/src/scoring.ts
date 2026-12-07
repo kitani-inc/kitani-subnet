@@ -192,7 +192,7 @@ export class Epochs {
         const apply = epoch >= this.rewards.from;
         if (apply || this.rewards.shadow) {
           const from = this.rewards.transitionFrom;
-          const transition = from !== undefined && epoch >= from ? { from, checks } : undefined;
+          const transition = from !== undefined && epoch >= from ? { from, checks, fairFrom:this.rewards.fairFrom } : undefined;
           const settle = (db: SQL) => rewardSettlement(db, epoch, this.epochBlocks * 12000, this.ownerHotkey, stats, apply, samples, transition);
           if (apply) {
             try {
