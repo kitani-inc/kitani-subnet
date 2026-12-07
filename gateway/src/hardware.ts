@@ -198,21 +198,29 @@ export function evaluate(report: any, ctx: {
   if (!procfs.length) failures.add('procfs_unavailable');
   if (!cuda.length) failures.add('cuda_unavailable');
   if (failures.size) return done();
-  if (nvml.length !== procfs.length || nvml.length !== cuda.length) failures.add('gpu_count_mismatch');
-  for (const g of nvml) {
-    const p = procfs.find(x => x.bus === g.bus), c = cuda.find(x => x.uuid === g.uuid);
-    if (!p || p.uuid !== g.uuid || p.model !== g.name) failures.add('procfs_nvml_mismatch');
-    if (!c || c.bus !== g.bus) failures.add('cuda_nvml_mismatch');
-  }
   const claimed = ctx.claimed.length ? ctx.claimed : nvml.map(g => String(g.uuid));
   if (new Set(claimed).size !== claimed.length) failures.add('duplicate_gpu');
   if (ctx.declaredDevices !== undefined && claimed.length < ctx.declaredDevices) failures.add('fewer_gpus_than_declared');
-  const samplesOk = ctx.samples.every((s, i) => ctx.values[i] === expectedEntry(ctx.nonce, s.row, s.col));
+  const samplesOk = ctx.samples.every((s, i) => !claimed.includes(s.uuid) || ctx.values[i] === expectedEntry(ctx.nonce, s.row, s.col));
   if (!samplesOk) failures.add('matmul_wrong');
   const floors = { ...DEFAULT_FLOORS, ...ctx.floors };
   for (const uuid of claimed) {
-    const g = nvml.find(x => x.uuid === uuid);
-    if (!g) { failures.add('claimed_gpu_missing'); continue; }
+    // Containers may expose one GPU through NVML/CUDA but host-wide /proc entries. Only
+    // claimed devices must agree, and no other entry may contradict their UUID or bus.
+    const matches = nvml.filter(x => x?.uuid === uuid);
+    if (!matches.length) { failures.add('claimed_gpu_missing'); continue; }
+    if (matches.length !== 1) { failures.add('duplicate_gpu'); continue; }
+    const g = matches[0];
+    if (!GPU_UUID.test(uuid) || typeof g.bus !== 'string' || !/^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$/.test(g.bus)) {
+      failures.add('gpu_identity_invalid'); continue;
+    }
+    if (nvml.filter(x => x?.bus === g.bus).length !== 1) failures.add('duplicate_gpu');
+    const kernel = procfs.filter(x => x?.uuid === uuid || x?.bus === g.bus);
+    const device = cuda.filter(x => x?.uuid === uuid || x?.bus === g.bus);
+    if (kernel.length !== 1 || kernel[0].uuid !== uuid || kernel[0].bus !== g.bus || kernel[0].model !== g.name)
+      failures.add('procfs_nvml_mismatch');
+    if (device.length !== 1 || device[0].uuid !== uuid || device[0].bus !== g.bus)
+      failures.add('cuda_nvml_mismatch');
     if (g.mig || g.mig_pending) failures.add('mig_enabled');
     const cls = classOf(String(g.name)), gib = Number(g.memory_total) / 2 ** 30;
     if (!cls) warnings.add('unknown_class');
@@ -220,12 +228,14 @@ export function evaluate(report: any, ctx: {
     const procs: any[] = Array.isArray(g.processes) ? g.processes : [];
     const kinds = procs.map(p => (report.gpu_processes ?? []).find((q: any) => q.pid === p.pid));
     if (kinds.filter(k => k?.inference).length > 1) failures.add('gpu_shared');
-    if (kinds.some(k => k && !k.inference)) { warnings.add('foreign_gpu_process'); zdr.add('foreign_gpu_process'); }
+    if (kinds.some(k => k && !k.inference && k.miner !== true)) { warnings.add('foreign_gpu_process'); zdr.add('foreign_gpu_process'); }
     if (procs.length && procs.every(p => Number.isFinite(p.used))) {
       const unaccounted = Number(g.memory_used) - procs.reduce((a, p) => a + Number(p.used), 0);
       if (unaccounted > Math.max(2 * 2 ** 30, 0.05 * Number(g.memory_total))) { warnings.add('unaccounted_vram'); zdr.add('unaccounted_vram'); }
     }
-    const proof = proofs.find(p => p.uuid === uuid);
+    const matchingProofs = proofs.filter(p => p?.uuid === uuid);
+    if (matchingProofs.length > 1) failures.add('duplicate_gpu_proof');
+    const proof = matchingProofs[0];
     let tflops: number | null = null, fill: number | null = null;
     if (!proof || proof.error || !(proof.matmul_seconds > 0) || proof.n !== MATMUL_N) failures.add('proof_failed' + (proof?.error ? ':' + String(proof.error).replace(/[^a-z_]/g, '').slice(0, 40) : ''));
     else {

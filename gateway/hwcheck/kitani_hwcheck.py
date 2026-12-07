@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import ctypes
 import glob
+import hashlib
 import json
 import os
 import re
@@ -35,7 +36,7 @@ VERSION = "1"
 N = 4096                      # matrix size: 2*N^3 = 137 GFLOP per multiply
 RUNS = 3                      # timed multiplies; the fastest counts
 RESERVE = 512 << 20           # free VRAM left untouched for the driver and the serving process
-MIN_FILL = 256 << 20          # a GPU with less free VRAM than this cannot be proven
+MIN_FILL = 64 << 20           # minimum fill; its allocation is released before the matrices
 
 # ---------------------------------------------------------------------------------------------
 # GPU kernels, as PTX the driver compiles itself (no nvcc, NVRTC or cuBLAS on the box needed).
@@ -195,9 +196,10 @@ def processes(root: str = "/") -> list[dict]:
         if status is None:
             continue
         fields = dict(line.split(":", 1) for line in status.splitlines() if ":" in line)
-        cmdline = (read(os.path.join(path, "cmdline")) or "").replace("\x00", " ").strip()
+        argv = (read(os.path.join(path, "cmdline")) or "").split("\x00")
+        cmdline = " ".join(argv).strip()
         uid = fields.get("Uid", "").split()
-        out.append({"pid": pid, "name": fields.get("Name", "").strip(), "cmdline": cmdline[:2000],
+        out.append({"pid": pid, "name": fields.get("Name", "").strip(), "cmdline": cmdline[:2000], "argv": argv,
                     "uid": int(uid[0]) if uid else -1, "tracer": int((fields.get("TracerPid") or "0").strip() or 0),
                     "ppid": int((fields.get("PPid") or "0").strip() or 0)})
     return sorted(out, key=lambda p: p["pid"])
@@ -276,6 +278,20 @@ def is_inference(p: dict) -> bool:
     return bool(INFERENCE.search(p["cmdline"]) or VLLM_ENGINE.fullmatch(p["cmdline"]))
 
 
+# Exact published kitani_miner.patches.ENTRY bootstrap; do not allow arbitrary Python
+# just because its command line mentions the miner. This is process classification,
+# not cryptographic attestation of a root-controlled host or its installed package.
+MINER_ENTRY_SHA256 = "a0ebca60c580731bb32445ae515b04a7255826d26483fcab06727c7d437fd55f"
+
+
+def is_miner(p: dict, procs: list[dict]) -> bool:
+    argv = p.get("argv", [])
+    parent = next((q for q in procs if q["pid"] == p.get("ppid")), None)
+    return bool(len(argv) >= 4 and re.fullmatch(r"python(?:3(?:[.][0-9]+)?)?", os.path.basename(argv[0]))
+                and argv[1] == "-c" and hashlib.sha256(argv[2].encode()).hexdigest() == MINER_ENTRY_SHA256
+                and parent and tool_name(parent) == "kitani-miner" and parent.get("uid") == p.get("uid"))
+
+
 def zdr_findings(procs: list[dict], ports: list[int], mounts: list[str], logins: list[dict], gpu_pids: set[int],
                  inference_port: int | None, ssh_port: int, self_pids: set[int], read_environ=None) -> list[dict]:
     """Findings include ZDR failures and review warnings; a proxy or extra port alone is not capture.
@@ -297,7 +313,7 @@ def zdr_findings(procs: list[dict], ports: list[int], mounts: list[str], logins:
             found.append({"code": "ebpf_tracing", "pid": p["pid"], "tool": base})
         if base in PROXIES:
             found.append({"code": "proxy_process", "pid": p["pid"], "tool": base, "severity": "warning"})
-        if is_inference(p):
+        if is_inference(p) or is_miner(p, procs):
             if p["tracer"]:
                 found.append({"code": "inference_traced", "pid": p["pid"], "tracer": p["tracer"]})
             if LOGGING_FLAGS.search(p["cmdline"]):
@@ -313,7 +329,7 @@ def zdr_findings(procs: list[dict], ports: list[int], mounts: list[str], logins:
             found.append({"code": "process_traced", "pid": p["pid"], "tracer": p["tracer"], "severity": "info"})
     for pid in sorted(gpu_pids - self_pids):
         p = next((q for q in procs if q["pid"] == pid), None)
-        if p is None or not is_inference(p):
+        if p is None or not (is_inference(p) or is_miner(p, procs)):
             found.append({"code": "foreign_gpu_process", "pid": pid, "tool": names.get(pid, "?")})
     allowed = {ssh_port} | ({inference_port} if inference_port else set())
     for port in ports:
@@ -440,65 +456,116 @@ class Cuda:
         return out
 
     def prove(self, device: int, seed_a: int, seed_b: int) -> dict:
-        """Fill nearly all free VRAM, then multiply. Returns timings and a reader for C entries."""
+        """Fill free VRAM, release it, then prove the unchanged 4096-square multiply.
+
+        The two phases reuse memory. Only the three 64 MiB matrices must coexist; reserving
+        their space during the earlier fill unnecessarily rejected busy, otherwise valid GPUs.
+        """
         ctx = ctypes.c_void_p()
         self.call("cuCtxCreate_v2", ctypes.byref(ctx), 0, device)
-        free, total = ctypes.c_size_t(), ctypes.c_size_t()
-        self.call("cuMemGetInfo_v2", ctypes.byref(free), ctypes.byref(total))
-        matrix = N * N * 4
-        filler = free.value - RESERVE - 3 * matrix
-        result = {"free_before": free.value, "total": total.value, "filled": 0}
-        if filler < MIN_FILL:
-            self.call("cuCtxDestroy_v2", ctx)
-            result["error"] = "insufficient_free_vram"
-            return result
-        # 1. Nearly all free memory: allocate, write every byte, time it, release.
-        big = ctypes.c_uint64()
-        self.call("cuMemAlloc_v2", ctypes.byref(big), ctypes.c_size_t(filler))
-        self.call("cuCtxSynchronize")
-        t0 = time.perf_counter()
-        self.call("cuMemsetD32_v2", big, ctypes.c_uint(0x4B495441), ctypes.c_size_t(filler // 4))
-        self.call("cuCtxSynchronize")
-        result["fill_seconds"] = time.perf_counter() - t0
-        result["filled"] = filler
-        self.call("cuMemFree_v2", big)
-        # 2. The multiply, inputs generated on the GPU from the nonce.
-        mod, fill, mm = ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_void_p()
-        self.call("cuModuleLoadData", ctypes.byref(mod), ctypes.c_char_p(PTX.encode() + b"\0"))
-        self.call("cuModuleGetFunction", ctypes.byref(fill), mod, b"kfill")
-        self.call("cuModuleGetFunction", ctypes.byref(mm), mod, b"kmatmul")
-        a, b, c = ctypes.c_uint64(), ctypes.c_uint64(), ctypes.c_uint64()
-        for buf in (a, b, c):
-            self.call("cuMemAlloc_v2", ctypes.byref(buf), ctypes.c_size_t(matrix))
-        count = ctypes.c_uint32(N * N)
-        for buf, seed in ((a, seed_a), (b, seed_b)):
-            s = ctypes.c_uint32(seed)
-            params = (ctypes.c_void_p * 3)(ctypes.cast(ctypes.byref(buf), ctypes.c_void_p), ctypes.cast(ctypes.byref(s), ctypes.c_void_p),
-                                           ctypes.cast(ctypes.byref(count), ctypes.c_void_p))
-            self.call("cuLaunchKernel", fill, (N * N + 255) // 256, 1, 1, 256, 1, 1, 0, None, params, None)
-        n = ctypes.c_uint32(N)
-        params = (ctypes.c_void_p * 4)(*[ctypes.cast(ctypes.byref(v), ctypes.c_void_p) for v in (a, b, c, n)])
-        times = []
-        for _ in range(RUNS):
-            self.call("cuCtxSynchronize")
-            t0 = time.perf_counter()
-            self.call("cuLaunchKernel", mm, N // 16, N // 16, 1, 16, 16, 1, 0, None, params, None)
-            self.call("cuCtxSynchronize")
-            times.append(time.perf_counter() - t0)
-        result["matmul_seconds"] = min(times)
-        result["n"] = N
-
-        def entry(row: int, col: int) -> float:
-            out = ctypes.c_float()
-            self.call("cuMemcpyDtoH_v2", ctypes.byref(out), ctypes.c_uint64(c.value + (row * N + col) * 4), ctypes.c_size_t(4))
-            return out.value
+        allocated = []
+        closed = False
 
         def close():
-            for buf in (a, b, c):
-                self.lib.cuMemFree_v2(buf)
-            self.lib.cuCtxDestroy_v2(ctx)
-        result["entry"], result["close"] = entry, close
-        return result
+            nonlocal closed
+            if closed:
+                return
+            closed = True
+            errors = []
+            # A later GPU proof may have made another context current.
+            for name, args in [("cuCtxSetCurrent", (ctx,))] + [
+                    ("cuMemFree_v2", (buf,)) for buf in reversed(allocated)
+            ] + [("cuCtxDestroy_v2", (ctx,))]:
+                try:
+                    self.call(name, *args)
+                except (RuntimeError, AttributeError) as e:
+                    errors.append(e)
+            allocated.clear()
+            if errors:
+                raise errors[0]
+
+        def allocate(size):
+            buf = ctypes.c_uint64()
+            self.call("cuMemAlloc_v2", ctypes.byref(buf), ctypes.c_size_t(size))
+            allocated.append(buf)
+            return buf
+
+        try:
+            # Load the module before measuring free memory, so its overhead is already counted.
+            mod, fill, mm = ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_void_p()
+            self.call("cuModuleLoadData", ctypes.byref(mod), ctypes.c_char_p(PTX.encode() + b"\0"))
+            self.call("cuModuleGetFunction", ctypes.byref(fill), mod, b"kfill")
+            self.call("cuModuleGetFunction", ctypes.byref(mm), mod, b"kmatmul")
+            free, total = ctypes.c_size_t(), ctypes.c_size_t()
+            self.call("cuMemGetInfo_v2", ctypes.byref(free), ctypes.byref(total))
+            plan = proof_memory_plan(free.value)
+            result = {"free_before": free.value, "total": total.value, "filled": 0,
+                      "required_free": RESERVE + max(3 * N * N * 4, MIN_FILL), "reserve": RESERVE}
+            if plan is None:
+                result["error"] = "insufficient_free_vram"
+                close()
+                return result
+            matrix, filler = plan
+            # 1. Fill uses the same budget later used by the matrices, never both at once.
+            big = allocate(filler)
+            self.call("cuCtxSynchronize")
+            t0 = time.perf_counter()
+            self.call("cuMemsetD32_v2", big, ctypes.c_uint(0x4B495441), ctypes.c_size_t(filler // 4))
+            self.call("cuCtxSynchronize")
+            result["fill_seconds"] = time.perf_counter() - t0
+            result["filled"] = filler
+            self.call("cuMemFree_v2", big)
+            allocated.remove(big)
+            # 2. Fixed-size multiply: inputs and sampled result arithmetic are unchanged.
+            a, b, c = (allocate(matrix) for _ in range(3))
+            count = ctypes.c_uint32(N * N)
+            for buf, seed in ((a, seed_a), (b, seed_b)):
+                value = ctypes.c_uint32(seed)
+                params = (ctypes.c_void_p * 3)(ctypes.cast(ctypes.byref(buf), ctypes.c_void_p),
+                                               ctypes.cast(ctypes.byref(value), ctypes.c_void_p),
+                                               ctypes.cast(ctypes.byref(count), ctypes.c_void_p))
+                self.call("cuLaunchKernel", fill, (N * N + 255) // 256, 1, 1, 256, 1, 1, 0, None, params, None)
+            n = ctypes.c_uint32(N)
+            params = (ctypes.c_void_p * 4)(*[ctypes.cast(ctypes.byref(v), ctypes.c_void_p) for v in (a, b, c, n)])
+            times = []
+            for _ in range(RUNS):
+                self.call("cuCtxSynchronize")
+                t0 = time.perf_counter()
+                self.call("cuLaunchKernel", mm, N // 16, N // 16, 1, 16, 16, 1, 0, None, params, None)
+                self.call("cuCtxSynchronize")
+                times.append(time.perf_counter() - t0)
+            result["matmul_seconds"] = min(times)
+            result["n"] = N
+
+            def entry(row: int, col: int) -> float:
+                out = ctypes.c_float()
+                self.call("cuCtxSetCurrent", ctx)
+                self.call("cuMemcpyDtoH_v2", ctypes.byref(out), ctypes.c_uint64(c.value + (row * N + col) * 4), ctypes.c_size_t(4))
+                return out.value
+
+            result["entry"], result["close"] = entry, close
+            return result
+        except BaseException:
+            # Even a partial allocation/kernel failure must release this GPU's context.
+            # Preserve the original error if cleanup also fails.
+            try:
+                close()
+            except (RuntimeError, AttributeError):
+                pass
+            raise
+
+
+def proof_memory_plan(free_bytes: int) -> tuple[int, int] | None:
+    """Matrix bytes and sequential fill bytes, or no proof when headroom cannot be kept.
+
+    At N=4096 this requires 704 MiB free after CUDA context/module creation: 512 MiB
+    untouched plus three 64 MiB matrices. A fill happens first and is released before them.
+    """
+    matrix = N * N * 4
+    available = max(0, free_bytes - RESERVE)
+    if available < max(3 * matrix, MIN_FILL):
+        return None
+    return matrix, (available // 4) * 4
 
 
 def format_uuid(raw: bytes) -> str:
@@ -546,7 +613,7 @@ def main(argv: list[str]) -> int:
     procs = processes()
     report["proc_mounts"] = proc_mount_options()
     gpu_pids = {p["pid"] for g in report["nvml"] for p in g["processes"]}
-    report["gpu_processes"] = [{"pid": p["pid"], "name": tool_name(p), "inference": is_inference(p)}
+    report["gpu_processes"] = [{"pid": p["pid"], "name": tool_name(p), "inference": is_inference(p), "miner": is_miner(p, procs)}
                                for p in procs if p["pid"] in gpu_pids]
     if args.zdr:
         me = os.getpid()

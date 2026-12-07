@@ -92,7 +92,7 @@ Rows explicitly marked **Review warning** do not fail the check:
 | `ebpf_tracing` | bpftrace, bpftool, bcc tools (`*-bpfcc`, `/usr/share/bcc/`) |
 | `request_logging_flag` | vLLM/SGLang flags that log requests or outputs (`--enable-log-requests`, `--enable-log-outputs`, `--log-requests`, debug log levels) |
 | `request_logging_env` | environment variables that do the same (`VLLM_LOGGING_LEVEL=DEBUG`, `VLLM_DEBUG_LOG_API_SERVER_RESPONSE`, ...) |
-| `foreign_gpu_process` | a GPU process that is not the inference server |
+| `foreign_gpu_process` | a GPU process that is neither the inference server nor the exact official miner bootstrap under its same-user supervisor |
 | `unaccounted_vram` | GPU memory in use that no visible process accounts for (another container or VM) |
 | `extra_listener` | **Review warning:** a listening TCP port other than SSH and the inference port; it may be a serving or management endpoint. |
 | `proc_hidepid` | `/proc` mounted with `hidepid` or `subset=pid`, which hides other processes from the scan |
@@ -164,12 +164,12 @@ sha256sum "$d/k.py" | cut -c1-64;
 env -i PATH=/usr/local/bin:/usr/bin:/bin python3 -I "$d/k.py" --nonce <64 hex> [--gpus <uuids>] [--zdr --ssh-port <port> [--inference-port <port>]]
 ```
 
-The checker needs only Python 3 and the NVIDIA driver, with no packages. It prints one JSON report.
+The checker needs only Python 3 and the NVIDIA driver, with no packages. Container-visible claimed GPUs must agree across NVML, procfs and CUDA; extra unclaimed host devices in procfs do not fail the check. The proof needs at least 704 MiB free after CUDA context/module creation, keeping 512 MiB reserved and reusing the fill allocation for its three matrices. It prints one JSON report.
 It then reads one line naming the output entries to return, answers it, frees GPU memory and exits.
 Source: [`gateway/hwcheck/kitani_hwcheck.py`](../gateway/hwcheck/kitani_hwcheck.py), built by
 `gateway/src/hardware.ts` (`remoteCommand`). The current hash is printed by `kitani-miner-hardware info`
 and `GET /v1/subnet/hardware/checker`. At this commit it is
-`9bd2ab6ad07eac5b363eea7751dd017dab427063a237348b47bf4859a722a02a`.
+`f7de9eb3b14cb67a0e25549edbb9958060a8ccc2c98dc11ceeab79523f4e3da3`.
 
 ## Effect on rewards
 

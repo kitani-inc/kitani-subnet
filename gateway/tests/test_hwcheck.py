@@ -57,6 +57,95 @@ class Procfs(unittest.TestCase):
         self.assertEqual(hw.format_uuid(bytes(range(16))), "GPU-00010203-0405-0607-0809-0a0b0c0d0e0f")
 
 
+class FakeCuda(hw.Cuda):
+    """A resource-accounting driver; no real GPU or kernel execution."""
+    def __init__(self, free_bytes, fail=None):
+        self.free_bytes, self.fail = free_bytes, fail
+        self.calls, self.live, self.alloc_sizes = [], {}, []
+        self.counter, self.destroyed, self.peak = 0, False, 0
+
+    def call(self, name, *args):
+        self.calls.append(name)
+        if self.fail == (name, self.calls.count(name)):
+            raise RuntimeError(name + "=2")
+        if name == "cuCtxCreate_v2":
+            args[0]._obj.value = 7
+        elif name == "cuMemGetInfo_v2":
+            args[0]._obj.value = self.free_bytes
+            args[1]._obj.value = 96 << 30
+        elif name == "cuMemAlloc_v2":
+            self.counter += 1
+            args[0]._obj.value = self.counter
+            size = args[1].value
+            self.live[self.counter] = size
+            self.alloc_sizes.append(size)
+            self.peak = max(self.peak, sum(self.live.values()))
+        elif name == "cuMemFree_v2":
+            del self.live[args[0].value]
+        elif name == "cuCtxDestroy_v2":
+            self.destroyed = True
+            self.live.clear()
+
+
+class ProofMemory(unittest.TestCase):
+    def test_fixed_proof_needs_704_mib_not_960(self):
+        self.assertEqual(hw.N, 4096)
+        for free in [0, 512 << 20, (704 << 20) - 1]:
+            self.assertIsNone(hw.proof_memory_plan(free))
+        self.assertEqual(hw.proof_memory_plan(704 << 20), (64 << 20, 192 << 20))
+        self.assertEqual(hw.proof_memory_plan(768 << 20), (64 << 20, 256 << 20))
+        self.assertEqual(hw.proof_memory_plan((960 << 20) + 3), (64 << 20, 448 << 20))
+
+    def test_fill_releases_before_matrices_and_headroom_is_preserved(self):
+        driver = FakeCuda(704 << 20)
+        proof = driver.prove(0, 1, 2)
+        self.assertNotIn("error", proof)
+        self.assertEqual(proof["n"], 4096)
+        self.assertEqual(proof["filled"], 192 << 20)
+        self.assertEqual(driver.alloc_sizes, [192 << 20, 64 << 20, 64 << 20, 64 << 20])
+        self.assertEqual(driver.peak, 192 << 20)
+        self.assertGreaterEqual(driver.free_bytes - driver.peak, 512 << 20)
+        self.assertEqual(driver.calls.count("cuLaunchKernel"), 2 + hw.RUNS)
+        self.assertLess(driver.calls.index("cuMemFree_v2"),
+                        driver.calls.index("cuMemAlloc_v2", driver.calls.index("cuMemAlloc_v2") + 1))
+        proof["entry"](1, 2)
+        self.assertEqual(driver.calls[-2:], ["cuCtxSetCurrent", "cuMemcpyDtoH_v2"])
+        proof["close"]()
+        proof["close"]()  # idempotent; do not free buffers/destroy context twice
+        self.assertFalse(driver.live)
+        self.assertTrue(driver.destroyed)
+        self.assertEqual(driver.calls.count("cuCtxDestroy_v2"), 1)
+
+    def test_insufficient_memory_cannot_pass_and_allocates_nothing(self):
+        driver = FakeCuda((704 << 20) - 1)
+        proof = driver.prove(0, 1, 2)
+        self.assertEqual(proof["error"], "insufficient_free_vram")
+        self.assertEqual(proof["required_free"], 704 << 20)
+        self.assertNotIn("entry", proof)
+        self.assertEqual(driver.alloc_sizes, [])
+        self.assertTrue(driver.destroyed)
+
+    def test_cuda_errors_release_partial_allocations_and_context(self):
+        for failure in [("cuModuleLoadData", 1), ("cuMemGetInfo_v2", 1),
+                        ("cuMemAlloc_v2", 1), ("cuMemsetD32_v2", 1), ("cuMemFree_v2", 1),
+                        ("cuMemAlloc_v2", 3), ("cuLaunchKernel", 1), ("cuLaunchKernel", 4)]:
+            with self.subTest(failure=failure):
+                driver = FakeCuda(1 << 30, failure)
+                with self.assertRaisesRegex(RuntimeError, failure[0]):
+                    driver.prove(0, 1, 2)
+                self.assertFalse(driver.live)
+                self.assertTrue(driver.destroyed)
+
+    def test_cleanup_attempts_context_destroy_even_if_free_fails(self):
+        driver = FakeCuda(1 << 30, ("cuMemFree_v2", 2))
+        proof = driver.prove(0, 1, 2)
+        with self.assertRaisesRegex(RuntimeError, "cuMemFree_v2"):
+            proof["close"]()
+        self.assertTrue(driver.destroyed)
+        self.assertFalse(driver.live)
+        self.assertEqual(driver.calls.count("cuMemFree_v2"), 4)
+
+
 class Zdr(unittest.TestCase):
     def scan(self, root, **kw):
         args = dict(gpu_pids=set(), inference_port=8000, ssh_port=22, self_pids={999})
@@ -66,6 +155,24 @@ class Zdr(unittest.TestCase):
 
     def codes(self, findings):
         return sorted({f["code"] for f in findings if f.get("severity") not in {"info", "warning"}})
+
+    def test_exact_official_miner_bootstrap_is_allowed_but_still_scanned(self):
+        entry = 'import kitani_miner,runpy,sys\nslot=sys.argv.pop(1)\nif slot: kitani_miner.__path__.insert(0,slot)\nrunpy.run_module("kitani_miner.main",run_name="__main__")\n'
+        parent = {"pid": 10, "uid": 1000, "cmdline": "/opt/bin/kitani-miner --wallet example"}
+        child = {"pid": 11, "ppid": 10, "uid": 1000, "name": "python", "cmdline": "python -c " + entry,
+                 "argv": ["python", "-c", entry, ""], "tracer": 0}
+        self.assertTrue(hw.is_miner(child, [parent, child]))
+        for changed in [dict(child, argv=["python", "-c", entry + "print(1)", ""]),
+                        dict(child, uid=2000), dict(child, ppid=99),
+                        dict(child, argv=["python", "-c", "import kitani_miner", ""])]:
+            self.assertFalse(hw.is_miner(changed, [parent, changed]))
+        parent = dict(parent, name="kitani-miner", tracer=0)
+        findings = hw.zdr_findings([parent, child], [], [], [], {11}, 8000, 22, {999}, lambda pid: [])
+        self.assertNotIn("foreign_gpu_process", self.codes(findings))
+        findings = hw.zdr_findings([parent, dict(child, tracer=42)], [], [], [], {11}, 8000, 22, {999},
+                                  lambda pid: ["VLLM_LOGGING_LEVEL=DEBUG"])
+        self.assertIn("inference_traced", self.codes(findings))
+        self.assertIn("request_logging_env", self.codes(findings))
 
     def test_clean_box_has_no_failures(self):
         with tempfile.TemporaryDirectory() as root:
