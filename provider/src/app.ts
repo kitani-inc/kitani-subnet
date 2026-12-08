@@ -322,6 +322,20 @@ export function createApp(deps: Deps) {
       } catch { throw new HttpError(503, 'Miner registry unavailable. Retry or look up your hotkey below.'); }
     }
     if (m === 'GET' && p === '/health') return new Response('ok');
+    if (m === 'GET' && p === '/api/roster') {
+      try {
+        const state = await deps.gateway('/v1/subnet/leaderboard?view=capacity');
+        const plan = state.preview ?? state.upcoming ?? state.active;
+        if (!plan || !Array.isArray(plan.models) || !plan.models.length) throw new Error('missing roster');
+        const label = plan === state.preview && !state.preview_frozen ? 'Provisional preview'
+          : plan === state.active ? 'Current assignment' : 'Published assignment';
+        return json({label, active: !!state.active, models: plan.models.map((row: any) => ({
+          model: row.model, primary: row.primary - row.filledPrimary, reserve: row.reserve - row.filledReserve,
+        }))}, 200, {'cache-control':'public, max-age=30'});
+      } catch {
+        return json({error:'Roster temporarily unavailable'}, 503);
+      }
+    }
     if (m === 'GET' && p === '/api/config') return json({ agreement_version: AGREEMENT_VERSION, email_login: !!deps.mail });
     if (m === 'GET' && p === '/api/account') return json(await account(url.searchParams.get('hotkey') ?? ''));
     if (p === '/api/operator' || p.startsWith('/api/operator/')) {

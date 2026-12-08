@@ -308,6 +308,7 @@
   <div class="intro">
     <h1 class="display">Kitani Subnet</h1>
     <p class="lede">Kitani's GPU network on Bittensor. Miners serve requests made to the Kitani API, and every miner is checked to be running the exact model it claims.</p>
+    <p class="note"><strong>Miner update · December 7</strong> — Check the <a href="#roster">daily paid roster and unfilled positions</a> before renting GPUs. Enter your hotkey to see your assignment and qualification progress.</p>
     <nav class="cells" aria-label="Subnet links">
       <a class="card" href="https://api.kitani.ai"><b>Kitani API <span aria-hidden="true">→</span></b><small>api.kitani.ai</small></a>
       <a class="card" href="https://github.com/kitani-inc/kitani-subnet-miner"><b>Run a miner <span aria-hidden="true">→</span></b><small>kitani-inc/kitani-subnet-miner</small></a>
@@ -373,7 +374,7 @@
   <section id="roster" aria-labelledby="roster-title">
     <div class="head"><h2 id="roster-title">Paid capacity roster</h2><a href="/v1/subnet/leaderboard?view=capacity">Roster API</a></div>
     <p id="roster-state" role="status">Loading assignments…</p>
-    <p class="note">Primary and reserve positions earn capacity rewards while eligible. Assignments are reviewed daily. Other miners can earn usage rewards when they serve funded requests. An active roster requires coverage across all five models.</p>
+    <p class="note">Primary and reserve positions earn capacity rewards while eligible. Assignments are reviewed daily. A provisional opening can change and does not reserve a place. Other eligible miners can earn usage rewards when they serve funded requests. An active roster requires coverage across all five models.</p>
     <div id="roster-plans"></div>
     <form class="find" id="roster-form"><label class="search">Miner hotkey <input id="roster-key" required minlength="47" maxlength="48" placeholder="Paste your public hotkey" autocomplete="off" spellcheck="false"></label><button type="submit">Check status</button></form>
     <p id="roster-result" role="status">Look up your hotkey to see your assignments and qualification progress.</p>
@@ -858,7 +859,7 @@
         const summary=document.createElement('p');summary.textContent=p.ready?'Coverage requirements met.':'Coverage incomplete. This roster would keep prior payouts.';container.append(summary);
         const list=document.createElement('ul');container.append(list);
         for(const model of p.models){
-          const li=document.createElement('li');li.textContent=model.model+' · primary '+model.filledPrimary+'/'+model.primary+' · reserve '+model.filledReserve+'/'+model.reserve;list.append(li);
+          const li=document.createElement('li');li.textContent=model.model+' · '+(model.primary-model.filledPrimary)+' of '+model.primary+' primary unfilled · '+(model.reserve-model.filledReserve)+' of '+model.reserve+' reserve unfilled';list.append(li);
         }
         if(p.members.length){
           const details=document.createElement('details'),caption=document.createElement('summary');
@@ -875,6 +876,10 @@
     }catch{get('roster-state').textContent='Live roster unavailable. Retry shortly.';get('roster-plans').replaceChildren();plans=[];}
   }
   get('roster-form').addEventListener('submit',event=>{event.preventDefault();selected=get('roster-key').value.trim();void status();});
+  const publicKey=new URLSearchParams(location.search).get('hotkey');
+  if(publicKey && /^[1-9A-HJ-NP-Za-km-z]{47,48}$/.test(publicKey)){
+    selected=publicKey;get('roster-key').value=selected;
+  }
   void refresh();setInterval(refresh,60000);
 })();
 </script>

@@ -2,8 +2,7 @@
 
 Decentralised GPU supply behind the existing Kitani API: **one API, one bill**. Customers keep
 using their Kitani API keys and balance. Open-tier miners can read the prompts and outputs they
-process; private-tier miners require confidential-computing attestation. Zero-data-retention requests
-are never routed to the subnet. Miners are scored according to the paid traffic they actually served.
+process; private-tier miners require confidential-computing attestation. Zero-data-retention traffic requires an eligible provider and enabled hotkey.
 
 **Start here:** [mine](https://github.com/kitani-inc/kitani-subnet-miner) ·
 [validate](https://github.com/kitani-inc/kitani-subnet-validator). Those standalone repositories are
@@ -39,9 +38,7 @@ is gated to zero.
 
 ## Scoring
 
-`score = gate × (0.3 × uptime share + 0.7 × paid-USD share)`. Only settled, paid jobs count, using
-the gateway's own token counts (miner-reported usage is ignored). Failed attestation or
-verification in an epoch sets the gate to 0. If nobody qualifies, the weight burns to the owner hotkey.
+Check the [live paid roster](https://subnet.kitani.ai/#roster) before renting GPUs. It lists unfilled positions per model and lets you look up your public hotkey. Daily terms are published at least 24 hours ahead. Until a published roster meets the coverage requirements on all five models, the previous payout formula applies. See [capacity and usage rewards](docs/PAID-CAPACITY.md) and [required SSH hardware verification](docs/HARDWARE.md).
 
 ## Testing
 
