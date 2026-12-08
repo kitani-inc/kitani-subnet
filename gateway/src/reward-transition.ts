@@ -119,15 +119,18 @@ export function transitionCapacity({ epoch, from, epochMs, readiness, owners, st
   const coverage = eligibleGroups.size ? measuredGroups / eligibleGroups.size : 0;
   const measuredFraction = Math.min(1, (epoch - from) * epochMs / WEEK_MS) * coverage;
   const scores = new Map<string, number>();
+  const measuredScores = new Map<string, number>();
   for (const [key, stat] of eligible) {
     const sample = samples.get(key);
     // Keep each observation on the common clock. Averaging only over a hotkey's own
     // active slots would let alternating aliases claim the same capacity more than once.
     // The raw denominator also preserves the unearned share of one-off or gated peers.
     const measured = sample && sample.rounds >= 2 ? stat.uptime * sample.sum / totalRate : 0;
+    const measuredScore = Math.floor(SCALE * measured);
+    if (measuredScore > 0) measuredScores.set(key, measuredScore);
     const share = (1 - measuredFraction) * (readiness.get(key) ?? 0) + measuredFraction * measured;
     const score = Math.floor(SCALE * share);
     if (score > 0) scores.set(key, score);
   }
-  return { scores, scale: SCALE, measuredFraction, measuredMiners, measuredGroups, measuredWindows };
+  return { scores, measuredScores, scale: SCALE, measuredFraction, measuredMiners, measuredGroups, measuredWindows };
 }

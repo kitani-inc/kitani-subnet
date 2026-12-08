@@ -1,6 +1,6 @@
 import { planRoster, readRoster, rosterCapacity, rosterReadiness } from './paid-roster';
 import type { SQL } from 'bun';
-import type { IdentitySamples } from './reward-identity';
+import { capacityIdentitySamples, type IdentitySamples } from './reward-identity';
 import { fairScores, loadFairProfiles } from './fair-capacity';
 import type { ServingWindow } from './serving-capacity';
 import type { VersionCounts } from './version-weights';
@@ -22,7 +22,7 @@ interface RewardAccount {
   recovered: bigint;
   debt: bigint;
 }
-export type RewardMode = { from: number; shadow: boolean; transitionFrom?: number; fairFrom?: number; paidFrom?: number; identityRedistributeFrom?: number };
+export type RewardMode = { from: number; shadow: boolean; transitionFrom?: number; fairFrom?: number; paidFrom?: number; identityRedistributeFrom?: number; capacityRolloverFrom?: number };
 export function rewardMode(setting?: string, from?: string, transition?: string, fair?: string): RewardMode | undefined {
   if (fair && (!transition || !/^[1-9]\d{0,8}$/.test(fair) || Number(fair) < Number(transition)))
     throw Error('Joint capacity must start at or after the reward transition epoch');
@@ -38,8 +38,31 @@ export function rewardMode(setting?: string, from?: string, transition?: string,
   throw Error('Set KITANI_REWARDS_MODE=shadow or active with KITANI_REWARDS_FROM_EPOCH');
 }
 
+// Whole microdollars, with deterministic largest-remainder rounding across hotkeys.
+function splitCapacityRemainder(amount: bigint, scores: ReadonlyMap<string, number>) {
+  const entries = [...scores].map(([hotkey, score]) => {
+    if (!Number.isSafeInteger(score) || score <= 0) throw Error('Invalid verified capacity score');
+    return {hotkey, score: BigInt(score), award: 0n, remainder: 0n};
+  });
+  if (!entries.length || amount === 0n) return new Map<string, bigint>();
+  const total = entries.reduce((n, e) => n + e.score, 0n);
+  let unassigned = amount;
+  for (const e of entries) {
+    e.award = amount * e.score / total;
+    e.remainder = amount * e.score % total;
+    unassigned -= e.award;
+  }
+  entries.sort((a, b) => {
+    if (a.remainder !== b.remainder) return a.remainder > b.remainder ? -1 : 1;
+    return a.hotkey < b.hotkey ? -1 : a.hotkey > b.hotkey ? 1 : 0;
+  });
+  // The residual is strictly smaller than the number of recipients.
+  for (let i = 0; i < Number(unassigned); i++) entries[i].award++;
+  return new Map(entries.map(e => [e.hotkey, e.award]));
+}
+
 // Integer microdollars until the final signed weight conversion. Never scale the usage award up.
-export function allocateRewards(pool: bigint, inputs: RewardInput[], owner: string, samples = new Map<string, VersionCounts>(), capacityScale?: number, identity?: IdentitySamples, redistributeIdentity = false) {
+export function allocateRewards(pool: bigint, inputs: RewardInput[], owner: string, samples = new Map<string, VersionCounts>(), capacityScale?: number, identity?: IdentitySamples, redistributeIdentity = false, rolloverScores?: ReadonlyMap<string, number>) {
   if (pool <= 0n || pool > BigInt(Number.MAX_SAFE_INTEGER) || !owner)
     throw Error('Invalid miner pool or burn destination');
   const capacityBudget = (pool * 75n) / 100n,
@@ -84,7 +107,8 @@ export function allocateRewards(pool: bigint, inputs: RewardInput[], owner: stri
     return {i,earned,qualifies:!!verified&&verified.eligible===verified.total};
   });
   const eligibleBase = bases.reduce((n,b)=>n+(b.qualifies?b.earned:0n),0n);
-  for (const {i,earned,qualifies} of bases) {
+  let unallocated = pool;
+  const earnedAmounts = bases.map(({i,earned,qualifies}) => {
     // Reallocate only the identity-withheld reserve, never missing capacity, usage,
     // version penalties or recovered debt. Recipients must be fully identity-eligible.
     const bonus=redistributeIdentity&&qualifies&&eligibleBase>0n ? identityWithheld*earned/eligibleBase : 0n;
@@ -101,6 +125,21 @@ export function allocateRewards(pool: bigint, inputs: RewardInput[], owner: stri
       usage -= usageCut;
       withheld += baseCut + usageCut;
     }
+    unallocated -= base + usage;
+    return {i, base, usage};
+  });
+  if (rolloverScores) {
+    for (const key of rolloverScores.keys())
+      if (!seen.has(key) || key === owner) throw Error('Invalid rollover recipient');
+  }
+  // Recovered refund debt is owed back and never enters the unused budget.
+  const bonuses = rolloverScores ? splitCapacityRemainder(unallocated, rolloverScores) : new Map<string, bigint>();
+  let capacityRollover = 0n;
+  for (const earned of earnedAmounts) {
+    const {i, usage} = earned;
+    const bonus = bonuses.get(i.hotkey) ?? 0n;
+    capacityRollover += bonus;
+    const base = earned.base + bonus;
     const recovered = i.debit < base + usage ? i.debit : base + usage;
     const paid = base + usage - recovered;
     accounts.push({ hotkey: i.hotkey, gross: i.cash, base, usage, recovered, debt: i.debit - recovered });
@@ -109,7 +148,7 @@ export function allocateRewards(pool: bigint, inputs: RewardInput[], owner: stri
   }
   if (burned) weights.push({ hotkey: owner, weight: Number(burned) / Number(pool) });
   weights.sort((a, b) => a.hotkey.localeCompare(b.hotkey));
-  return { weights, accounts, burned, withheld, identityWithheld, identityRedistributed };
+  return { weights, accounts, burned, withheld, identityWithheld, identityRedistributed, capacityRollover };
 }
 
 export async function storeCapacityWindow(sql: SQL, w: CapacityWindow, epochMs: number, serving?: ServingWindow) {
@@ -196,6 +235,7 @@ export async function rewardSettlement(
   identity?: IdentitySamples,
   paidRosterFrom?: number,
   identityRedistributeFrom?: number,
+  capacityRolloverFrom?: number,
 ) {
   const start = new Date(epoch * epochMs),
     end = new Date((epoch + 1) * epochMs);
@@ -211,6 +251,9 @@ export async function rewardSettlement(
   let fairSummary: {fair_from_epoch:number;fair_status:string;fair_eligible:number;fair_covered:number;
     fair_serving_windows:number;allocation_basis?:string} | undefined;
   let paidSummary: {allocation_basis?:string;paid_roster_status:string;paid_roster_epoch:number;paid_positions:number;paid_units:number;target_units:number;paid_roster_blockers:string[]} | undefined;
+  const rolloverActive = capacityRolloverFrom !== undefined && epoch >= capacityRolloverFrom;
+  let measuredScores: ReadonlyMap<string, number> = new Map();
+  let rolloverBasis = 'joint_gpu_work';
   let usePaidRoster=false;
   if(paidRosterFrom!==undefined&&epoch>=paidRosterFrom) {
     const published=await readRoster(sql,epoch,epochMs);
@@ -220,6 +263,8 @@ export async function rewardSettlement(
     if(usePaidRoster) {
       const {owners}=readinessShares(transition.checks,stats,owner);
       const paid=rosterCapacity(plan,stats,owners);scale=paid.scale;
+      measuredScores = paid.scores;
+      rolloverBasis = 'paid_positions';
       for(const [key,score] of paid.scores)capacity.set(key,score);
     }
     paidSummary={...(usePaidRoster?{allocation_basis:'paid_positions_v1'}:{}),paid_roster_status:usePaidRoster?'active':published?'waiting_for_coverage':'no_announced_assignment',paid_roster_epoch:epoch,paid_positions:plan.members.length,paid_units:plan.filledUnits,target_units:plan.totalUnits,paid_roster_blockers:readiness.blockers};
@@ -229,6 +274,7 @@ export async function rewardSettlement(
     const blend = transitionCapacity({epoch, from: transition.from, epochMs, readiness: shares, owners, stats, windows, owner});
     scale = blend.scale;
     let scores=blend.scores;
+    measuredScores = blend.measuredScores;
     provisional = {readiness_groups: groups, measured_groups: blend.measuredGroups, measured_miners: blend.measuredMiners, measured_windows: blend.measuredWindows, measured_fraction_of_capacity: blend.measuredFraction};
     if (transition.fairFrom && epoch>=transition.fairFrom) {
       const profiles=await loadFairProfiles(sql,epoch);
@@ -237,6 +283,17 @@ export async function rewardSettlement(
         fair_eligible:fair.eligible,fair_covered:fair.covered,fair_serving_windows:profiles.rounds};
       if (fair.scores) {
         scores=fair.scores;
+        if (rolloverActive) {
+          // A matched group's awarded share is already divided by measured serving
+          // capacity. For uncovered miners use only the joint-work score.
+          const verified = new Map(blend.measuredScores);
+          for (const key of profiles.combined.keys()) {
+            const score = fair.scores.get(key);
+            if (score) verified.set(key, score);
+          }
+          measuredScores = fair.full ? fair.scores : verified;
+          rolloverBasis = fair.full ? 'matched_serving' : 'joint_gpu_work_and_matched_serving';
+        }
         fairSummary.fair_status=fair.full?'active':'partial';
         fairSummary.allocation_basis=fair.full?'matched_serving_v1':'partial_matched_serving_v1';
         if (fair.full) provisional=undefined;
@@ -297,9 +354,22 @@ export async function rewardSettlement(
       await sql`SELECT hotkey,debt_micro_usd FROM subnet_reward_accounts WHERE epoch=${prior.epoch} AND debt_micro_usd>0`;
     for (const d of debts) input(d.hotkey).debit += BigInt(d.debt_micro_usd);
   }
+  let rolloverScores: Map<string, number> | undefined;
+  if (rolloverActive) {
+    if (!transition || epoch < transition.from) throw Error('Capacity rollover requires an active reward transition');
+    const approved = capacityIdentitySamples(transition.checks, true);
+    rolloverScores = new Map();
+    for (const [key, score] of measuredScores) {
+      const id = approved.get(key), version = samples.get(key);
+      if (key === owner || !id || id.eligible !== id.total || !version || version.current !== id.total ||
+          version.outdated || version.unknown || score <= 0) continue;
+      input(key);
+      rolloverScores.set(key, score);
+    }
+  }
   const reallocateIdentity = !usePaidRoster && identityRedistributeFrom!==undefined && epoch>=identityRedistributeFrom;
   const pool = BigInt(quote.pool_micro_usd),
-    result = allocateRewards(pool, [...inputs.values()], owner, samples, scale, identity, reallocateIdentity);
+    result = allocateRewards(pool, [...inputs.values()], owner, samples, scale, identity, reallocateIdentity, rolloverScores);
   if (apply && result.accounts.length) {
     const rows = result.accounts.map((a) => ({
       epoch,
@@ -329,6 +399,13 @@ export async function rewardSettlement(
       identity_withheld_micro_usd: Number(result.identityWithheld),
       ...(reallocateIdentity ? {identity_redistribution_from_epoch:identityRedistributeFrom,identity_redistributed_micro_usd:Number(result.identityRedistributed)} : {}),
       version_withheld_micro_usd: Number(result.withheld),
+      ...(rolloverScores ? {
+        capacity_rollover_from_epoch: capacityRolloverFrom,
+        capacity_rollover_basis: rolloverBasis,
+        capacity_rollover_eligible: rolloverScores.size,
+        capacity_rollover_micro_usd: Number(result.capacityRollover),
+        capacity_rollover_status: rolloverScores.size ? 'verified_capacity' : 'no_eligible_capacity',
+      } : {}),
       capacity_windows: usable.length,
       ...(provisional ? { allocation_basis: 'readiness_to_measured_v1', ...provisional } : {}),
       capacity_epoch: usePaidRoster ? epoch : epoch - 1,

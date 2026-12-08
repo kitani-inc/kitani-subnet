@@ -93,6 +93,13 @@ const epochs = new Epochs(sql, config.epochSigningKey, config.netuid, config.epo
 epochs.verifyRewardBurn = async () =>
   verifyBurnDestination(config.ownerHotkey, config.netuid, await readOwnerSnapshot(registryUrl, config.netuid));
 epochs.versionPolicy = versionPolicy(process.env.KITANI_MINER_VERSION_FROM_EPOCH, epochs.verifyRewardBurn);
+const rollover = process.env.KITANI_CAPACITY_ROLLOVER_FROM_EPOCH;
+if (rollover) {
+  if (!/^[1-9]\d{0,8}$/.test(rollover) || !rewards?.transitionFrom || !epochs.versionPolicy ||
+      Number(rollover) < Math.max(rewards.transitionFrom, epochs.versionPolicy.from))
+    throw Error('Capacity rollover requires an earning epoch with active capacity and version policies');
+  rewards.capacityRolloverFrom = Number(rollover);
+}
 const registryDisabled = process.env.KITANI_SUBNET_REGISTRY === 'off' && !config.production;
 const registry = registryDisabled
   ? async () => true
