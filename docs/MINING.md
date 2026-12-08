@@ -1,8 +1,7 @@
 # Mining on the Kitani subnet
 
 You run a model with vLLM and connect it to the Kitani gateway. The gateway sends you paid customer
-requests; you earn emissions in proportion to the paid traffic you serve, your uptime, and any
-verification work you do. You never need an open port.
+requests. First [check unfilled primary and reserve positions](https://subnet.kitani.ai/#roster) for your model. Enter a public hotkey to see its qualification and assignments. The inference connection dials out. The separate [hardware check](HARDWARE.md) requires a restricted SSH login on both tiers.
 
 ## 1. Choose a tier
 
@@ -10,7 +9,7 @@ verification work you do. You never need an open port.
 |---|---|---|
 | Hardware | Intel TDX host (4th/5th gen Xeon) + H100/H200/B200 in confidential-computing mode | Any GPU that runs the model |
 | You run | The released Kitani miner image as a confidential VM | `kitani-miner` + your own vLLM |
-| Traffic | All customers | Only customers who opt in to non-TEE serving |
+| Traffic | All customers | Eligible open traffic, including ZDR only for approved, enabled hotkeys |
 | Can you see prompts? | No | Yes; customers are told |
 
 Check a machine with `kitani-miner-check`. Every line must say PASS for the private tier.
@@ -77,7 +76,7 @@ The image accepts only these keys. Use a dedicated hotkey for each machine.
 
 ## 4. What gets you scored, and what gets you zeroed
 
-- Score = 30% uptime + 65% share of paid traffic served + 5% verification work, every epoch (~72 min). One customer counts for at most 25% of an epoch's paid traffic.
+- Capacity and funded usage have separate budgets (75% and 25%). Each published roster covers 24 hours. In an active roster epoch only assigned miners qualify for capacity rewards. Eligible overflow miners can still earn on funded usage. See the [selection, notice and payout rules](PAID-CAPACITY.md).
 - Zero for the epoch: failing attestation, failing a token-spread probe, a spot check confirmed
   against the reference or by two independent verifiers, returning wrong results when acting as a
   verifier, or answering without the logprobs the gateway asked for (vLLM always returns them; do not
@@ -85,7 +84,7 @@ The image accepts only these keys. Use a dedicated hotkey for each machine.
   the token-spread test again.
 - Usage is counted by the gateway with the model's own tokenizer; what your server reports is ignored.
 - Set `max_concurrency` to what your GPU can sustain. Timeouts and errors move traffic to others.
-- Hardware: once enabled, the gateway verifies your GPUs over SSH with a published checker. One GPU
+- Hardware: the gateway verifies your GPUs over SSH with a published checker. One GPU
   counts for one hotkey only, and a failed check zeroes the epoch. See [HARDWARE.md](HARDWARE.md).
 - Several gateways for redundancy: pass `--gateway` more than once; concurrency is split between them.
 

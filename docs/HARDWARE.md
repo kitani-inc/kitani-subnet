@@ -110,6 +110,16 @@ environment can't be read, that is only noted (`inference_env_unreadable`), not 
 
 ## Set up (miner)
 
+First [check the live roster](https://subnet.kitani.ai/#roster). For a new miner environment, install the full operator CLI (Python 3.12+):
+
+```bash
+python -m pip install "kitani-miner @ git+https://github.com/kitani-inc/kitani-subnet-miner.git@558344fdb795e79a45c423cbb154136063177302"
+kitani-miner-roster
+kitani-miner-hardware info
+```
+
+For an existing miner, use a separate virtual environment for these commands to leave the serving process untouched.
+
 1. Create a dedicated, non-root login on the GPU machine. It needs GPU access (usually group `video`)
    and nothing else:
 
@@ -217,7 +227,7 @@ image and SSH access have been separately validated.
 
 ## Measured rollout status (December 7, 2026)
 
-The initial rollout used **shadow**, with no required epoch. Check `/v1/subnet/hardware/checker` for the current mode and required epoch. During shadow mode or active grace, failures do not revoke ZDR or gate rewards.
+SSH enforcement began at epoch 415899 (December 7, 2026 at 5:48 p.m. Eastern). The daily capacity roster has a separate activation gate. The initial hardware calibration preceded enforcement. Check `/v1/subnet/hardware/checker` for the current mode and required epoch. During shadow mode or active grace, failures do not revoke ZDR or gate rewards.
 Hardware probe success is not a ZDR approval: process and listener findings must be reviewed separately.
 
 The published checker ran as a non-root user on rented real GPUs. Every run returned all 128 sampled
@@ -234,12 +244,12 @@ A separate RTX PRO 6000 Server probe measured 6.566 TFLOP/s. Initial shadow floo
 Both rented Docker environments reported an extra listening port; the busy runs also reported the
 intentional GPU load process. Those findings were left unchanged and are not evidence of data misuse.
 
-Before enforcement:
+Historical pre-enforcement checklist:
 
 1. Verify signed registration and automatic checking against an actual serving miner.
 2. Review shadow false positives and calibrate with inference servers loaded and idle.
 3. Publish a future required epoch with enough notice for miners to register. Enabling `active`
-   and setting that epoch is a separate rollout decision; no enforcement date is set here.
+   and setting that epoch is a separate rollout decision.
 
 The live GH200 Qwen miner completed signed registration and its automatic SSH check on December 7.
 Identity and matrix verification passed (2.1816 TFLOP/s, 95.6 GiB). The initial checker mislabeled
