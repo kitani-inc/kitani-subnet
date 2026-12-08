@@ -1,7 +1,7 @@
 import { median } from './route-health';
 import { versionEvidence } from './version-weights';
 
-type Check = { hotkey: string; kind: string; ok: boolean; detail?: string | null };
+type Check = { hotkey: string; kind: string; ok: boolean; detail?: string | null; capacity_identity_eligible?: boolean | null };
 type Stats = Record<string, { uptime: number; gated: boolean }>;
 
 const ss58 = /^[1-9A-HJ-NP-Za-km-z]{48}$/;

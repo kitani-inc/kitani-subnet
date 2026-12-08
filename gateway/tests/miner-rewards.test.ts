@@ -1,3 +1,5 @@
+import { capacityIdentitySamples } from '../src/reward-identity';
+import { countVersionSamples } from '../src/version-weights';
 import {planRoster,ROSTER_TARGETS} from '../src/paid-roster';
 import { afterAll, beforeAll, expect, test } from 'bun:test';
 import { allocateRewards, minerPoolQuote, rewardMode, rewardSettlement, storeCapacityWindow } from '../src/miner-rewards';
@@ -391,6 +393,12 @@ test('paid roster settlement preserves old payouts while unfilled, then pays ass
   const qwen=plan.members.find(m=>m.units===1)!,glm=plan.members.find(m=>m.units===4)!;
   expect(active.weights.find(w=>w.hotkey===qwen.hotkey)!.weight).toBeCloseTo(1.5/98);
   expect(active.weights.find(w=>w.hotkey===glm.hotkey)!.weight).toBeCloseTo(6/98);
+  const stamped = checks.map(c => ({...c, capacity_identity_eligible: true}));
+  const roll = await rewardSettlement(sql, epoch+1, ms, 'burn', stats, false, countVersionSamples(stamped),
+    {from:epoch,checks:stamped}, [], capacityIdentitySamples(stamped), epoch, undefined, epoch);
+  expect(roll.summary).toMatchObject({capacity_rollover_basis:'paid_positions',capacity_rollover_micro_usd:24500000,
+    capacity_rollover_eligible:plan.members.length,burn_micro_usd:0});
+  expect(roll.weights.some(w=>w.hotkey==='outside')).toBe(false);
   // Epoch identity is mandatory: never infer yesterday's assignments from today's plan.
   await sql`DELETE FROM subnet_paid_rosters WHERE epoch=${epoch+1}`;
   const missed=await rewardSettlement(sql,epoch+1,ms,'burn',stats,false,new Map(),{from:epoch,checks},[],undefined,epoch);
@@ -439,4 +447,90 @@ test('identity reallocation starts at an explicit unsigned epoch and leaves earl
   expect(after.summary.capacity_micro_usd).toBe(56250000);
   expect(after.summary.burn_micro_usd).toBe(43750000);
   expect(after.weights.some(w=>w.hotkey==='unverified')).toBe(false);
+});
+
+test('rollover apportions only the residual, conserves microdollars and preserves usage and refund accounting', () => {
+  const inputs = ['b','a','c'].map(hotkey => ({hotkey, capacity:1, cash:0n, debit:0n}));
+  const scores = new Map([['b',1],['a',1]]);
+  // 99 units in base payouts, two tied verified miners, and 34 residual units.
+  const distribute = (rows: typeof inputs, pool = 133n) =>
+    allocateRewards(pool, rows, 'burn', new Map(), undefined, undefined, false, scores);
+  expect(distribute(inputs).accounts.map(a=>a.base)).toEqual([50n,50n,33n]);
+  // With an odd residual, the deterministic tie-break awards 'a' the last unit.
+  const odd = distribute(inputs, 134n);
+  expect(odd.accounts.map(a=>a.base)).toEqual([50n,51n,33n]);
+  expect(distribute([...inputs].reverse(),134n).weights).toEqual(odd.weights);
+
+  const revenue = [{...inputs[0], cash:10n, debit:150n}, inputs[1], inputs[2]];
+  const old = allocateRewards(133n, revenue, 'burn');
+  const fresh = distribute(revenue);
+  expect(fresh.accounts.map(a=>a.usage)).toEqual(old.accounts.map(a=>a.usage));
+  expect(fresh.accounts[0].usage).toBe(7n);
+  expect(fresh.accounts[0].recovered + fresh.accounts[0].debt).toBe(150n);
+  expect(fresh.burned).toBe(fresh.accounts[0].recovered);
+  expect(fresh.accounts.reduce((s,a)=>s+a.base+a.usage-a.recovered,fresh.burned)).toBe(133n);
+  expect(distribute([{...inputs[0],cash:100000n},inputs[1],inputs[2]]).accounts[0].usage).toBe(34n);
+  expect(allocateRewards(133n, revenue, 'burn', new Map(), undefined, undefined, false, new Map()).weights).toEqual(old.weights);
+});
+
+test('only explicitly approved, current, ungated miners with repeated capacity evidence share leftover', async () => {
+  const epoch = 980102, ms = 4320000;
+  const keys = ['fast','slow','old','unknown','mixed','null-id','failed-id','mixed-id','readiness','one-round','gated','no-owner'];
+  const stats = Object.fromEntries(keys.map(k=>[k,{uptime:1,gated:k==='gated'}]));
+  const checks = keys.flatMap((hotkey,index)=>[0,1].map(n=>{
+    const version = hotkey==='old'||(hotkey==='mixed'&&n===0) ? '0.2.4' : hotkey==='unknown' ? '?' : '0.2.5';
+    const owner = hotkey==='no-owner' ? '-' : '5'+String.fromCharCode(97+index).repeat(47);
+    return {hotkey,kind:'liveness',ok:true,detail:'miner_version='+version+';readiness_v1='+owner+',100',
+      capacity_identity_eligible:hotkey==='null-id'?null:!(hotkey==='failed-id'||(hotkey==='mixed-id'&&n===1))};
+  }));
+  await sql`INSERT INTO subnet_reward_quotes VALUES(${epoch},100000000,${new Date(epoch*ms-1000)},100,20)`;
+  for (let i=0;i<2;i++) {
+    const participants = keys.filter(k=>k!=='readiness'&&(k!=='one-round'||i===0));
+    const rates = Object.fromEntries(participants.map(k=>[k,k==='fast'?3:1]));
+    await storeCapacityWindow(sql,{started:(epoch-1)*ms+i*ms/4+100,eligible:keys.length,
+      attempted:participants.length,usable:true,rates},ms);
+  }
+  const settle=(rows:typeof checks, from?:number) => rewardSettlement(sql,epoch,ms,'burn',stats,false,countVersionSamples(rows),
+    {from:epoch,checks:rows},[],capacityIdentitySamples(rows),undefined,epoch,from);
+  const old = await settle(checks);
+  expect(await settle(checks,epoch+1)).toEqual(old);
+  const paid = await settle(checks,epoch);
+  const residual = old.summary.burn_micro_usd;
+  expect(residual).toBeGreaterThan(0);
+  expect(paid.summary).toMatchObject({capacity_rollover_eligible:2,capacity_rollover_micro_usd:residual,
+    capacity_rollover_status:'verified_capacity',burn_micro_usd:0,usage_micro_usd:old.summary.usage_micro_usd});
+  const micro = (r:typeof old, key:string) => Math.round((r.weights.find(w=>w.hotkey===key)?.weight??0)*100000000);
+  for (const key of keys.filter(k=>k!=='fast'&&k!=='slow')) expect(micro(paid,key)).toBe(micro(old,key));
+  const fast = micro(paid,'fast')-micro(old,'fast'), slow = micro(paid,'slow')-micro(old,'slow');
+  expect(fast+slow).toBe(residual);
+  expect(Math.abs(fast-3*slow)).toBeLessThanOrEqual(3);
+  const unavailable = checks.map(c=>({...c,capacity_identity_eligible:null}));
+  const fallback = await settle(unavailable,epoch);
+  expect(fallback.weights).toEqual((await settle(unavailable)).weights);
+  expect(fallback.summary).toMatchObject({capacity_rollover_eligible:0,capacity_rollover_micro_usd:0,
+    capacity_rollover_status:'no_eligible_capacity'});
+});
+
+test('matched serving capacity earns rollover without native GPU samples; readiness-only peers keep their base', async () => {
+  const epoch = 980204, ms = 4320000;
+  const checks = ['a','b','standby'].map((hotkey,i)=>({hotkey,kind:'liveness',ok:true,capacity_identity_eligible:true,
+    detail:'miner_version=0.2.5;readiness_v1=5'+String.fromCharCode(97+i).repeat(47)+',100'}));
+  await sql`INSERT INTO subnet_reward_quotes VALUES(${epoch},100000000,${new Date(epoch*ms-1000)},100,20)`;
+  for (const slot of [epoch*4-2, epoch*4-1]) {
+    const rates = {a:80,b:160};
+    await storeCapacityWindow(sql,{started:slot*ms/4+100,eligible:3,attempted:0,usable:false,rates:{}},ms,
+      {observedSlot:slot-1,model:'qwen/test',complete:true,checked:true,waves:[{budget:4,rates},{budget:8,rates}]});
+  }
+  for (const includeStandby of [false,true]) {
+    const cohort = includeStandby ? checks : checks.slice(0,2);
+    const stats = Object.fromEntries(cohort.map(c=>[c.hotkey,{uptime:1,gated:false}]));
+    const settle=(from?:number) => rewardSettlement(sql,epoch,ms,'burn',stats,false,countVersionSamples(cohort),
+      {from:epoch, fairFrom:epoch,checks:cohort},[],capacityIdentitySamples(cohort),undefined,undefined,from);
+    const old = await settle(), next = await settle(epoch);
+    expect(next.summary).toMatchObject({fair_status:includeStandby?'partial':'active',capacity_rollover_eligible:2,
+      capacity_rollover_micro_usd:old.summary.burn_micro_usd,burn_micro_usd:0});
+    const gain = (key:string) => Math.round(1e8*((next.weights.find(w=>w.hotkey===key)?.weight??0)-(old.weights.find(w=>w.hotkey===key)?.weight??0)));
+    expect(Math.abs(gain('b')-2*gain('a'))).toBeLessThanOrEqual(3);
+    expect(gain('standby')).toBe(0);
+  }
 });
