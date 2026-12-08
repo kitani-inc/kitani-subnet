@@ -8,6 +8,7 @@
 <meta name="description" content="Run a GPU for the Kitani API on Bittensor subnet 132: setup guide, your miner's status, and ZDR provider approval.">
 <link rel="preload" href="/inter-variable.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="/portal.css?v=coldkey1">
+<style>.mg-h2{margin:88px 0 18px;font-size:clamp(22px,2.4vw,30px);font-weight:550;letter-spacing:-.035em;line-height:1.15}.mg-launchline{max-width:880px}</style>
 </head>
 <body>
 <header class="site-header"><div class="frame relative flex h-16 items-center gap-4">
@@ -16,8 +17,8 @@
   <button id="nav-toggle" class="nav-toggle" type="button" aria-label="Open navigation" aria-expanded="false" aria-controls="site-nav">
     <svg width="18" height="18" viewBox="0 0 18 18" fill="none" aria-hidden="true"><path d="M2.5 5.5h13M2.5 12.5h13" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg></button>
   <nav id="site-nav" class="site-nav" aria-label="Primary">
-    <a href="#start" data-view="start">Get started</a>
-    <a href="#account" data-view="account">Your miner</a>
+    <a href="#start" data-view="start">How it works</a>
+    <a href="#account" data-view="account">My miner</a>
     <a href="#zdr" data-view="zdr">ZDR approval</a>
     <a href="#docs" data-view="docs">Docs</a>
   </nav>
@@ -27,52 +28,35 @@
 <!-- GET STARTED -->
 <section class="view" id="v-start">
   <h1 class="display">Serve the Kitani API<br>from your GPU.</h1>
-  <p class="lede mt-7">Run a model with vLLM to serve Kitani customers. Before renting hardware or registering a hotkey, check the paid capacity roster for the model you want to serve.</p>
-  <div class="notice mt-9 max-w-[820px]">
-    <h2 class="text-2xl font-medium tracking-tight">Unfilled capacity positions</h2>
-    <p id="roster-state" role="status">Checking the live roster…</p>
-    <ul id="roster-openings"></ul>
-    <p>Assignments last 24 hours and are published at least 24 hours ahead. A preview can change. When the roster activates, only selected primary and reserve miners can earn capacity rewards. Other eligible miners can still earn on funded overflow traffic.</p>
-    <a class="arrow-link" href="https://subnet.kitani.ai/#roster">Check my hotkey and term dates →</a>
-  </div>
-  <div class="mt-9 flex flex-wrap items-center gap-x-7 gap-y-4"><a class="btn btn-primary btn-lg" href="#account">Find my miner</a><a class="arrow-link" href="#docs">Provider docs →</a></div>
-  <div class="notice mt-14 max-w-[820px]">Capacity eligibility requires a verified coldkey, a signed operator agreement, a passing SSH hardware check and qualifying service. <a href="#zdr">Verify your coldkey and sign the agreement</a>.</div>
-  <ol class="steps mt-14">
-    <li><h3>Check your hardware</h3>
-      <div><p>An NVIDIA Blackwell GPU for the NVFP4 models: RTX 5090, RTX PRO 6000 (any edition), B200 and similar. Python 3.12+, Linux, outbound internet.</p></div></li>
-    <li><h3>Register a hotkey on netuid 132</h3>
-      <div><pre>pip install bittensor-cli
-btcli wallet new_coldkey --wallet.name miner
-btcli wallet new_hotkey  --wallet.name miner --wallet.hotkey default
-btcli subnet register --netuid 132 --wallet.name miner --wallet.hotkey default</pre>
-      <p class="text-sm">One hotkey per miner process. A hotkey may claim multiple GPUs for one position. A GPU can earn capacity for only one hotkey.</p></div></li>
-    <li><h3>Serve the model with vLLM, using our config exactly</h3>
-      <div><pre>pip install vllm==0.27.1 "transformers==5.15.0"
-curl -LO https://raw.githubusercontent.com/kitani-inc/kitani-subnet-miner/main/configs/qwen3.8-27b-uncensored.yaml
-vllm serve --config qwen3.8-27b-uncensored.yaml</pre>
-      <p class="text-sm">Use the specified GPU configuration, keep request logging off, and don't change the model, revision, <code>hf-overrides</code> or chat-template settings. GLM and other models: see the <a href="https://github.com/kitani-inc/kitani-subnet-miner#3-serve-a-model-with-vllm" target="_blank" rel="noopener">model table</a>.</p></div></li>
-    <li><h3>Install and run the miner</h3>
-      <div><pre>pip install "kitani-miner @ git+https://github.com/kitani-inc/kitani-subnet-miner.git@558344fdb795e79a45c423cbb154136063177302"
-kitani-miner-roster
-kitani-miner --tier open --wallet miner --hotkey default \
-  --upstream http://127.0.0.1:8000 \
-  --model qwen/qwen3.8-27b-uncensored=16</pre>
-      <p class="text-sm">Within a minute the log shows <code>admitted</code>. If it says <code>deny</code>, check <a href="#account">your miner</a> for the reason.</p></div></li>
-    <li><h3>Verify your GPUs over SSH</h3>
-      <div><p>Create the restricted, non-root checker login, register your assigned GPU UUIDs and confirm a passing result. The inference connection remains outbound. <a href="https://github.com/kitani-inc/kitani-subnet/blob/main/docs/HARDWARE.md">Follow the hardware check instructions</a>.</p></div></li>
-    <li><h3>Check your miner</h3>
-      <div><p>Connect a wallet or enter your hotkey under <a href="#account">Your miner</a> to see whether it's registered, online, admitted, which checks passed, and your last weight.</p></div></li>
-    <li><h3>Become a ZDR provider</h3>
-      <div><p>Sign the operator agreement and <a href="#zdr">verify your coldkey once</a>. After approval, choose which of its registered hotkeys may serve ZDR requests.</p></div></li>
-  </ol>
+  <p class="lede mt-7">SN132 miners serve real Kitani customers and are paid in alpha. In one minute: <b>how you get paid</b>, <b>whether there is a paid position for your GPU</b>, and <b>what to do next</b>.</p>
+  <div class="mt-9 flex flex-wrap items-center gap-x-7 gap-y-4"><a class="btn btn-primary btn-lg" href="#account">Check my hotkey</a><a class="arrow-link" href="#zdr">ZDR approval →</a></div>
+  <p class="mt-6 text-sm text-muted">v2 goes live <b class="text-ink">Fri Dec 11, 12:00 PM EST</b>. Assignments are published by Thu Dec 10, 11:48 AM EST.</p>
+
+  <h2 class="mg-h2" id="pay">How you get paid</h2>
+  <div data-mg="pay"></div>
+
+  <h2 class="mg-h2" id="rent">Should I rent a GPU?</h2>
+  <div data-mg="rent"></div>
+
+  <h2 class="mg-h2" id="dates">Timeline</h2>
+  <div class="mg-launchline" data-mg="timeline"></div>
+
+  <h2 class="mg-h2" id="setup">Setup in 5 steps</h2>
+  <div data-mg="setup"></div>
+
+  <h2 class="mg-h2" id="faq">Miner FAQ</h2>
+  <div data-mg="faq"></div>
 </section>
 
 <!-- ACCOUNT -->
 <section class="view" id="v-account">
+  <h1 class="display">Where do I stand?</h1>
+  <p class="lede mt-6 max-w-[60ch]">Paste a hotkey for a ✅/❌ checklist: SSH check, version, liveness, KYC, qualification, latency, rank and projected v2 earnings, each with the exact fix.</p>
+  <div class="mt-8 mb-16" data-mg="stand"></div>
   <div class="grid items-start gap-x-20 gap-y-10 lg:grid-cols-[minmax(0,1fr)_minmax(0,440px)]">
     <div>
       <p class="text-[13px] text-muted">Bittensor · Subnet 132</p>
-      <h1 class="display mt-4">Your miner</h1>
+      <h2 class="display mt-4">Your miner</h2>
       <p class="lede mt-6 max-w-[36ch]">Check your miner’s performance or sign in with your coldkey to manage ZDR for your hotkeys.</p>
       <a class="arrow-link mt-7" href="https://subnet.kitani.ai/leaderboard" target="_blank" rel="noopener">Network leaderboard <span aria-hidden="true">↗</span></a>
     </div>
@@ -233,7 +217,7 @@ kitani-miner --tier open --wallet miner --hotkey default \
   </div>
   <div class="mt-20 grid gap-x-16 gap-y-6 border-t border-line pt-12 md:grid-cols-[minmax(0,.7fr)_minmax(0,1.3fr)]">
     <h2 class="text-2xl font-medium tracking-tight">How you're scored</h2>
-    <div><p>The epoch budget is 75% for eligible capacity and 25% for funded usage. Usage rewards are also capped at 70% of eligible funded spend. The previous capacity formula applies until a published assignment meets the coverage requirements for all five models.</p>
+    <div><p>From Fri Dec 11, 12:00 PM EST (v2): miners get 41% of SN132 emissions. 75% of that pays paid-roster positions (a Qwen position is 1 unit, a GLM 5.3 Flash position is 4 units), scaled by the concurrency you serve. 25% pays traffic: up to 70% of customer revenue for requests you serve. Leftover goes to roster miners; only penalties burn. <a href="#start">See the diagram and a worked example</a>.</p>
       <a href="https://github.com/kitani-inc/kitani-subnet/blob/main/docs/PAID-CAPACITY.md">Read the selection and payout rules</a></div>
   </div>
   <div class="mt-12 grid gap-x-16 gap-y-4 border-t border-line pt-12 md:grid-cols-[minmax(0,.7fr)_minmax(0,1.3fr)]">
@@ -260,32 +244,12 @@ kitani-miner --tier open --wallet miner --hotkey default \
   const store = { get(k) { try { return JSON.parse(sessionStorage.getItem(k)); } catch { return null; } },
                   set(k, v) { try { sessionStorage.setItem(k, JSON.stringify(v)); } catch {} } };
 
-  async function showRoster() {
-    if (!$('v-start').classList.contains('on')) return;
-    try {
-      const response = await fetch('/api/roster', {signal: AbortSignal.timeout(8000)});
-      if (!response.ok) throw Error('roster unavailable');
-      const data = await response.json();
-      const rows = data.models.map(row => {
-        const item = document.createElement('li');
-        item.textContent = row.model + ' · ' + row.primary + ' primary and ' + row.reserve + ' reserve unfilled';
-        return item;
-      });
-      $('roster-openings').replaceChildren(...rows);
-      $('roster-state').textContent = data.label + (data.active ? '. Paid roster active.' : '. Previous payout formula still applies.');
-    } catch {
-      $('roster-openings').replaceChildren();
-      $('roster-state').textContent = 'Live counts unavailable. Use the roster link below to check again.';
-    }
-  }
-  setInterval(showRoster, 60000);
   // Views
   function show() {
     const v = (location.hash.slice(1).split('?')[0]) || 'start';
     document.querySelectorAll('section.view').forEach(s => s.classList.toggle('on', s.id === 'v-' + v));
     if (!document.querySelector('section.view.on')) $('v-start').classList.add('on');
     const current = document.querySelector('section.view.on').id.slice(2);
-    if (current === 'start') void showRoster();
     const q = new URLSearchParams(location.hash.split('?')[1] || '');
     if (v === 'account' && q.has('hotkey')) {
       selectLookupMode('hotkey');
@@ -336,6 +300,7 @@ kitani-miner --tier open --wallet miner --hotkey default \
     const revision = ++lookupRevision;
     const hk = $('acct-hotkey').value.trim(); $('acct-err').textContent = '';
     if (!hk) return;
+    window.KitaniMinerGuide?.check(hk);
     try {
       const a = await api('/api/account?hotkey=' + encodeURIComponent(hk));
       if (revision !== lookupRevision) return;
@@ -355,7 +320,7 @@ kitani-miner --tier open --wallet miner --hotkey default \
           ${stat('Weight, last epoch' + (a.epoch?.last_closed ? ' (' + a.epoch.last_closed + ')' : ''), m ? (m.last_weight * 100).toFixed(1) + '%' : '–')}
           ${stat('Uptime, last epoch', m && m.last_uptime !== null ? Math.round(m.last_uptime * 100) + '%' : '–')}
         </dl>`;
-      html += `<p class="notice mt-5"><a href="https://subnet.kitani.ai/?hotkey=${encodeURIComponent(a.hotkey)}#roster">See this hotkey's paid roster assignment and qualification progress →</a></p>`;
+      html += `<p class="notice mt-5"><a href="#account?hotkey=${encodeURIComponent(a.hotkey)}" onclick="scrollTo(0,0)">See this hotkey's checklist, qualification and rank (top of page) ↑</a></p>`;
       if (m && m.models.length) html += `<div class="mt-5 flex flex-wrap items-center gap-2 text-[13px] text-muted"><span class="mr-1">Admitted models</span>${m.models.map(x => `<span class="badge">${esc(x)}</span>`).join('')}<span>· tier ${esc(m.tier)}${m.online_since ? ' · online since ' + ago(m.online_since) : ''}</span></div>`;
       if (m && m.last_gated) html += `<div class="notice err mt-5">Last epoch this hotkey was <b>zeroed</b>: check its hardware status, liveness and verification results for that epoch.</div>`;
       if (a.registered === false) html += `<div class="notice err mt-5">This hotkey isn't registered on netuid 132. Register it first (<a href="#start">Get started</a>, step 2).</div>`;
@@ -753,6 +718,10 @@ kitani-miner --tier open --wallet miner --hotkey default \
   show();
 })();
 </script>
+<script src="/miner-guide.js?v=3"></script>
+<script>KitaniMinerGuide.mount({api:{leaderboard:'/api/subnet/leaderboard',capacity:'/api/subnet/capacity',
+  lookup:hk=>'/api/subnet/capacity?hotkey='+encodeURIComponent(hk),hardware:hk=>'/api/subnet/hardware/'+encodeURIComponent(hk),
+  economics:'/api/subnet/economics',account:hk=>'/api/account?hotkey='+encodeURIComponent(hk)}});</script>
 <script type="module" src="/portal-ui.js"></script>
 </body>
 </html>
