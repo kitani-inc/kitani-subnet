@@ -27,9 +27,16 @@
 <!-- GET STARTED -->
 <section class="view" id="v-start">
   <h1 class="display">Serve the Kitani API<br>from your GPU.</h1>
-  <p class="lede mt-7">Kitani's customer traffic is served by miners on Bittensor subnet 132. You run a model with vLLM and the Kitani miner connects it to our gateway. You can earn emissions for paid requests. Uptime and capacity rewards also require a verified coldkey and a signed ZDR Operator Agreement. The miner only dials out, so you never open a port.</p>
-  <div class="mt-9 flex flex-wrap items-center gap-x-7 gap-y-4"><a class="btn btn-primary btn-lg" href="#account">Find my miner</a><a class="arrow-link" href="#docs">Provider docs <span aria-hidden="true">→</span></a></div>
-  <div class="notice mt-14 max-w-[820px]"><b>Most traffic is zero data retention (ZDR).</b> Open-tier miners can earn rewards for the paid requests they serve. To qualify for uptime rewards, <a href="#zdr">verify your identity and sign the ZDR Operator Agreement</a>.</div>
+  <p class="lede mt-7">Run a model with vLLM to serve Kitani customers. Before renting hardware or registering a hotkey, check the paid capacity roster for the model you want to serve.</p>
+  <div class="notice mt-9 max-w-[820px]">
+    <h2 class="text-2xl font-medium tracking-tight">Unfilled capacity positions</h2>
+    <p id="roster-state" role="status">Checking the live roster…</p>
+    <ul id="roster-openings"></ul>
+    <p>Assignments last 24 hours and are published at least 24 hours ahead. A preview can change. When the roster activates, only selected primary and reserve miners can earn capacity rewards. Other eligible miners can still earn on funded overflow traffic.</p>
+    <a class="arrow-link" href="https://subnet.kitani.ai/#roster">Check my hotkey and term dates →</a>
+  </div>
+  <div class="mt-9 flex flex-wrap items-center gap-x-7 gap-y-4"><a class="btn btn-primary btn-lg" href="#account">Find my miner</a><a class="arrow-link" href="#docs">Provider docs →</a></div>
+  <div class="notice mt-14 max-w-[820px]">Paid roster eligibility requires a verified coldkey, a signed operator agreement, a passing SSH hardware check and qualifying service. <a href="#zdr">Verify your coldkey and sign the agreement</a>. Existing manual approval still qualifies if the agreement is on file.</div>
   <ol class="steps mt-14">
     <li><h3>Check your hardware</h3>
       <div><p>An NVIDIA Blackwell GPU for the NVFP4 models: RTX 5090, RTX PRO 6000 (any edition), B200 and similar. Python 3.12+, Linux, outbound internet.</p></div></li>
@@ -38,18 +45,21 @@
 btcli wallet new_coldkey --wallet.name miner
 btcli wallet new_hotkey  --wallet.name miner --wallet.hotkey default
 btcli subnet register --netuid 132 --wallet.name miner --wallet.hotkey default</pre>
-      <p class="text-sm">One hotkey per miner process. Each extra GPU or model needs its own hotkey.</p></div></li>
+      <p class="text-sm">One hotkey per miner process. A hotkey may claim multiple GPUs for one position. A GPU can earn capacity for only one hotkey.</p></div></li>
     <li><h3>Serve the model with vLLM, using our config exactly</h3>
       <div><pre>pip install vllm==0.27.1 "transformers==5.15.0"
 curl -LO https://raw.githubusercontent.com/kitani-inc/kitani-subnet-miner/main/configs/qwen3.8-27b-uncensored.yaml
 vllm serve --config qwen3.8-27b-uncensored.yaml</pre>
-      <p class="text-sm">Use one GPU per vLLM process, keep request logging off, and don't change the model, revision, <code>hf-overrides</code> or chat-template settings. GLM and other models: see the <a href="https://github.com/kitani-inc/kitani-subnet-miner#3-serve-a-model-with-vllm" target="_blank" rel="noopener">model table</a>.</p></div></li>
+      <p class="text-sm">Use the specified GPU configuration, keep request logging off, and don't change the model, revision, <code>hf-overrides</code> or chat-template settings. GLM and other models: see the <a href="https://github.com/kitani-inc/kitani-subnet-miner#3-serve-a-model-with-vllm" target="_blank" rel="noopener">model table</a>.</p></div></li>
     <li><h3>Install and run the miner</h3>
-      <div><pre>pip install "kitani-miner @ git+https://github.com/kitani-inc/kitani-subnet-miner"
+      <div><pre>pip install "kitani-miner @ git+https://github.com/kitani-inc/kitani-subnet-miner.git@558344fdb795e79a45c423cbb154136063177302"
+kitani-miner-roster
 kitani-miner --tier open --wallet miner --hotkey default \
   --upstream http://127.0.0.1:8000 \
   --model qwen/qwen3.8-27b-uncensored=16</pre>
       <p class="text-sm">Within a minute the log shows <code>admitted</code>. If it says <code>deny</code>, check <a href="#account">your miner</a> for the reason.</p></div></li>
+    <li><h3>Verify your GPUs over SSH</h3>
+      <div><p>Create the restricted, non-root checker login, register your assigned GPU UUIDs and confirm a passing result. The inference connection remains outbound. <a href="https://github.com/kitani-inc/kitani-subnet/blob/main/docs/HARDWARE.md">Follow the hardware check instructions</a>.</p></div></li>
     <li><h3>Check your miner</h3>
       <div><p>Connect a wallet or enter your hotkey under <a href="#account">Your miner</a> to see whether it's registered, online, admitted, which checks passed, and your last weight.</p></div></li>
     <li><h3>Become a ZDR provider</h3>
@@ -227,10 +237,9 @@ kitani-miner --tier open --wallet miner --hotkey default \
   </div>
   <div class="mt-20 grid gap-x-16 gap-y-6 border-t border-line pt-12 md:grid-cols-[minmax(0,.7fr)_minmax(0,1.3fr)]">
     <h2 class="text-2xl font-medium tracking-tight">How you're scored</h2>
-    <div>
-      <p class="text-muted">Paid usage rewards are based on the requests you serve. Uptime and measured capacity count toward capacity rewards only for a verified coldkey with a signed ZDR Operator Agreement. Existing manual approval still qualifies if the agreement is on file. Your dashboard shows your verification and agreement status.</p>
-      <a class="link mt-4 inline-block" href="#account">Check your coldkey</a>
-    </div>
+    <div><p>The epoch budget is 75% for eligible capacity and 25% for funded usage. Usage rewards are also capped at 70% of eligible funded spend. The previous capacity formula applies until a published assignment meets the coverage requirements for all five models.</p>
+      <p class="mt-1.5 text-muted">Uptime and capacity rewards require a verified coldkey and a signed ZDR Operator Agreement. <a class="link" href="#account">Check your coldkey</a>.</p>
+      <a href="https://github.com/kitani-inc/kitani-subnet/blob/main/docs/PAID-CAPACITY.md">Read the selection and payout rules</a></div>
   </div>
   <div class="mt-12 grid gap-x-16 gap-y-4 border-t border-line pt-12 md:grid-cols-[minmax(0,.7fr)_minmax(0,1.3fr)]">
     <h2 class="text-2xl font-medium tracking-tight">Contact</h2>
@@ -256,12 +265,32 @@ kitani-miner --tier open --wallet miner --hotkey default \
   // Earlier portal versions cached a legacy document upload token here.
   try { sessionStorage.removeItem('kp_apply'); } catch {}
 
+  async function showRoster() {
+    if (!$('v-start').classList.contains('on')) return;
+    try {
+      const response = await fetch('/api/roster', {signal: AbortSignal.timeout(8000)});
+      if (!response.ok) throw Error('roster unavailable');
+      const data = await response.json();
+      const rows = data.models.map(row => {
+        const item = document.createElement('li');
+        item.textContent = row.model + ' · ' + row.primary + ' primary and ' + row.reserve + ' reserve unfilled';
+        return item;
+      });
+      $('roster-openings').replaceChildren(...rows);
+      $('roster-state').textContent = data.label + (data.active ? '. Paid roster active.' : '. Previous payout formula still applies.');
+    } catch {
+      $('roster-openings').replaceChildren();
+      $('roster-state').textContent = 'Live counts unavailable. Use the roster link below to check again.';
+    }
+  }
+  setInterval(showRoster, 60000);
   // Views
   function show() {
     const v = (location.hash.slice(1).split('?')[0]) || 'start';
     document.querySelectorAll('section.view').forEach(s => s.classList.toggle('on', s.id === 'v-' + v));
     if (!document.querySelector('section.view.on')) $('v-start').classList.add('on');
     const current = document.querySelector('section.view.on').id.slice(2);
+    if (current === 'start') void showRoster();
     const q = new URLSearchParams(location.hash.split('?')[1] || '');
     if (v === 'account' && q.has('hotkey')) {
       selectLookupMode('hotkey');
@@ -331,8 +360,9 @@ kitani-miner --tier open --wallet miner --hotkey default \
           ${stat('Weight, last epoch' + (a.epoch?.last_closed ? ' (' + a.epoch.last_closed + ')' : ''), m ? (m.last_weight * 100).toFixed(1) + '%' : '–')}
           ${stat('Uptime, last epoch', m && m.last_uptime !== null ? Math.round(m.last_uptime * 100) + '%' : '–')}
         </dl>`;
+      html += `<p class="notice mt-5"><a href="https://subnet.kitani.ai/?hotkey=${encodeURIComponent(a.hotkey)}#roster">See this hotkey's paid roster assignment and qualification progress →</a></p>`;
       if (m && m.models.length) html += `<div class="mt-5 flex flex-wrap items-center gap-2 text-[13px] text-muted"><span class="mr-1">Admitted models</span>${m.models.map(x => `<span class="badge">${esc(x)}</span>`).join('')}<span>· tier ${esc(m.tier)}${m.online_since ? ' · online since ' + ago(m.online_since) : ''}</span></div>`;
-      if (m && m.last_gated) html += `<div class="notice err mt-5">Last epoch this hotkey was <b>zeroed</b>: a re-check, spot check or logprobs check failed during it. See the checks below.</div>`;
+      if (m && m.last_gated) html += `<div class="notice err mt-5">Last epoch this hotkey was <b>zeroed</b>: check its hardware status, liveness and verification results for that epoch.</div>`;
       if (a.registered === false) html += `<div class="notice err mt-5">This hotkey isn't registered on netuid 132. Register it first (<a href="#start">Get started</a>, step 2).</div>`;
       if (!a.zdr.approved) html += `<div class="notice mt-5">ZDR routing is off for this hotkey. Its owner can <a href="#account?manage=1">sign in with their coldkey</a> to manage it.</div>`;
       html += `<h3 class="mt-12 text-lg font-medium tracking-tight">Model checks, last 24 hours</h3>

@@ -1,3 +1,4 @@
+import type { PaidRosters } from './paid-roster';
 import { MINIMUM_REWARD_VERSION, OUTDATED_FACTOR } from './version-weights';
 import { RECOMMENDED_MINER_VERSION } from './identity';
 import type {ZdrPolicy} from './zdr';
@@ -22,6 +23,7 @@ const MAX_OUTPUT = 32_768;
 const DEFAULT_OUTPUT = 4_096;
 
 export interface AppDeps {
+  paidRosters?: PaidRosters;
   supportToken?: string;
   supportWindow?: { since: string; zdrPicks: number; overflow:boolean; pairs:Map<string,{eligible:number;picked:number;served:number}> };
   zdrPolicy?: ZdrPolicy;
@@ -443,6 +445,8 @@ export function serve(deps: AppDeps, port: number) {
           return (await hardwareRoutes(request, url, { ...deps.hardware, allow: () => !deps.limits || deps.limits.handshakes.take(ip) }))!;
         }
         if (url.pathname === '/v1/subnet/epochs/latest' && request.method === 'GET') return Response.json(await deps.epochs.latest());
+        if (url.pathname === '/v1/subnet/leaderboard' && request.method === 'GET' && url.searchParams.get('view') === 'capacity')
+          return Response.json((url.searchParams.has('hotkey')?deps.paidRosters?.lookup((url.searchParams.get('hotkey')??'').slice(0,64)):deps.paidRosters?.view()) ?? {policy:'off'}, {headers:{'cache-control':'no-store'}});
         if (url.pathname === '/v1/subnet/leaderboard' && request.method === 'GET' && url.searchParams.get('view') === 'demand') {
           const now = Date.now();
           if (!demandCache || now >= demandCache.until) {

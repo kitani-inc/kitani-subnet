@@ -73,8 +73,7 @@ compared position, up to the first divergence.
 Epoch = `360 × 12 s` wall clock. **gate = 0** if, in the epoch, the hotkey failed attestation, model
 verification, a confirmed spot check, a known-answer task, or never passed liveness.
 
-`score = gate × (0.30 × uptime_share + 0.65 × served_usd_share + 0.05 × verification_share)`, normalised. In `served_usd`, no single customer API key counts for more than 25% of the epoch's paid USD; a larger customer is scaled down across the miners it used.
-No qualifying miner → all weight to the owner hotkey.
+Current budgets are 75% eligible capacity and 25% funded usage. Actual awards are bounded by measured capacity, eligible spend and integrity checks. The daily assignment rule only applies to an epoch with a published roster that satisfies readiness. See the [capacity and usage policy](PAID-CAPACITY.md) and the signed result for the epoch in question.
 
 `GET /v1/subnet/epochs/latest` →
 `{"epoch":N,"payload":"<JSON string>","signature":"<ed25519 hex over payload bytes>","public_key":"…"}`,

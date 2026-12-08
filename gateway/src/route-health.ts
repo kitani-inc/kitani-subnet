@@ -1,10 +1,33 @@
 /** Recent settled dispatch attempts by miner/model. Only timestamps and outcomes are retained. */
 export class RouteHealth {
+  private hours = new Map<string,{hour:number;attempts:number;failed:number;timed:number;totalMs:number}[]>();
+  qualification(key:string) {
+    const currentHour=Math.floor(this.now()/3_600_000);
+    let attempts=0, failed=0, timed=0, totalMs=0;
+    for(const bucket of this.hours.get(key)??[]) {
+      if(bucket.hour<=currentHour-24)continue;
+      attempts+=bucket.attempts; failed+=bucket.failed; timed+=bucket.timed; totalMs+=bucket.totalMs;
+    }
+    return {service_ms:timed>=5?totalMs/timed:null,deprioritized:attempts>=20&&failed/attempts>.01};
+  }
   private pairs = new Map<string, {at: number; timeout: boolean; error: boolean; tps?: number; serviceMs?: number}[]>();
   constructor(private now = Date.now) {}
 
   record(key: string, timeout: boolean, error = false, tps?: number, ttft?: number) {
     const now = this.now();
+    const hour=Math.floor(now/3_600_000), hours=this.hours.get(key)??[];
+    let bucket=hours[hours.length-1];
+    if(!bucket||bucket.hour!==hour){
+      bucket={hour,attempts:0,failed:0,timed:0,totalMs:0};hours.push(bucket);
+      while(hours[0].hour<=hour-24)hours.shift();
+    }
+    bucket.attempts++;
+    if(error||timeout)bucket.failed++;
+    if(!error&&!timeout&&tps&&tps>0&&ttft!==undefined&&Number.isFinite(ttft)){
+      bucket.timed++;bucket.totalMs+=ttft+32000/tps;
+    }
+    this.hours.delete(key);this.hours.set(key,hours);
+    if(this.hours.size>4096)this.hours.delete(this.hours.keys().next().value!);
     const samples = this.pairs.get(key) ?? [];
     samples.push({at: now, timeout, error, tps, serviceMs: tps && ttft !== undefined ? ttft + 32000 / tps : undefined});
     if (samples.length > 32) samples.shift();
