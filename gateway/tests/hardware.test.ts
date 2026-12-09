@@ -70,6 +70,16 @@ test('a matching, idle, unshared GPU that multiplies correctly at class speed pa
   expect(v.gpus[0]!.tflops).toBeGreaterThan(6);
 });
 
+test('both RTX PRO 5000 Blackwell editions get a known class; a wrong memory size is still refused', () => {
+  for (const [name, gib] of [['NVIDIA RTX PRO 5000 Blackwell', 47.8], ['NVIDIA RTX PRO 5000 72GB Blackwell', 71.6]] as const) {
+    const v = judge(report(NONCE, [gpu(UUID1, '0000:01:00.0', { name, total: gib * GiB, used: 40 * GiB, processes: [{ pid: 100, used: 40 * GiB }] })]));
+    expect(v).toMatchObject({ ok: true, failures: [], warnings: [] });       // no unknown_class
+    expect(v.gpus[0]!.class).toBe('rtxpro5000');
+  }
+  const wrong = judge(report(NONCE, [gpu(UUID1, '0000:01:00.0', { name: 'NVIDIA RTX PRO 5000 Blackwell', total: 32 * GiB, used: 20 * GiB, processes: [{ pid: 100, used: 20 * GiB }] })]));
+  expect(wrong.failures).toContain('memory_mismatch');
+});
+
 test('each faked or shared GPU is refused with its reason', () => {
   const cases: [any, Partial<Parameters<typeof evaluate>[1]>, string][] = [
     [report('00'.repeat(32)), {}, 'bad_report'],

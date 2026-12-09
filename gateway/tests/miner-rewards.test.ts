@@ -1,3 +1,4 @@
+import { hardwareKey } from '../src/load-test';
 import { capacityIdentitySamples } from '../src/reward-identity';
 import { countVersionSamples } from '../src/version-weights';
 import {planRoster,ROSTER_TARGETS} from '../src/paid-roster';
@@ -5,6 +6,8 @@ import { afterAll, beforeAll, expect, test } from 'bun:test';
 import { allocateRewards, minerPoolQuote, rewardMode, rewardSettlement, storeCapacityWindow } from '../src/miner-rewards';
 import { Epochs } from '../src/scoring';
 import { initializeTestDatabase, testDatabase } from './db';
+import { planRosterV2, sizeTargets } from '../src/emissions-v2';
+import { PaidRostersV2, personMap, rosterCandidatesV2, sameClassSince, classKey } from '../src/roster-v2';
 
 test('capacity is independent of spend, split hotkeys cannot double the same measured rate, and unearned usage burns', () => {
   const calc = (parts: number[], cash: bigint) =>
@@ -510,4 +513,194 @@ test('matched serving capacity earns rollover without native GPU samples; readin
     expect(Math.abs(gain('b')-2*gain('a'))).toBeLessThanOrEqual(3);
     expect(gain('standby')).toBe(0);
   }
+});
+
+test('v2 settlement: self-traffic earns $0, one customer counts at most 25%, pending credit vests or forfeits, leftover goes to the roster', async () => {
+  const epoch = 990001, ms = 4320000, QWEN = 'qwen/qwen4-35b-a3b';
+  const A = '5' + 'c'.repeat(47), B = '5' + 'd'.repeat(47);
+  const targets = sizeTargets([], undefined, epoch, ms).map(t => t.model === QWEN && t.tier === 'open' ? {...t, primary: 2, reserve: 0} : {...t, primary: 0, reserve: 0});
+  const cand = (hotkey: string, owner: string) => ({hotkey, owner, model: QWEN, gpus: ['gpu-' + hotkey], zdr: false, observedSlots: 4, provenSlots: 4, ceilingUnits: 1, requests: 200, success: 1,
+    p95Seconds: 10, uptime7d: 1, sshPassRate: 1, gpuWorkRate: 1, ttftP95Ms: 1000, ttftMedianMs: 500, latencyBasis: 'us' as const});
+  const plan = planRosterV2(epoch, targets, [cand('m1', A), cand('m2', B)], {now: epoch * ms - 2 * 86400000});
+  await sql`INSERT INTO subnet_paid_rosters(epoch,published_at,plan) VALUES(${epoch},${new Date(epoch * ms - 86400000)},${JSON.stringify(plan)}::text::jsonb)`;
+  // Both members proved 4 concurrent streams (1 unit) in a load test before the epoch.
+  for (const h of ['m1', 'm2']) await sql`INSERT INTO subnet_load_tests(hotkey,model,tested_at,conclusive,proven,units,ceiling_units,advertised,hardware,output_check,levels,group_hotkeys)
+    VALUES(${h},${QWEN},${new Date(epoch * ms - 3600000)},true,4,1,1,4,'hw','pass','[]'::jsonb,'[]'::jsonb)`;
+  for (const n of [epoch, epoch + 1]) await sql`INSERT INTO subnet_reward_quotes VALUES(${n},100000000,${new Date(n * ms - 1000)},100,20)`;
+  // m2 was offline in the previous signed epoch, so its credit this epoch is pending.
+  await sql`INSERT INTO subnet_epochs(epoch,payload,signature) VALUES(${epoch - 1},${JSON.stringify({stats: {m1: {uptime: 1, gated: false}}})},'x')`;
+  const checks = [['m1', A], ['m2', B], ['t1', '5' + 'e'.repeat(47)], ['t2', '5' + 'f'.repeat(47)], ['t3', '5' + 'g'.repeat(47)]]
+    .map(([hotkey, owner]) => ({hotkey, kind: 'liveness', ok: true, detail: 'miner_version=0.2.5;readiness_v1=' + owner + ',100'}));
+  const stats = Object.fromEntries(checks.map(c => [c.hotkey, {uptime: 1, gated: false}]));
+  // A whale ($40 on t1), three $10 customers on t2, and t3's own traffic ($50, linked wallet).
+  const jobs: [string, string, string, number][] = [['v2-whale', 't1', 'whale', 40], ['v2-s1', 't2', 's1', 10], ['v2-s2', 't2', 's2', 10], ['v2-s3', 't2', 's3', 10], ['v2-self', 't3', 'selfie', 50]];
+  for (const [job, hotkey, user, usd] of jobs) {
+    await sql`INSERT INTO api_keys VALUES(${'key-' + job},${user}) ON CONFLICT DO NOTHING`;
+    await sql`INSERT INTO jobs(id,api_key_id,status,charged_cost_usd) VALUES(${job},${'key-' + job},'completed',${usd})`;
+    await sql`INSERT INTO subnet_served(job_id,hotkey,model,epoch,usd) VALUES(${job},${hotkey},${QWEN},${epoch},0)`;
+    await sql`INSERT INTO subnet_funding_events(job_id,delta,funded_at,occurred_at) VALUES(${job},${usd * 1e6},${new Date(epoch * ms + 1000)},${new Date(epoch * ms + 1000)})`;
+  }
+  const settle = (n: number, st: typeof stats) => rewardSettlement(sql, n, ms, 'burn', st, true, countVersionSamples(checks), {from: epoch - 5, checks},
+    ['v2-self'], undefined, undefined, undefined, undefined, epoch);
+  const r = await settle(epoch, stats);
+  const w = (h: string) => Math.round((r.weights.find(x => x.hotkey === h)?.weight ?? 0) * 100000000);
+  expect(w('t3')).toBe(0);                                   // self-traffic earns nothing
+  // Customer cap: the whale counts as $10 (25% of $40 counted). Due 7 + 21 = 28 > 25 budget: scaled down.
+  expect(w('t1')).toBe(6250000);
+  expect(w('t2')).toBe(18750000);
+  expect(w('m2')).toBe(0);                                   // pending, not paid, not burned
+  expect(w('m1')).toBe(75000000);                            // own 37.5 + leftover (m2's pending and nothing else unused)
+  expect(r.summary).toMatchObject({allocation_basis: 'emissions_v2', capacity_pending_micro_usd: 37500000, capacity_vested_micro_usd: 37500000,
+    leftover_to_roster_micro_usd: 37500000, leftover_recipients: 1, burn_micro_usd: 0, customer_cap: 10000000, paid_roster_epoch: epoch});
+  expect([...await sql`SELECT hotkey,pending_micro_usd::int p FROM subnet_capacity_vesting WHERE epoch=${epoch}`]).toEqual([{hotkey: 'm2', p: 37500000}]);
+  const [t1] = await sql`SELECT gross_cash::int g,usage_value::int u FROM subnet_reward_accounts WHERE epoch=${epoch} AND hotkey='t1'`;
+  expect(t1).toEqual({g: 40000000, u: 6250000});             // refunds are priced at the fraction actually credited
+  // Next epoch, no new assignment: the published one carries forward. m2 has an outage and loses only its pending credit.
+  await sql`INSERT INTO subnet_epochs(epoch,payload,signature) VALUES(${epoch},${JSON.stringify({scoring: 'capacity_v3', stats})},'x')`;
+  const next = await settle(epoch + 1, {...stats, m2: {uptime: .5, gated: false}});
+  expect(next.summary).toMatchObject({paid_roster_epoch: epoch, capacity_forfeited_micro_usd: 37500000, burn_micro_usd: 0});
+  // No traffic this epoch: m1's credit, the unfilled traffic budget and m2's unpaid (pending) credit all reach m1.
+  expect(Math.round((next.weights.find(x => x.hotkey === 'm1')?.weight ?? 0) * 1e8)).toBe(100000000);
+  const [row] = await sql`SELECT forfeited_micro_usd::int f,pending_micro_usd::int p FROM subnet_capacity_vesting WHERE epoch=${epoch + 1} AND hotkey='m2'`;
+  expect(row).toEqual({f: 37500000, p: 18750000});           // this epoch's half-uptime credit starts a new pending balance
+  await sql`DELETE FROM subnet_epochs WHERE epoch IN (${epoch - 1},${epoch})`;
+  await sql`DELETE FROM subnet_paid_rosters WHERE epoch=${epoch}`;
+});
+
+test('v2 roster service: tiers from real evidence, US latency bar, publication 24 hours ahead, per-miner preview', async () => {
+  const ms = 4320000, now = Date.now(), from = Math.floor(now / ms) + 21, QWEN = 'qwen/qwen4-35b-a3b';
+  const hk = (c: string) => '5' + c.repeat(47);
+  const A = hk('h'), B = hk('i'), C = hk('j'), keyA = hk('k'), keyB = hk('m'), keyC = hk('n');
+  await sql.unsafe(`ALTER TABLE jobs ADD COLUMN IF NOT EXISTS created_at text, ADD COLUMN IF NOT EXISTS claimed_at text, ADD COLUMN IF NOT EXISTS completed_at text;
+    CREATE TABLE IF NOT EXISTS provider_sumsub_enrollments(coldkey text, environment text, status text, applicant_id text);
+    CREATE OR REPLACE FUNCTION public.kitani_coldkey_blocked(text) RETURNS boolean LANGUAGE sql AS 'SELECT false';`);
+  // A is Sumsub-verified with a signed v3 agreement (ZDR eligible); B and C have no KYC (open only).
+  await sql`INSERT INTO subnet_zdr_coldkeys(coldkey,status,verification_method,verification_source,verified_at) VALUES(${A},'verified','sumsub','sumsub:production',${new Date(now - 86400000)})`;
+  await sql`INSERT INTO provider_sumsub_enrollments VALUES(${A},'production','approved','applicant-1'),(${C},'production','approved','applicant-1')`;
+  const text = 'agreement';
+  await sql`INSERT INTO provider_applications(id,hotkey,status,legal_name,entity,registration_number,address,email,hosting_provider,models,signer_name,signer_title,
+    agreement_version,agreement_text,agreement_sha256,signed_at,signed_ip,hotkey_message,coldkey,coldkey_message,coldkey_signature)
+    VALUES(gen_random_uuid(),${keyA},'approved','A','individual','','x','a@example.com','x','qwen','A','owner','v3',${text},encode(sha256(convert_to(${text},'UTF8')),'hex'),
+    ${new Date(now - 86400000)},'127.0.0.1','m',${A},'m','sig')`;
+  let job = 0;
+  for (const [hotkey, owner, gpu, ttft] of [[keyA, A, 'a', 900], [keyB, B, 'b', 1200], [keyC, C, 'c', 9000]] as const) {
+    const uuid = 'GPU-' + gpu.repeat(8) + '-0000-0000-0000-000000000000';
+    await sql`INSERT INTO subnet_hardware_hosts(hotkey,host,port,login,signed_at,signature,registered_at) VALUES(${hotkey},'h',22,'kitani',${new Date(now - 3 * 86400000)},'s',${new Date(now - 3 * 86400000)})`;
+    await sql`INSERT INTO subnet_hardware_results(hotkey,mode,ok,gpus,trigger,checked_at) VALUES(${hotkey},'active',true,${JSON.stringify([{uuid, class: 'rtx5090'}])}::text::jsonb,'schedule',${new Date(now - 3600000)})`;
+    // A passing gateway load test on this hardware: 4 concurrent streams, one unit (RTX 5090 ceiling).
+    await sql`INSERT INTO subnet_load_tests(hotkey,model,tested_at,conclusive,proven,units,ceiling_units,advertised,hardware,output_check,levels,group_hotkeys)
+      VALUES(${hotkey},${QWEN},${new Date(now - 7200000)},true,4,1,1,4,${hardwareKey(new Date(now - 3 * 86400000), [uuid])},'pass','[]'::jsonb,'[]'::jsonb)`;
+    await sql`INSERT INTO subnet_gpu_claims(uuid,hotkey,last_seen) VALUES(${uuid},${hotkey},${new Date(now)})`;
+    await sql`INSERT INTO subnet_checks(hotkey,epoch,kind,ok,detail,created_at) SELECT ${hotkey},1,'liveness',true,${'miner_version=0.2.5;readiness_v1=' + owner + ',100'},
+      ${new Date(now)}::timestamptz - make_interval(secs => g*300) FROM generate_series(0,1999) g`;
+    await sql`INSERT INTO api_keys VALUES(${'k-' + hotkey},${'buyer-' + hotkey}) ON CONFLICT DO NOTHING`;
+    for (let i = 0; i < 120; i++, job++) {
+      const id = 'r-' + job, start = now - 2 * 86400000 + i * 60000;
+      await sql`INSERT INTO jobs(id,api_key_id,status,charged_cost_usd,created_at,completed_at) VALUES(${id},${'k-' + hotkey},'completed',1,
+        ${new Date(start).toISOString()},${new Date(start + 90000).toISOString()})`;
+      await sql`INSERT INTO subnet_served(job_id,hotkey,model,epoch,usd,zdr,region,normalized_ttft_ms,created_at)
+        VALUES(${id},${hotkey},${QWEN},1,0,${hotkey === keyA},'US',${ttft},${new Date(start)})`;
+      await sql`INSERT INTO subnet_funding_events(job_id,delta,funded_at,occurred_at) VALUES(${id},1000000,${new Date(start)},${new Date(start)})`;
+    }
+  }
+  await sql`INSERT INTO subnet_reward_quotes VALUES(${Math.floor(now / ms) + 1},100000000,${new Date(now)},100,20) ON CONFLICT DO NOTHING`;
+  const live = [[keyA, A], [keyB, B], [keyC, C]].map(([hotkey, owner]) => ({hotkey, owner, models: [QWEN]}));
+  const r = new PaidRostersV2(sql, from, ms, () => live, {livenessSeconds: 300, barMs: 6000}, () => now);
+  r.persons = () => personMap(sql);
+  await r.refresh();
+  const published = await sql`SELECT epoch FROM subnet_paid_rosters WHERE plan->>'policy'='demand-roster-v2' AND epoch>=${from - 100} AND epoch<${from + 100} ORDER BY epoch`;
+  expect(published.map((x: any) => Number(x.epoch))).toEqual(Array.from({length: 20}, (_, i) => from + i));
+  const view = r.view() as any;
+  expect(view.preview_frozen).toBe(true);
+  expect(view.publish_by).toBe(new Date(from * ms - 86400000).toISOString());
+  const members = view.preview.members.filter((m: any) => m.model === QWEN);
+  expect(members.find((m: any) => m.hotkey === keyA).tier).toBe('zdr');
+  expect(members.find((m: any) => m.hotkey === keyB).tier).toBe('open');
+  expect(members.some((m: any) => m.hotkey === keyC)).toBe(false);   // over the US p95 latency bar
+  const demand = view.demand_7d.find((d: any) => d.model === QWEN && d.tier === 'zdr');
+  expect(demand.peak).toBeGreaterThanOrEqual(1);
+  const a = r.lookup(keyA).evidence[0] as any;
+  expect(a).toMatchObject({qualified: true, assigned: {tier: 'zdr', role: 'primary'}, normalized_ttft_ms: {basis: 'us', p95: 900}});
+  expect(a.uptime_7d).toBeCloseTo(2000 / 2016, 3);
+  expect(a.tiers.map((t: any) => t.tier)).toEqual(['zdr', 'open']);
+  expect(a.projected_v2.capacity_usd_day).toBeGreaterThan(0);
+  const c = r.lookup(keyC).evidence[0] as any;
+  expect(c.qualified).toBe(false);
+  expect(c.qualification).toContain('above the 6000 ms bar');
+  expect(r.lookup(keyB).status).toContain('Eligible for open positions');
+  expect((r.brief(keyB) as any).assigned.tier).toBe('open');
+  // Miner-pages interface: the v2 object, per-tier model rows and pool economics.
+  expect(r.lookup(keyA).v2).toMatchObject({tier: 'zdr', kyc: 'verified', agreement: true, ssh_history_days: 0, vesting: {hours: 0, of: 72},
+    position: {model: QWEN, role: 'primary', units: expect.any(Number), slots: expect.any(Number)}, rank: {model: QWEN, rank: 1, positions: 2}, challenge: null});
+  expect(r.lookup(keyB).v2).toMatchObject({tier: 'open', kyc: 'none', agreement: false});
+  // Load-test evidence is public: proven concurrency, units, class ceiling and the last test time.
+  expect((r.lookup(keyA).v2 as any).load_test).toMatchObject({model: QWEN, proven_concurrency: 4, units: 1, ceiling_units: 1, last_test_at: expect.any(String)});
+  expect((r.lookup(keyA).evidence[0] as any).load_test.proven_concurrency).toBe(4);
+  expect(r.lookup(keyC).v2).toMatchObject({kyc: 'verified', agreement: false, rank: null, position: null});
+  expect(r.lookup(keyA).v2!.projected_usd_per_day!.capacity).toBeGreaterThan(0);
+  expect(view.models.find((m: any) => m.model === QWEN).tiers).toEqual({zdr: {positions: 2, filled: 1}, open: {positions: 2, filled: 1}});
+  expect(r.economics()).toMatchObject({tao_usd: 100, miner_tao_per_day: 20, miner_pool_usd_per_day: 2000, alpha_usd: null,
+    capacity_units: view.preview.totalUnits, usd_per_unit_day: Math.round(1500 / view.preview.totalUnits * 100) / 100});
+  const start = view.activation as string;
+  expect([view.earliest_start, r.economics()!.earliest_start, r.lookup(keyA).earliest_start]).toEqual([start, start, start]);
+  expect(typeof r.economics()!.usage_revenue_usd_24h).toBe("number"); // other tests in this file fund jobs in the last 24 h
+  // Persons: A and C share one Sumsub applicant.
+  const persons = await personMap(sql);
+  expect(persons.get(A)).toBe(persons.get(C));
+  expect(JSON.stringify(view)).not.toContain(A);                       // no coldkeys or GPU ids in the public view
+  expect(JSON.stringify(view)).not.toContain('GPU-');
+  await sql`DELETE FROM subnet_paid_rosters WHERE plan->>'policy'='demand-roster-v2'`;
+});
+
+test('v2 evidence carry-over: same GPU class keeps pre-move requests once the new load test matches the old level', () => {
+  expect(classKey([{class: 'rtx5090'}, {class: 'h100'}])).toBe('h100,rtx5090');
+  expect(classKey([{class: 'rtx5090'}, {}])).toBeNull();                 // an unknown class never carries evidence
+  const r = (at: number, classes: string | null) => ({at, classes});
+  expect(sameClassSince([r(1, 'h100'), r(2, 'rtx5090'), r(3, 'rtx5090')], 'rtx5090')).toBe(2);
+  expect(sameClassSince([r(1, 'rtx5090'), r(2, 'h100')], 'rtx5090')).toBeUndefined();   // the hardware just before the move differed
+  expect(sameClassSince([], 'rtx5090')).toBeUndefined();
+});
+
+test('v2 evidence carry-over from the database: same class, new test at or above the old level, fresh SSH', async () => {
+  const now = Date.now(), H = 3600000, D = 24 * H, QWEN = 'qwen/qwen4-35b-a3b';
+  await sql.unsafe(`ALTER TABLE jobs ADD COLUMN IF NOT EXISTS created_at text, ADD COLUMN IF NOT EXISTS claimed_at text, ADD COLUMN IF NOT EXISTS completed_at text;`);
+  const hk = (c: string) => '5' + c.repeat(47);
+  const oldReg = new Date(now - 5 * D), newReg = new Date(now - D);
+  // [hotkey, class before the move, class after, proven on the new hardware (null: not yet tested)]
+  const cases = [[hk('p'), 'rtx5090', 'rtx5090', 4], [hk('q'), 'rtx5090', 'rtx5090', 2], [hk('r'), 'rtxpro6000', 'rtx5090', 4], [hk('s'), 'rtx5090', 'rtx5090', null]] as const;
+  let job = 0;
+  for (const [n, [hotkey, before, after, proven]] of cases.entries()) {
+    const gpu = (tag: string) => `GPU-${tag}${String(n).repeat(7)}-0000-0000-0000-000000000000`;
+    const oldGpu = gpu('a'), newGpu = gpu('b');
+    await sql`INSERT INTO subnet_hardware_hosts(hotkey,host,port,login,signed_at,signature,registered_at) VALUES(${hotkey},'h',22,'kitani',${newReg},'s',${newReg})`;
+    for (const at of [now - 4 * D, now - 3 * D, now - 2 * D]) await sql`INSERT INTO subnet_hardware_results(hotkey,mode,ok,gpus,trigger,checked_at)
+      VALUES(${hotkey},'active',true,${JSON.stringify([{uuid: oldGpu, class: before}])}::text::jsonb,'schedule',${new Date(at)})`;
+    await sql`INSERT INTO subnet_hardware_results(hotkey,mode,ok,gpus,trigger,checked_at) VALUES(${hotkey},'active',true,${JSON.stringify([{uuid: newGpu, class: after}])}::text::jsonb,'changed',${new Date(now - H)})`;
+    await sql`INSERT INTO subnet_gpu_claims(uuid,hotkey,last_seen) VALUES(${newGpu},${hotkey},${new Date(now)})`;
+    // Proven 4 before the move; the new hardware's test (if any) is what decides.
+    await sql`INSERT INTO subnet_load_tests(hotkey,model,tested_at,conclusive,proven,units,ceiling_units,advertised,hardware,output_check,levels,group_hotkeys)
+      VALUES(${hotkey},${QWEN},${new Date(now - 3 * D)},true,4,1,1,4,${hardwareKey(oldReg, [oldGpu])},'pass','[]'::jsonb,'[]'::jsonb)`;
+    if (proven !== null) await sql`INSERT INTO subnet_load_tests(hotkey,model,tested_at,conclusive,proven,units,ceiling_units,advertised,hardware,output_check,levels,group_hotkeys)
+      VALUES(${hotkey},${QWEN},${new Date(now - 2 * H)},true,${proven},${proven / 4},1,4,${hardwareKey(newReg, [newGpu])},'pass','[]'::jsonb,'[]'::jsonb)`;
+    await sql`INSERT INTO subnet_checks(hotkey,epoch,kind,ok,detail,created_at) VALUES(${hotkey},1,'liveness',true,'miner_version=0.2.5',${new Date(now - 60000)})`;
+    await sql`INSERT INTO api_keys VALUES(${'kc-' + hotkey},${'buyer-c-' + hotkey}) ON CONFLICT DO NOTHING`;
+    // 30 customer requests before the move (day 3) and 5 after it.
+    for (const start of [...Array.from({length: 30}, (_, i) => now - 3 * D + i * 60000), ...Array.from({length: 5}, (_, i) => now - 12 * H + i * 60000)]) {
+      const id = 'carry-' + job++;
+      await sql`INSERT INTO jobs(id,api_key_id,status,charged_cost_usd,created_at,completed_at) VALUES(${id},${'kc-' + hotkey},'completed',1,${new Date(start).toISOString()},${new Date(start + 5000).toISOString()})`;
+      await sql`INSERT INTO subnet_served(job_id,hotkey,model,epoch,usd,zdr,region,normalized_ttft_ms,created_at) VALUES(${id},${hotkey},${QWEN},1,0,false,'US',800,${new Date(start)})`;
+      await sql`INSERT INTO subnet_funding_events(job_id,delta,funded_at,occurred_at) VALUES(${id},1000000,${new Date(start)},${new Date(start)})`;
+    }
+  }
+  const live = cases.map(([hotkey]) => ({hotkey, owner: hotkey.replace('5', '6'), models: [QWEN]}));
+  const out = await rosterCandidatesV2(sql, live, now, new Map(), {livenessSeconds: 300, wallets: []});
+  const by = new Map(out.map(c => [c.hotkey, c]));
+  // Same class, new test matches the old level: all 35 requests count, from the start of the same-class run.
+  expect(by.get(cases[0][0])).toMatchObject({requests: 35, evidenceCarried: true, evidenceSince: new Date(now - 4 * D).toISOString(), provenSlots: 4});
+  // Same class but the new test proved less (2 < 4): only post-move evidence.
+  expect(by.get(cases[1][0])).toMatchObject({requests: 5, evidenceCarried: false, evidenceSince: newReg.toISOString(), provenSlots: 2});
+  // A different class resets, whatever the new test proves.
+  expect(by.get(cases[2][0])).toMatchObject({requests: 5, evidenceCarried: false});
+  // No test on the new hardware yet: nothing carries over, and the old level does not count.
+  expect(by.get(cases[3][0])).toMatchObject({requests: 5, evidenceCarried: false, provenSlots: 0});
 });

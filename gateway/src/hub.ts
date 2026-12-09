@@ -1,4 +1,4 @@
-import { rosterPreference, type PaidRoster } from './paid-roster';
+import { rosterPreference, type RoutedMember } from './paid-roster';
 import { isBlockedMiner } from './miner-bans';
 import { PassivePair, type StreamTap } from './passive-pair';
 import { CAPACITY_PILOT_VERSION, type GpuWorkPilot } from './gpu-work-pilot';
@@ -44,7 +44,7 @@ export interface HubOptions {
   /** Accept miners without a TEE ('open' tier). Their traffic is only sent to customers who opt in. */
   openTier?: boolean;
   qualificationPick?: (model:string,healthy:[string,number][])=>string|undefined;
-  paidRoster?: () => PaidRoster | undefined;
+  paidRoster?: () => {members: readonly RoutedMember[]} | undefined;
   fairRouting?: () => {perModel:ReadonlyMap<string,ReadonlyMap<string,number>>} | undefined;
   /** Tests only: allow verifiers on the same IP as the miner they check (everything is localhost). */
   allowSameIpPeers?: boolean;
@@ -55,7 +55,8 @@ export interface HubOptions {
   /** Tests only: the random source for picking among miners. */
   random?: () => number;
   /** Store a reference for a GPU class (first come). Resolves false if one already exists. */
-  seedReference?: (model: string, hardware: string, hotkey: string, fp: Fingerprint) => Promise<boolean>;
+  /** Resolves to the stored name (true: as given), or false when not stored. */
+  seedReference?: (model: string, hardware: string, hotkey: string, fp: Fingerprint) => Promise<boolean | string>;
   now?: () => number;
 }
 
@@ -252,7 +253,10 @@ export class Hub {
       const name = gpu.slice(0, 40);
       const ref: Fingerprint = { model, max_tokens: fp.max_tokens, thresholds: seededThresholds(fp.thresholds), hardware: name,
         probes: fp.probes.map(p => ({ id: p.id, messages: p.messages, positions: observed.get(p.id)!.slice(0, fp.max_tokens) })) };
-      if (!awaitingFirstHost(fp) || !(await this.o.seedReference(model, name, s.hello!.hotkey, ref))) return score;
+      if (!awaitingFirstHost(fp)) return score;
+      const stored = await this.o.seedReference(model, name, s.hello!.hotkey, ref);
+      if (!stored) return score;
+      if (typeof stored === 'string') ref.hardware = stored;
       adoptPrimary(fp, ref);
       console.log(`first-host reference model=${model} hardware=${name} hotkey=${s.hello!.hotkey}`);
       return { ...scoreAny(fp, observed), observed };
@@ -269,7 +273,9 @@ export class Hub {
     const name = have ? `${gpu.slice(0, 35)}ref${have + 1}` : gpu;
     const ref: Fingerprint = { model, max_tokens: fp.max_tokens, thresholds: seededThresholds(fp.thresholds), hardware: name,
       probes: fp.probes.map(p => ({ id: p.id, messages: p.messages, positions: observed.get(p.id)! })) };
-    if (!(await this.o.seedReference(model, name, s.hello!.hotkey, ref))) return score;
+    const stored = await this.o.seedReference(model, name, s.hello!.hotkey, ref);
+    if (!stored) return score;
+    if (typeof stored === 'string') ref.hardware = stored;
     (fp.variants ??= []).push(ref);
     console.log(`reference seeded model=${model} hardware=${name} hotkey=${s.hello!.hotkey}`);
     return { ...scoreAny(fp, observed), observed };
@@ -449,7 +455,7 @@ export class Hub {
       }
     }
     const free = rosterPreference(healthy.length ? healthy : degraded,this.o.paidRoster?.(),model,
-      h=>[...(this.byHotkey.get(h)?.models.values()??[])].reduce((n,m)=>n+m.active,0),h=>this.sessionOwner(h));
+      h=>[...(this.byHotkey.get(h)?.models.values()??[])].reduce((n,m)=>n+m.active,0),h=>this.sessionOwner(h),!!allowed);
     if (!free.length && audit) {
       // The two reserved sessions may include the last free route for this customer's tier or ZDR policy.
       audit.abort('customer_needs_route');
@@ -758,12 +764,27 @@ export class Hub {
     return this.run(session, body, signal, undefined, true);
   }
 
-  private async *run(s: Session, body: Frame, signal?: AbortSignal, timing?: DispatchTiming, capacityProbe = false): AsyncGenerator<unknown> {
+  /** v2 load test (load-test.ts): a synthetic request on a held miner. Any tier, every advertised slot, never marked as a probe
+   *  to the miner, and never counted as ordinary or customer work. */
+  serveLoadTest(hotkey: string, body: Frame, signal: AbortSignal) {
+    const session = this.byHotkey.get(hotkey);
+    if (session?.state !== 'serving' || session.draining || !session.models.get(body.model)?.verified || signal.aborted) throw new Error('miner_unavailable');
+    return this.run(session, body, signal, undefined, 'load');
+  }
+
+  /** Serving miners for the load-test scheduler: address, coldkey, slots, and whether other gateway work is using them. */
+  loadTestView() {
+    return [...this.byHotkey.values()].filter(s => s.state === 'serving' && !s.draining && s.hello).map(s => ({
+      hotkey: s.hello!.hotkey, ip: s.ip, owner: s.owner, busy: !!s.essayAudit,
+      models: [...s.models].map(([id, m]) => ({id, max: m.max, active: m.active, holding: !!m.holding, verified: m.verified}))}));
+  }
+
+  private async *run(s: Session, body: Frame, signal?: AbortSignal, timing?: DispatchTiming, capacityProbe: boolean | 'load' = false): AsyncGenerator<unknown> {
     if (signal?.aborted) throw new Error('cancelled');
     if (s.draining) throw new Error('miner_draining');
     const slot = s.models.get(body.model);
     if (!slot) throw new Error('model_not_offered');
-    if (slot.active >= slot.max - (capacityProbe ? 1 : 0)) throw new Error('miner_busy');
+    if (slot.active >= slot.max - (capacityProbe === true ? 1 : 0)) throw new Error('miner_busy');
     // A customer already selected before the hold, or a scheduled integrity check, gets priority.
     if (!capacityProbe) s.essayAudit?.controller.abort('ordinary_work_started');
     let taps: {tap:StreamTap; signal:AbortSignal}[] | undefined;
@@ -798,7 +819,7 @@ export class Hub {
     };
     let dispatched = false;
     try {
-      const mark = capacityProbe && s.hello?.serving_probe_v1 ? {capacity_probe:true} : {};
+      const mark = capacityProbe === true && s.hello?.serving_probe_v1 ? {capacity_probe:true} : {};
       s.socket.send(JSON.stringify({ type: 'serve', id, body, ...mark }));
       dispatched = true;
       while (true) {

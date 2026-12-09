@@ -182,6 +182,8 @@ test('RTX PRO 6000 editions are one GPU type', () => {
   expect(gpuType('rtxpro6000blackwellserveredition')).toBe('rtxpro6000');
   expect(gpuType('rtxpro6000blackwellmaxqworkstationeditio')).toBe('rtxpro6000');
   expect(gpuType('rtx5090')).toBe('rtx5090');
+  expect(gpuType('rtxpro5000blackwell')).toBe('rtxpro5000');   // both PRO 5000 editions share one reference
+  expect(gpuType('rtxpro5000')).toBe('rtxpro5000');
   expect(hasReference({ ...fp, variants: [{ ...fp, hardware: 'rtxpro6000blackwellserveredition' }] }, 'rtxpro6000blackwellworkstationedition')).toBe(true);
 });
 

@@ -1,0 +1,362 @@
+/**
+ * Gateway-run load tests for SN132 v2 capacity (docs/PAID-CAPACITY.md, "Proven concurrency").
+ *
+ * Credit follows concurrency the gateway itself has proven, never what a miner advertises:
+ *   units = min(ceiling(GPU classes), gpuUnits x proven / reference concurrency)
+ * The gateway sends N simultaneous synthetic requests, climbing a ladder up to the GPU-class ceiling.
+ * A level passes only if every request completes, p95 TTFT is within the v2 bar, the 10th-percentile
+ * stream decodes at or above the model's floor, and (for the test as a whole) sampled outputs agree
+ * with an independent referee. Proven concurrency is the highest level passed.
+ *
+ * Synthetic requests are not customer jobs: they create no job, no revenue, and no traffic credit.
+ */
+import { randomBytes, randomInt } from 'node:crypto';
+import type { SQL } from 'bun';
+import { MODEL_SPECS, V2 } from './emissions-v2';
+import { agreement, chunkPositions, DEFAULT_THRESHOLDS, minerRequest, positionsFromChunks, seededThresholds, type Position } from './verify';
+
+/**
+ * Per-GPU unit ceilings by verified (SSH) GPU class. One unit is one reference Qwen position (4 concurrent
+ * streams), so a class ceiling of 2 lets a hotkey prove up to 8 concurrent Qwen streams per GPU. The numbers
+ * follow decode throughput (memory bandwidth) and KV-cache room relative to an RTX 5090 = 1, rounded down:
+ * PRO 6000 has the 5090's bandwidth but 3x the memory (2), H100 ~1.9x bandwidth (2), H200 ~2.7x (3),
+ * B200/B300 ~4.5x (4). RTX PRO 5000 Blackwell (48 or 72 GB, ~1.3 TB/s, below the 5090's ~1.8) is 1. They are ceilings only: the load test decides the credited level, and an unknown
+ * class has no ceiling (0). Override with KITANI_LOAD_TEST_CEILINGS=class:units,...
+ */
+export const CLASS_UNITS: Readonly<Record<string, number>> = {
+  b300: 4, b200: 4, h200: 3, gh200: 3, h100: 2, rtxpro6000: 2, rtxpro5000: 1, a100: 1, rtx5090: 1,
+  rtx6000ada: 1, l40s: 1, a6000: 0.5, rtx4090: 0.5, rtx3090: 0.5, l4: 0.25, a10: 0.25,
+};
+/** Minimum decode tokens/s of the 10th-percentile stream at a level. Override with KITANI_LOAD_TEST_FLOORS=model:tps,... */
+export const DECODE_FLOORS: Readonly<Record<string, number>> = {
+  'qwen/qwen4-35b-a3b': 20, 'qwen/qwen4-35b-a3b-uncensored': 20, 'qwen/qwen4-35b-a3b-abliterated': 20,
+  'qwen/qwen3.8-27b-uncensored': 12, 'z-ai/glm-5.3-flash-uncensored': 12,
+};
+export const LOAD = {
+  /** Each stream asks for this many tokens; at least `minTokens` must arrive. */
+  maxTokens: 96, minTokens: 24,
+  levelTimeoutMs: 60_000,
+  /** Re-test at a random time 12 to 24 hours after the last conclusive test, so at least daily. */
+  retestMinMs: 12 * 3_600_000, retestMaxMs: 24 * 3_600_000,
+  inconclusiveRetryMs: 30 * 60_000,
+  /** A busy miner is skipped; after it has been due this long, the gateway drains it (no new routing, waits for in-flight) to test. */
+  drainAfterMs: 6 * 3_600_000, drainWaitMs: 90_000,
+  /** Planning uses a test this fresh as is. An older one (up to `maxAgeMs`) counts only up to customer-observed concurrency. */
+  freshMs: 72 * 3_600_000, maxAgeMs: 7 * 86_400_000,
+  /** At most this many test groups at once, and this many synthetic streams in flight gateway-wide. */
+  maxGroups: 2, maxStreams: 128, maxGroupSize: 8,
+  /** Highest concurrency ever tested for one hotkey and model. */
+  maxLevel: 64,
+} as const;
+
+const unitStep = (x: number) => Math.floor(x * 8 + 1e-9) / 8;
+const specOf = (model: string) => MODEL_SPECS.find(s => s.model === model);
+
+export function parseTable(value: string | undefined, base: Readonly<Record<string, number>>, label: string) {
+  const out: Record<string, number> = {...base};
+  for (const item of (value ?? '').split(',').map(s => s.trim()).filter(Boolean)) {
+    const at = item.lastIndexOf(':'), key = item.slice(0, at), n = Number(item.slice(at + 1));
+    if (at <= 0 || !(Number.isFinite(n) && n >= 0 && n <= 64)) throw Error(`Invalid ${label} entry: ${item}`);
+    out[key] = n;
+  }
+  return out;
+}
+
+/** The unit ceiling of a set of SSH-verified GPU classes: the per-class ceilings added together. Unknown classes add 0. */
+export function ceilingUnits(classes: readonly (string | null | undefined)[], table: Readonly<Record<string, number>> = CLASS_UNITS) {
+  return unitStep(classes.reduce((n, c) => n + (c ? table[c] ?? 0 : 0), 0));
+}
+/** Concurrency that would earn the ceiling for this model, and no more than LOAD.maxLevel. */
+export function ceilingConcurrency(model: string, ceiling: number) {
+  const s = specOf(model);
+  return s ? Math.min(LOAD.maxLevel, Math.floor(ceiling * s.slots / s.gpuUnits + 1e-9)) : 0;
+}
+/** Credited units for a proven concurrency: gpuUnits x proven / reference concurrency, at most the ceiling, in 1/8 unit steps. */
+export function provenUnits(model: string, proven: number, ceiling: number) {
+  const s = specOf(model);
+  if (!s || !(proven > 0) || !(ceiling > 0)) return 0;
+  return unitStep(Math.min(ceiling, s.gpuUnits * proven / s.slots));
+}
+/** Ascending concurrency levels to test, ending exactly at min(ceiling concurrency, advertised slots). */
+export function ladder(model: string, ceiling: number, advertised: number) {
+  const top = Math.min(ceilingConcurrency(model, ceiling), Math.max(0, Math.floor(advertised)));
+  if (top < 1) return [];
+  const steps = [1, 2, 4, 6, 8, 12, 16, 24, 32, 48, 64].filter(n => n < top);
+  return [...steps, top];
+}
+
+export type StreamResult = {ok: boolean; ttftMs: number; tokens: number; decodeTps: number; reason?: string};
+const quantile = (xs: number[], q: number) => {
+  const s = [...xs].sort((a, b) => a - b);
+  return s.length ? s[Math.min(s.length - 1, Math.max(0, Math.ceil(q * s.length) - 1))] : NaN;
+};
+export type LevelResult = {level: number; pass: boolean; reason?: string; completed: number; p95_ttft_ms: number | null; p10_decode_tps: number | null};
+/** One level: all N streams complete, p95 TTFT within the bar, and the 10th-percentile stream at or above the decode floor. */
+export function evaluateLevel(level: number, streams: readonly StreamResult[], barMs: number, floorTps: number): LevelResult {
+  const done = streams.filter(s => s.ok);
+  const ttft = done.map(s => s.ttftMs), tps = done.map(s => s.decodeTps);
+  const base = {level, completed: done.length, p95_ttft_ms: ttft.length ? Math.round(quantile(ttft, .95)) : null,
+    p10_decode_tps: tps.length ? Math.round(quantile(tps, .10) * 10) / 10 : null};
+  if (streams.length !== level || done.length !== level) return {...base, pass: false, reason: streams.find(s => !s.ok)?.reason ?? 'incomplete'};
+  if (!(base.p95_ttft_ms! <= barMs)) return {...base, pass: false, reason: 'ttft_above_bar'};
+  if (!(quantile(tps, .10) >= floorTps)) return {...base, pass: false, reason: 'decode_below_floor'};
+  return {...base, pass: true};
+}
+
+/** Highest passed level below every failure: a failure under the group's combined load (`contended`) lowers an earlier pass. */
+export function provenLevel(levels: readonly LevelResult[]) {
+  const failed = Math.min(Infinity, ...levels.filter(l => !l.pass).map(l => l.level));
+  return Math.max(0, ...levels.filter(l => l.pass && l.level < failed).map(l => l.level));
+}
+
+// ---------- Stored results ----------
+
+export type Proven = {hotkey: string; model: string; proven: number; units: number; ceiling: number; testedAt: number; hardware: string; reason: string | null};
+/** Latest conclusive test per hotkey and model before `at` (and no older than LOAD.maxAgeMs). Settlement and planning both read this. */
+export async function provenAt(sql: SQL, at: number): Promise<Map<string, Proven>> {
+  const rows = await sql`SELECT DISTINCT ON (hotkey,model) hotkey,model,proven,units::float8 units,ceiling_units::float8 ceiling,tested_at,hardware,reason
+    FROM subnet_load_tests WHERE conclusive AND tested_at<${new Date(at)} AND tested_at>=${new Date(at - LOAD.maxAgeMs)}
+    ORDER BY hotkey,model,tested_at DESC`;
+  return new Map(rows.map((r: any) => [`${r.hotkey}|${r.model}`, {hotkey: r.hotkey, model: r.model, proven: Number(r.proven), units: Number(r.units),
+    ceiling: Number(r.ceiling), testedAt: new Date(r.tested_at).getTime(), hardware: r.hardware, reason: r.reason}]));
+}
+export const hardwareKey = (registeredAt: string | number | Date | null | undefined, uuids: readonly string[]) =>
+  `${registeredAt ? new Date(registeredAt).toISOString() : '-'}|${[...uuids].sort().join(',')}`;
+
+// ---------- Scheduler ----------
+
+export type LoadTestMiner = {hotkey: string; ip?: string; owner?: string; models: {id: string; max: number; active: number; holding: boolean; verified: boolean}[];
+  busy: boolean};
+export interface LoadTestHub {
+  loadTestView(): LoadTestMiner[];
+  holdForCheck(hotkey: string, waitMs: number): Promise<{idle: boolean; release(): void}>;
+  serveLoadTest(hotkey: string, body: Record<string, unknown>, signal: AbortSignal): AsyncIterable<unknown>;
+  capacityObservation(hotkey: string): {uninterrupted(): boolean} | undefined;
+}
+/** Re-runs a synthetic request elsewhere (Kitani reference, attested miner, or an unrelated peer) and returns its chunks; null when no referee is available. */
+export type Referee = (model: string, body: Record<string, unknown>, exclude: ReadonlySet<string>) => Promise<unknown[] | null>;
+export type Hardware = {key: string; classes: (string | null)[]};
+
+type Target = {hotkey: string; model: string; advertised: number; ceiling: number; hardware: string};
+type Sample = {body: Record<string, unknown>; positions: Position[]; level: number};
+
+const TOPICS = ['a lighthouse keeper', 'a deep-sea survey', 'a mountain rail line', 'an orbital greenhouse', 'a desert observatory',
+  'a river delta town', 'a glacier research camp', 'a night market', 'a cargo airship', 'a coral reef census'];
+function syntheticBody(model: string) {
+  const tag = randomBytes(6).toString('hex');
+  return minerRequest({model, temperature: 0, messages: [{role: 'user', content:
+    `Write a detailed, original short story about ${TOPICS[randomInt(TOPICS.length)]} (reference ${tag}). Use at least 300 words and vivid detail.`}]},
+  LOAD.maxTokens);
+}
+
+async function runStream(hub: LoadTestHub, hotkey: string, body: Record<string, unknown>, signal: AbortSignal): Promise<StreamResult & {positions: Position[]}> {
+  const start = performance.now();
+  let first = -1, last = -1, tokens = 0, finished = false;
+  const positions: Position[] = [];
+  try {
+    for await (const frame of hub.serveLoadTest(hotkey, body, signal)) {
+      const got = chunkPositions(frame);
+      const c = (frame as {choices?: {delta?: Record<string, unknown>; finish_reason?: string}[]}).choices?.[0];
+      const d = c?.delta;
+      const text = [d?.reasoning_content, d?.reasoning, d?.content].some(p => typeof p === 'string' && p.length > 0);
+      if (got.length || text) {
+        last = performance.now() - start;
+        if (first < 0) first = last;
+      }
+      tokens += got.length;
+      if (positions.length < 16) positions.push(...got.slice(0, 16 - positions.length));
+      if (c?.finish_reason === 'stop' || c?.finish_reason === 'length') finished = true;
+    }
+  } catch (e) {
+    return {ok: false, ttftMs: Infinity, tokens, decodeTps: 0, positions, reason: signal.aborted ? 'aborted' : 'stream_error'};
+  }
+  if (!finished) return {ok: false, ttftMs: Infinity, tokens, decodeTps: 0, positions, reason: 'unfinished'};
+  if (tokens < LOAD.minTokens || !(last > first)) return {ok: false, ttftMs: first, tokens, decodeTps: 0, positions, reason: 'too_few_tokens'};
+  return {ok: true, ttftMs: first, tokens, decodeTps: (tokens - 1) / ((last - first) / 1000), positions};
+}
+
+export type LoadTestRecord = {hotkey: string; model: string; conclusive: boolean; proven: number; units: number; ceiling: number; advertised: number;
+  hardware: string; reason: string | null; levels: LevelResult[]; group: string[]; output_check: 'pass' | 'fail' | 'unavailable' | 'skipped'};
+
+export class LoadTester {
+  private running = new Set<string>();
+  private streams = 0;
+  private dueSince = new Map<string, number>();
+  private next = new Map<string, number>();
+  private latest = new Map<string, Proven>();
+  private timer?: ReturnType<typeof setInterval>;
+  barMs: number = V2.ttftBarMs;
+
+  constructor(private sql: SQL, private hub: LoadTestHub, private referee: Referee,
+    private hardware: (hotkey: string) => Promise<Hardware | undefined>,
+    private o: {ceilings?: Readonly<Record<string, number>>; floors?: Readonly<Record<string, number>>; now?: () => number;
+      log?: (e: Record<string, unknown>) => void; persons?: () => ReadonlyMap<string, string>} = {}) {}
+
+  private now() { return (this.o.now ?? Date.now)(); }
+  private log(e: Record<string, unknown>) { (this.o.log ?? (x => console.info(JSON.stringify(x))))(e); }
+
+  start(intervalMs = 60_000) {
+    void this.refresh().catch(e => this.log({event: 'load_test_error', error: String(e?.message ?? e)}));
+    this.timer = setInterval(() => void this.tick().catch(e => this.log({event: 'load_test_error', error: String(e?.message ?? e)})), intervalMs);
+    this.timer.unref?.();
+  }
+  stop() { if (this.timer) clearInterval(this.timer); }
+
+  async refresh() { this.latest = await provenAt(this.sql, this.now() + 1); }
+  /** Latest conclusive result per `hotkey|model`, for the public lookup. */
+  result(hotkey: string, model: string) { return this.latest.get(`${hotkey}|${model}`); }
+
+  /** Due when untested on the current hardware, or past its randomized re-test time. Inconclusive attempts retry after 30 minutes. */
+  due(hotkey: string, model: string, hardware: string) {
+    const k = `${hotkey}|${model}`, last = this.latest.get(k), now = this.now();
+    const at = this.next.get(k) ?? (last ? last.testedAt + LOAD.retestMinMs + randomInt(LOAD.retestMaxMs - LOAD.retestMinMs) : 0);
+    this.next.set(k, at);
+    return !last || last.hardware !== hardware || now >= at;
+  }
+
+  /** One scheduling pass: start at most LOAD.maxGroups groups, each of co-located hotkeys tested together. */
+  async tick() {
+    if (this.running.size >= LOAD.maxGroups) return;
+    await this.refresh();
+    const view = this.hub.loadTestView();
+    const due: Target[] = [];
+    for (const m of view) {
+      if (this.running.has(m.hotkey)) continue;
+      const hw = await this.hardware(m.hotkey);
+      if (!hw) continue;
+      const ceiling = ceilingUnits(hw.classes, this.o.ceilings);
+      for (const slot of m.models) {
+        if (!slot.verified || !specOf(slot.id) || !this.due(m.hotkey, slot.id, hw.key)) continue;
+        due.push({hotkey: m.hotkey, model: slot.id, advertised: slot.max, ceiling, hardware: hw.key});
+      }
+    }
+    if (!due.length) return;
+    const now = this.now();
+    for (const t of due) if (!this.dueSince.has(t.hotkey)) this.dueSince.set(t.hotkey, now);
+    // Oldest due first, random among equals: re-tests are unannounced.
+    due.sort((a, b) => this.dueSince.get(a.hotkey)! - this.dueSince.get(b.hotkey)! || randomInt(3) - 1);
+    const persons = this.o.persons?.() ?? new Map<string, string>();
+    const personOf = (m: LoadTestMiner | undefined) => m?.owner ? persons.get(m.owner) ?? m.owner : undefined;
+    for (const first of due) {
+      if (this.running.size >= LOAD.maxGroups) break;
+      if (this.running.has(first.hotkey)) continue;
+      const me = view.find(m => m.hotkey === first.hotkey);
+      // Hotkeys that share an address, a coldkey or a person are tested at the same time, so one GPU cannot answer for two.
+      const mates = view.filter(m => m.hotkey !== first.hotkey && !this.running.has(m.hotkey) &&
+        ((me?.ip && m.ip === me.ip) || (me?.owner && m.owner === me.owner) || (personOf(me) && personOf(m) === personOf(me))));
+      const group: Target[] = [first];
+      for (const m of mates) {
+        if (group.length >= LOAD.maxGroupSize) break;
+        const hw = await this.hardware(m.hotkey);
+        const slot = m.models.find(s => s.verified && s.id === first.model) ?? m.models.find(s => s.verified && specOf(s.id));
+        if (hw && slot) group.push({hotkey: m.hotkey, model: slot.id, advertised: slot.max, ceiling: ceilingUnits(hw.classes, this.o.ceilings), hardware: hw.key});
+      }
+      const members = group.map(t => view.find(m => m.hotkey === t.hotkey)!);
+      const busy = members.some(m => m.busy || m.models.some(s => s.active > 0 || s.holding));
+      const drain = busy && now - this.dueSince.get(first.hotkey)! >= LOAD.drainAfterMs;
+      if (busy && !drain) continue;
+      // Don't take the last free miner of a model away from customers, unless the test has been overdue for 6 hours
+      // (otherwise a model's only miner could never prove anything). The test then takes about a minute.
+      const models = new Set(group.map(t => t.model));
+      const inGroup = new Set(group.map(t => t.hotkey));
+      const overdue = now - this.dueSince.get(first.hotkey)! >= LOAD.drainAfterMs;
+      if (!overdue && [...models].some(model => !view.some(m => !inGroup.has(m.hotkey) && !this.running.has(m.hotkey) && !m.busy &&
+        m.models.some(s => s.id === model && s.verified && !s.holding && s.active < s.max)))) continue;
+      const needed = group.reduce((n, t) => n + Math.min(LOAD.maxLevel, ceilingConcurrency(t.model, t.ceiling), t.advertised), 0);
+      if (this.streams + needed > LOAD.maxStreams) continue;
+      group.forEach(t => this.running.add(t.hotkey));
+      void this.runGroup(group, drain).finally(() => group.forEach(t => this.running.delete(t.hotkey)));
+    }
+  }
+
+  /** Test a group in lockstep: every member climbs its own ladder at the same time. Results are stored per member. */
+  async runGroup(group: Target[], drain = false): Promise<LoadTestRecord[]> {
+    const holds = await Promise.all(group.map(t => this.hub.holdForCheck(t.hotkey, drain ? LOAD.drainWaitMs : 0)));
+    const keys = group.map(t => t.hotkey);
+    const records: LoadTestRecord[] = [];
+    try {
+      if (!holds.every(h => h.idle)) {
+        this.log({event: 'load_test_skipped', hotkeys: keys, reason: 'busy'});
+        for (const t of group) this.next.set(`${t.hotkey}|${t.model}`, this.now() + LOAD.inconclusiveRetryMs);
+        return records;
+      }
+      const guards = keys.map(k => this.hub.capacityObservation(k));
+      const ladders = group.map(t => ladder(t.model, t.ceiling, t.advertised));
+      const state = group.map(() => ({levels: [] as LevelResult[], stopped: false, samples: [] as Sample[]}));
+      let interrupted = false;
+      const reserved = ladders.reduce((n, l) => n + (l.at(-1) ?? 0), 0);
+      this.streams += reserved;
+      try {
+        for (let step = 0; step < Math.max(0, ...ladders.map(l => l.length)); step++) {
+          const live = group.map((_, i) => !state[i].stopped && step < ladders[i].length ? i : -1).filter(i => i >= 0);
+          if (!live.length) break;
+          // Members that already stopped keep their proven load running, so the others are tested under the group's combined load.
+          const background = group.map((_, i) => !live.includes(i) && provenLevel(state[i].levels) > 0 ? i : -1).filter(i => i >= 0);
+          const jobs = [...live, ...background].map(i => {
+            const level = live.includes(i) ? ladders[i][step] : provenLevel(state[i].levels);
+            return {i, level, bodies: Array.from({length: level}, () => syntheticBody(group[i].model))};
+          });
+          // Round-robin start order: when members share hardware, contention lands on all of them, not on whoever started last.
+          const order: {job: number; k: number}[] = [];
+          for (let k = 0; k < Math.max(...jobs.map(j => j.level)); k++) jobs.forEach((j, n) => { if (k < j.level) order.push({job: n, k}); });
+          const ctrl = new AbortController();
+          const timer = setTimeout(() => ctrl.abort(), LOAD.levelTimeoutMs);
+          const watch = setInterval(() => { if (guards.some(g => !g?.uninterrupted())) ctrl.abort(); }, 100);
+          let results: (StreamResult & {positions: Position[]})[];
+          try {
+            results = await Promise.all(order.map(o => runStream(this.hub, group[jobs[o.job].i].hotkey, jobs[o.job].bodies[o.k], ctrl.signal)));
+          } finally { clearTimeout(timer); clearInterval(watch); ctrl.abort(); }
+          // Customer work or a disconnect during the level is missing evidence, not a failure.
+          if (guards.some(g => !g?.uninterrupted())) { interrupted = true; break; }
+          jobs.forEach((j, n) => {
+            const streams = order.map((o, x) => o.job === n ? results[x] : undefined).filter(Boolean) as (StreamResult & {positions: Position[]})[];
+            const r = evaluateLevel(j.level, streams, this.barMs, (this.o.floors ?? DECODE_FLOORS)[group[j.i].model] ?? 12);
+            const st = state[j.i];
+            if (!live.includes(j.i)) { if (!r.pass) st.levels.push({...r, reason: 'contended'}); return; }
+            st.levels.push(r);
+            const ok = streams.map((x, k) => ({x, k})).filter(y => y.x.ok && y.x.positions.length >= 8);
+            if (ok.length) { const pick = ok[randomInt(ok.length)]; st.samples.push({body: j.bodies[pick.k], positions: pick.x.positions, level: j.level}); }
+            if (!r.pass) st.stopped = true;
+          });
+        }
+      } finally { this.streams -= reserved; }
+      const exclude = new Set(keys);
+      for (const [i, t] of group.entries()) {
+        const s = state[i];
+        let proven = provenLevel(s.levels);
+        let output: LoadTestRecord['output_check'] = 'skipped', reason: string | null = s.levels.find(l => !l.pass)?.reason ?? null;
+        let conclusive = !interrupted;
+        if (conclusive && proven > 0) {
+          // Two sampled outputs: one from the highest passed level, one at random. Both must agree with the referee.
+          const top = s.samples.filter(x => x.level === proven), rest = s.samples.filter(x => x.level <= proven);
+          const picks = [top[randomInt(Math.max(1, top.length))] ?? rest.at(-1), rest[randomInt(Math.max(1, rest.length))]].filter(Boolean) as Sample[];
+          output = 'pass';
+          for (const p of picks) {
+            const chunks = await this.referee(t.model, {...p.body, max_tokens: 12}, exclude).catch(() => null);
+            if (!chunks) { output = 'unavailable'; break; }
+            const m = agreement(positionsFromChunks(chunks), p.positions, seededThresholds(DEFAULT_THRESHOLDS));
+            if (!(m.pass && m.compared >= 8)) { output = 'fail'; break; }
+          }
+          if (output === 'unavailable') conclusive = false;
+          if (output === 'fail') { proven = 0; reason = 'output_mismatch'; }
+        }
+        if (!t.ceiling) reason = 'unknown_gpu_class';
+        else if (!ladders[i].length) reason = 'no_testable_level';
+        const units = provenUnits(t.model, proven, t.ceiling);
+        const rec: LoadTestRecord = {hotkey: t.hotkey, model: t.model, conclusive, proven, units, ceiling: t.ceiling, advertised: t.advertised,
+          hardware: t.hardware, reason: interrupted ? 'interrupted' : reason, levels: s.levels, group: keys, output_check: output};
+        records.push(rec);
+        await this.sql`INSERT INTO subnet_load_tests(hotkey,model,tested_at,conclusive,proven,units,ceiling_units,advertised,hardware,reason,output_check,levels,group_hotkeys)
+          VALUES(${t.hotkey},${t.model},${new Date(this.now())},${conclusive},${proven},${units},${t.ceiling},${t.advertised},${t.hardware},${rec.reason},${output},
+          ${JSON.stringify(s.levels)}::text::jsonb,${JSON.stringify(keys)}::text::jsonb)`;
+        const k = `${t.hotkey}|${t.model}`;
+        this.next.set(k, conclusive ? this.now() + LOAD.retestMinMs + randomInt(LOAD.retestMaxMs - LOAD.retestMinMs) : this.now() + LOAD.inconclusiveRetryMs);
+        if (conclusive) this.dueSince.delete(t.hotkey);
+        this.log({event: 'load_test', hotkey: t.hotkey, model: t.model, conclusive, proven, units, ceiling: t.ceiling, reason: rec.reason, output_check: output,
+          levels: s.levels.map(l => `${l.level}:${l.pass ? 'ok' : l.reason}`), group: keys.length});
+      }
+      await this.refresh();
+      return records;
+    } finally { holds.forEach(h => h.release()); }
+  }
+}

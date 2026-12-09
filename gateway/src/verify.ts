@@ -61,11 +61,11 @@ export function nearPrimary(fp: Fingerprint, observed: Map<string, Position[]>):
   const r = scoreFingerprint({ ...fp, thresholds: fp.seed_bounds ?? SEED_BOUNDS }, observed);
   return r.pass && fp.probes.every(p => (observed.get(p.id)?.length ?? 0) >= Math.min(p.positions.length, fp.max_tokens) / 2);
 }
-/** One GPU type per chip: the RTX PRO 6000 editions (Server, Workstation, Max-Q) share one reference. */
+/** One GPU type per chip: the RTX PRO 6000 editions (Server, Workstation, Max-Q) share one reference, as do the RTX PRO 5000 Blackwell editions (48 GB, 72 GB). */
 /** A second reference of a type is stored as e.g. `rtx5090ref2`. */
 export const gpuType = (hardware: string) => {
   const h = hardware.replace(/ref\d+$/, '');
-  return h.startsWith('rtxpro6000') ? 'rtxpro6000' : h;
+  return h.startsWith('rtxpro6000') ? 'rtxpro6000' : h.startsWith('rtxpro5000') ? 'rtxpro5000' : h;
 };
 /** References per GPU type: one machine's driver/CUDA build can differ enough from another's that a
  *  second honest reference of the same type is needed. */
