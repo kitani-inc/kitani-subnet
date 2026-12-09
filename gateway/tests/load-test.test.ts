@@ -12,6 +12,7 @@ const epoch = 460_000, ms = 4_320_000;
 test('GPU-class ceilings: 5090 = 1 unit, PRO 6000 = 2, B200/B300 = 4; unknown classes add nothing', () => {
   expect(ceilingUnits(['rtx5090'])).toBe(1);
   expect(ceilingUnits(['rtxpro6000'])).toBe(2);
+  expect(ceilingUnits(['rtxpro5000'])).toBe(1);
   expect(ceilingUnits(['b300'])).toBe(4);
   expect(ceilingUnits(['b200', 'b200'])).toBe(8);
   expect(ceilingUnits(['rtx5090', 'rtx5090', 'rtx5090', 'rtx5090'])).toBe(4);

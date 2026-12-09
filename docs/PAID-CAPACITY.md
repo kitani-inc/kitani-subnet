@@ -56,7 +56,7 @@ ceiling = Σ over the SSH-verified GPUs of the class ceiling below
 | B300, B200 | 4 | 16 | ~4.5× the 5090's memory bandwidth and far more KV room |
 | H200, GH200 | 3 | 12 | ~2.7× bandwidth |
 | H100, RTX PRO 6000 | 2 | 8 | ~1.9× bandwidth; the PRO 6000 has the 5090's bandwidth with 3× its memory |
-| RTX 5090, A100, RTX 6000 Ada, L40S | 1 | 4 | the reference card |
+| RTX 5090, RTX PRO 5000 Blackwell, A100, RTX 6000 Ada, L40S | 1 | 4 | the reference card; the PRO 5000 (48 or 72 GB) has ~1.3 TB/s, below the 5090's ~1.8 TB/s |
 | A6000, RTX 4090, RTX 3090 | 0.5 | 2 | |
 | L4, A10 | 0.25 | 1 | |
 | any other class | 0 | 0 | add it to the table first |

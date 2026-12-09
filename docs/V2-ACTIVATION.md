@@ -109,7 +109,7 @@ epoch uses the prior policy. Migration 108 is additive, so older code ignores it
 ## Tests
 
 On Bun 1.4.2 (1.4.5 breaks the DB tests), run `TEST_DATABASE_URL=postgres://…/kitani_subnet_test bun test`
-in `gateway/`. The result is 397 pass, 0 fail, and `tsc --noEmit` is clean. The new tests are in
+in `gateway/`. The result is 398 pass, 0 fail, and `tsc --noEmit` is clean. The new tests are in
 `tests/emissions-v2.test.ts` and `tests/load-test.test.ts` (ceilings, the ladder, level checks, a miner
 advertising 64 streams that proves 4, a cheaper model caught by the referee, two hotkeys sharing one GPU,
 inconclusive tests and the scheduler), plus two DB tests at the end of `tests/miner-rewards.test.ts`.

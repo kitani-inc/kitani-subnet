@@ -20,11 +20,11 @@ import { agreement, chunkPositions, DEFAULT_THRESHOLDS, minerRequest, positionsF
  * streams), so a class ceiling of 2 lets a hotkey prove up to 8 concurrent Qwen streams per GPU. The numbers
  * follow decode throughput (memory bandwidth) and KV-cache room relative to an RTX 5090 = 1, rounded down:
  * PRO 6000 has the 5090's bandwidth but 3x the memory (2), H100 ~1.9x bandwidth (2), H200 ~2.7x (3),
- * B200/B300 ~4.5x (4). They are ceilings only: the load test decides the credited level, and an unknown
+ * B200/B300 ~4.5x (4). RTX PRO 5000 Blackwell (48 or 72 GB, ~1.3 TB/s, below the 5090's ~1.8) is 1. They are ceilings only: the load test decides the credited level, and an unknown
  * class has no ceiling (0). Override with KITANI_LOAD_TEST_CEILINGS=class:units,...
  */
 export const CLASS_UNITS: Readonly<Record<string, number>> = {
-  b300: 4, b200: 4, h200: 3, gh200: 3, h100: 2, rtxpro6000: 2, a100: 1, rtx5090: 1,
+  b300: 4, b200: 4, h200: 3, gh200: 3, h100: 2, rtxpro6000: 2, rtxpro5000: 1, a100: 1, rtx5090: 1,
   rtx6000ada: 1, l40s: 1, a6000: 0.5, rtx4090: 0.5, rtx3090: 0.5, l4: 0.25, a10: 0.25,
 };
 /** Minimum decode tokens/s of the 10th-percentile stream at a level. Override with KITANI_LOAD_TEST_FLOORS=model:tps,... */

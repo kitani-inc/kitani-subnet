@@ -157,6 +157,8 @@ export const GPU_CLASSES: GpuClass[] = [
   { name: 'gh200', match: /\bgh200\b/, memoryGiB: [96, 144] },
   { name: 'a100', match: /\ba100\b/, memoryGiB: [40, 80] },
   { name: 'rtxpro6000', match: /rtx pro 6000/, memoryGiB: [96] },
+  // RTX PRO 5000 Blackwell: 48 GB and 72 GB editions ("NVIDIA RTX PRO 5000 Blackwell", "NVIDIA RTX PRO 5000 72GB Blackwell").
+  { name: 'rtxpro5000', match: /rtx pro 5000/, memoryGiB: [48, 72] },
   { name: 'rtx6000ada', match: /rtx 6000 ada/, memoryGiB: [48] },
   { name: 'l40s', match: /\bl40s?\b/, memoryGiB: [48] },
   { name: 'a6000', match: /\ba6000\b/, memoryGiB: [48] },
