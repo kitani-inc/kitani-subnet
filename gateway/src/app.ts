@@ -10,7 +10,7 @@ import { minerChoice, type MinerChoice } from './lib/chunk';
 import { encodeEvent, DONE } from './lib/sse';
 import { ApiError, publicError } from './lib/errors';
 import type { ContextLimits } from './context';
-import { ALL, OPEN, PRIVATE, type Hub, type Socket } from './hub';
+import { ALL, OPEN, PRIVATE, clientRejection, type Hub, type Socket } from './hub';
 import type { Epochs } from './scoring';
 import type { SpotChecker } from './spot';
 import { MIN_SPOT_POSITIONS, minerRequest, type Position } from './verify';
@@ -246,6 +246,12 @@ export async function chat(deps: AppDeps, request: Request, zdr=false): Promise<
   // The picked miner can fail before its first token: try up to two others.
   let hotkey: string | null = picked, iterator!: AsyncIterator<unknown>, head: unknown[] = [], served = false, tier = deps.hub.tierOf(picked) ?? 'private';
   const tried = new Set<string>();
+  // A miner that rejected the request as malformed (vLLM 400/413/422). It is retried on one other miner only: the same
+  // status there means the request is at fault, so the customer gets a 400 and neither miner is charged a failure.
+  // Otherwise (another miner serves it, or fails differently, or none is left) the rejection counts as a miner fault,
+  // so a miner cannot dodge work by answering 400.
+  let rejected: {hotkey: string; status: string} | undefined;
+  const charge = () => { if (rejected) deps.hub.dispatchFault(rejected.hotkey, body.model); rejected = undefined; };
   for (let attempt = 0; attempt < 3 && hotkey && !abort.signal.aborted; attempt++) {
     tried.add(hotkey); tier = deps.hub.tierOf(hotkey) ?? tier;
     try {
@@ -267,11 +273,20 @@ export async function chat(deps: AppDeps, request: Request, zdr=false): Promise<
       }
       served = true;
       break;
-    } catch {
+    } catch (error) {
+      const status = clientRejection(error);
+      if (status && rejected?.status === status) {
+        rejected = undefined;
+        deps.metrics?.inc('kitani_subnet_client_rejections_total', { status });
+        throw new ApiError(400, 'The model server rejected the request parameters.');
+      }
+      charge();
+      if (status) rejected = {hotkey, status};
       deps.metrics?.inc('kitani_subnet_miner_failures_total', { tier: deps.hub.tierOf(hotkey) ?? 'gone' });
       hotkey = await pick(tried);
     }
   }
+  charge();
   if (!served || !hotkey) throw unavailable('Subnet miners did not respond.');
   count(hotkey,'served');
   const minerHotkey = hotkey;

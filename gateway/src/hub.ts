@@ -94,6 +94,12 @@ interface Session {
  * Miner sessions. A miner dials in, answers a challenge with an sr25519-signed hello, proves
  * its TEE, then passes a token-spread test for each model before it gets any customer traffic.
  */
+/** The model server's HTTP status when a miner rejected a request as malformed (400, 413 or 422), else undefined. */
+export function clientRejection(error: unknown): string | undefined {
+  const m = /^miner_error:upstream_(400|413|422)$/.exec(error instanceof Error ? error.message : String(error ?? ''));
+  return m?.[1];
+}
+
 export class Hub {
   private challenges = new Challenges();
   private sessions = new Map<Socket, Session>();
@@ -745,6 +751,9 @@ export class Hub {
     return chunks;
   }
 
+  /** A request-shaped rejection that no other miner confirmed: count it as an ordinary dispatch failure. */
+  dispatchFault(hotkey: string, model: string) { this.routeHealth.record(hotkey + '|' + model, false, true); }
+
   /** Customer traffic: stream chunks from a specific miner. Throws if it fails before the first chunk. */
   serve(hotkey: string, body: Frame, signal?: AbortSignal, timing?: DispatchTiming) {
     const s = this.byHotkey.get(hotkey);
@@ -842,9 +851,13 @@ export class Hub {
       if (timing && dispatched && st.done && !signal?.aborted && !timing.draining()) {
         const timeout = st.error === 'miner_timeout' || st.error === 'stream_deadline';
         const error = st.error === 'miner_disconnected' || st.error?.startsWith('miner_error:') || st.error === 'bad_chunk' || st.error === 'stream_limit';
+        // A request-shaped rejection (400/413/422) may be the customer's fault. The caller decides, and records a miner
+        // fault through dispatchFault() unless another miner returns the same status for the same request.
+        if (clientRejection(st.error) && !finished) { /* judged by the caller */ } else {
         const tps = finished && firstAt && lastAt > firstAt && timing.delivered ? decodeRate(timing.delivered() - firstTokens, lastAt-firstAt) : undefined;
         const normalized = (firstAt-sent) / (1 + Math.max(0,timing.promptTokens-1000)/4000);
         this.routeHealth.record(st.hotkey + '|' + body.model, timeout, !!error, tps, normalized);
+        }
       }
       signal?.removeEventListener('abort', onAbort);
       clearTimeout(st.idle); clearTimeout(deadline);

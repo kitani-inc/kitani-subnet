@@ -1074,3 +1074,51 @@ test('public paid-capacity endpoint is uncached and exposes coverage without pri
     expect(text).not.toContain('private-owner');expect(text).not.toContain('private-gpu');
   } finally {deps.paidRosters=undefined;}
 });
+
+test('out-of-range sampling parameters are refused with a 400 before any miner sees them', async () => {
+  const {m} = await join_(honest);
+  const before = m.events.filter((f: any) => f.type === 'serve').length;
+  for (const bad of [{top_p: 0}, {top_p: 1.5}, {repetition_penalty: 0}, {repetition_penalty: -1}, {temperature: -0.1}, {presence_penalty: 3},
+    {frequency_penalty: -2.5}, {top_k: 1.5}, {top_k: -2}, {min_p: 2}, {top_p: 'high'}]) {
+    const r = await chat({...msg, ...bad});
+    expect(r.status).toBe(400);
+    expect((await r.json()).error.message).toContain(Object.keys(bad)[0]);
+  }
+  expect(m.events.filter((f: any) => f.type === 'serve').length).toBe(before);
+  expect(hub.supportState(m.hotkey)?.models[0].recent_dispatch).toMatchObject({attempts: 0, errors: 0});
+  // Valid edges and nulls still go through.
+  expect((await chat({...msg, top_p: 1, repetition_penalty: 1.1, temperature: 0, top_k: -1, min_p: 0, presence_penalty: -2, frequency_penalty: null})).status).toBe(200);
+});
+
+test('a 400 that a second miner confirms goes back to the customer and counts against no miner', async () => {
+  const a = await join_({...honest, rejectOnTraffic: 400}), b = await join_({...honest, rejectOnTraffic: 400}), c = await join_({...honest, rejectOnTraffic: 400});
+  const r = await chat(msg);
+  expect(r.status).toBe(400);
+  expect((await r.json()).error.message).toContain('rejected the request parameters');
+  const states = [a, b, c].map(x => hub.supportState(x.m.hotkey)?.models[0].recent_dispatch);
+  expect(states.reduce((n, s: any) => n + s.errors, 0)).toBe(0);
+  expect(states.reduce((n, s: any) => n + s.attempts, 0)).toBe(0);
+  // Retried on exactly one other miner, not all three.
+  const served = [a, b, c].map(x => x.m.events.filter((f: any) => f.type === 'serve' && f.body.messages.at(-1).content === 'hello there').length);
+  expect(served.reduce((n, k) => n + k, 0)).toBe(2);
+});
+
+test('a 400 that another miner serves counts as a dispatch failure for the miner that refused', async () => {
+  const bad = await join_({...honest, rejectOnTraffic: 400}), down = await join_({...honest, rejectOnTraffic: 500}), good = await join_(honest);
+  // Route the next request to this miner first; later picks are the hub's own.
+  const first = (hotkey: string) => { const spy = spyOn(hub, 'pick'); spy.mockImplementation((() => { spy.mockRestore(); return hotkey; }) as any); };
+  first(bad.m.hotkey);
+  expect((await chat(msg)).status).toBe(200);          // served by another miner
+  expect(hub.supportState(bad.m.hotkey)?.models[0].recent_dispatch).toMatchObject({attempts: 1, errors: 1});
+  // A real fault (5xx) is still counted as before.
+  first(down.m.hotkey);
+  expect((await chat(msg)).status).toBe(200);
+  expect(hub.supportState(down.m.hotkey)?.models[0].recent_dispatch).toMatchObject({attempts: 1, errors: 1});
+  expect(hub.supportState(good.m.hotkey)?.models[0].recent_dispatch).toMatchObject({errors: 0});
+});
+
+test('a lone miner returning 400 with no one to confirm it is charged the failure', async () => {
+  const {m} = await join_({...honest, rejectOnTraffic: 422});
+  expect((await chat(msg)).status).toBe(429);
+  expect(hub.supportState(m.hotkey)?.models[0].recent_dispatch).toMatchObject({attempts: 1, errors: 1});
+});
