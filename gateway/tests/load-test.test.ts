@@ -187,7 +187,7 @@ test('only legacy mismatch results are due for an immediate re-test on upgrade',
   const upgraded = tester(fleet, ['rtx5090']);
   await upgraded.refresh();
   expect(upgraded.due('a', QWEN, row.hardware)).toBe(true);
-  await sql`UPDATE subnet_load_tests SET levels='[{"level":1,"comparison_version":3}]'::jsonb`;
+  await sql`UPDATE subnet_load_tests SET levels='[{"level":1,"comparison_version":4}]'::jsonb`;
   const restarted = tester(fleet, ['rtx5090']);
   await restarted.refresh();
   expect(restarted.due('a', QWEN, row.hardware)).toBe(false);
@@ -235,6 +235,29 @@ test('a compatible short prefix can use one distinct same-level reserve and stil
   }
 });
 
+test('a three-position spread mismatch or one early outside token cannot zero a miner', async () => {
+  const fleet = new Fleet();
+  fleet.add('a', {capacity: 8});
+  for (const fault of ['spread', 'outside', 'long-spread']) {
+    let calls = 0;
+    const referee: Referee = async (model, body) => {
+      const chunks = await honestReferee(model, body);
+      if (++calls === 1) {
+        for (const chunk of chunks) chunk.choices[0].logprobs.content[0].top_logprobs[1].logprob = -12;
+        if (fault !== 'long-spread') {
+          const entry = chunks[2].choices[0].logprobs.content[0];
+          entry.token = 'alt';
+          if (fault === 'outside') entry.top_logprobs = [{token:'alt',logprob:0}];
+        }
+      }
+      return chunks;
+    };
+    const [r] = await tester(fleet, ['rtx5090'], referee).runGroup([target('a', 1, 2)]);
+    expect(r.conclusive).toBe(fault === 'long-spread');
+    expect(r.reason).toBe(fault === 'long-spread' ? 'output_mismatch' : 'insufficient_comparison');
+  }
+});
+
 test('a disputed open-peer verdict records an inconclusive attempt and leaves previous proof intact', async () => {
   const fleet = new Fleet();
   fleet.add('a', {capacity: 8});
@@ -267,6 +290,15 @@ test('an open peer alone or a split pair cannot zero a miner; matching independe
   expect(await corroboratePeer(wrong, seen, async () => wrong.slice(0,3))).toBe('unconfirmed_peer_mismatch');
   expect(await corroboratePeer(wrong, seen, async () => wrong)).toBe(wrong);
   expect(await corroboratePeer(good, seen, async () => { throw Error('unexpected second request'); })).toBe(good);
+});
+
+test('two referees agreeing with each other cannot turn a three-position spread difference into a zero', async () => {
+  const chunks = await honestReferee(QWEN, {messages:[{content:'same context'}]});
+  const {positionsFromChunks} = await import('../src/verify');
+  const observed = positionsFromChunks(chunks);
+  observed[2].token = 'alt';
+  for (const position of observed) position.top[1].logprob = -12;
+  expect(await corroboratePeer(chunks, observed, async () => { throw Error('no decisive primary contradiction'); })).toBe(chunks);
 });
 
 test('two hotkeys sharing one GPU are tested together and split its capacity instead of each claiming all of it', async () => {
