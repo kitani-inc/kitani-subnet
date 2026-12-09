@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, beforeEach, expect, test } from 'bun:test';
 import {
-  CLASS_UNITS, LOAD, LoadTester, ceilingUnits, evaluateLevel, hardwareKey, ladder, parseTable, provenAt, provenLevel, provenUnits,
+  CLASS_UNITS, LOAD, LoadTester, comparableWitness, corroboratePeer, ceilingUnits, evaluateLevel, hardwareKey, ladder, parseTable, provenAt, provenLevel, provenUnits,
   type LoadTestHub, type LoadTestMiner, type Referee, type StreamResult,
 } from '../src/load-test';
 import { memberCap, planRosterV2, rosterScoresV2, sizeTargets, unitsFor, validateV2, type TierTarget, type V2Candidate } from '../src/emissions-v2';
@@ -187,7 +187,7 @@ test('only legacy mismatch results are due for an immediate re-test on upgrade',
   const upgraded = tester(fleet, ['rtx5090']);
   await upgraded.refresh();
   expect(upgraded.due('a', QWEN, row.hardware)).toBe(true);
-  await sql`UPDATE subnet_load_tests SET levels='[{"level":1,"comparison_version":2}]'::jsonb`;
+  await sql`UPDATE subnet_load_tests SET levels='[{"level":1,"comparison_version":3}]'::jsonb`;
   const restarted = tester(fleet, ['rtx5090']);
   await restarted.refresh();
   expect(restarted.due('a', QWEN, row.hardware)).toBe(false);
@@ -212,6 +212,40 @@ test('a short compatible prefix needs a re-test and does not supersede a proven 
     const stored = await provenAt(sql, Date.now() + 1000);
     expect(stored.get('a|' + QWEN)?.proven).toBe(4);
   }
+});
+
+test('a disputed open-peer verdict records an inconclusive attempt and leaves previous proof intact', async () => {
+  const fleet = new Fleet();
+  fleet.add('a', {capacity: 8});
+  await tester(fleet, ['rtx5090']).runGroup([target('a', 1)]);
+  const panel: Referee = async () => 'unconfirmed_peer_mismatch';
+  const [row] = await tester(fleet, ['rtx5090'], panel).runGroup([target('a', 1)]);
+  expect(row).toMatchObject({conclusive:false, output_check:'unavailable', reason:'unconfirmed_peer_mismatch'});
+  expect((await provenAt(sql, Date.now()+1000)).get('a|'+QWEN)?.proven).toBe(4);
+});
+
+test('an unchecked or entirely different hardware panel cannot corroborate a negative verdict', () => {
+  expect(comparableWitness('rtxpro6000', null, 'rtxpro6000')).toBe(false);
+  expect(comparableWitness('rtxpro6000', 'rtx5090', 'rtxpro5000')).toBe(false);
+  expect(comparableWitness('rtxpro6000', 'rtx5090', 'rtxpro6000')).toBe(true);
+});
+
+test('an open peer alone or a split pair cannot zero a miner; matching independent witnesses can', async () => {
+  const body = {messages: [{content: 'synthetic test'}]};
+  const good = await honestReferee(QWEN, body);
+  const wrong = structuredClone(good);
+  for (const chunk of wrong) {
+    const entry = chunk.choices[0].logprobs.content[0];
+    entry.token = 'wrong';
+    entry.top_logprobs = [{token: 'wrong', logprob: -0.1}];
+  }
+  const {positionsFromChunks} = await import('../src/verify');
+  const seen = positionsFromChunks(good);
+  expect(await corroboratePeer(wrong, seen, async () => null)).toBe('unconfirmed_peer_mismatch');
+  expect(await corroboratePeer(wrong, seen, async () => good)).toBe('unconfirmed_peer_mismatch');
+  expect(await corroboratePeer(wrong, seen, async () => wrong.slice(0,3))).toBe('unconfirmed_peer_mismatch');
+  expect(await corroboratePeer(wrong, seen, async () => wrong)).toBe(wrong);
+  expect(await corroboratePeer(good, seen, async () => { throw Error('unexpected second request'); })).toBe(good);
 });
 
 test('two hotkeys sharing one GPU are tested together and split its capacity instead of each claiming all of it', async () => {

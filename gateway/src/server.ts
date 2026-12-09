@@ -1,6 +1,6 @@
-import { CLASS_UNITS, DECODE_FLOORS, LOAD, LoadTester, hardwareKey, parseTable, type Referee } from './load-test';
+import { CLASS_UNITS, DECODE_FLOORS, LOAD, LoadTester, comparableWitness, corroboratePeer, hardwareKey, parseTable, type Referee } from './load-test';
 import { PaidRosters } from './paid-roster';
-import { PaidRostersV2, personMap } from './roster-v2';
+import { PaidRostersV2, classKey, personMap } from './roster-v2';
 import { V2 } from './emissions-v2';
 import { startMinerBanRefresh } from './miner-bans';
 import { hardwareConfig, HardwareStore, HardwareVerifier, loadChecker, SshRunner } from './hardware';
@@ -29,7 +29,7 @@ import { Attestor } from './attestation';
 import { Hub } from './hub';
 import { Epochs } from './scoring';
 import { verifyBurnDestination, versionPolicy } from './version-weights';
-import { loadFingerprints } from './verify';
+import { loadFingerprints, positionsFromChunks } from './verify';
 import { References, referenceRetake } from './references';
 import { loadTokenizers } from './tokenizer';
 import { serve } from './app';
@@ -324,19 +324,45 @@ if (loadTable?.ok && process.env.KITANI_LOAD_TESTS !== 'off') {
   const refreshPersons = () => personMap(sql).then(p => { persons = p; }).catch(() => {});
   await refreshPersons(); setInterval(() => void refreshPersons(), 600_000).unref();
   // Referee for sampled outputs: the Kitani reference endpoint, else an attested miner, else an unrelated idle peer.
-  const referee: Referee = async (model, body, exclude) => {
+  const referee: Referee = async (model, body, exclude, observed, candidate) => {
     const sample = (body.messages as {content: string}[])[0].content.match(/reference ([a-f0-9]+)/)?.[1];
     if (reference) {
       console.info(JSON.stringify({event: 'load_test_referee', model, sample, source: 'reference_url'}));
       return reference(body);
     }
-    const owners = new Set([...exclude].map(h => hub.ownerOf(h)));
-    const free = hub.miners().filter(m => !exclude.has(m.hotkey) && !owners.has(hub.ownerOf(m.hotkey)) && !m.draining && m.models.includes(model) &&
-      m.slots[model] && m.slots[model].max - m.slots[model].active >= 2);
+    const sessions = hub.loadTestView();
+    const identity = (owner: string) => persons.get(owner) ?? owner;
+    const tested = sessions.filter(m => exclude.has(m.hotkey));
+    if (tested.length !== exclude.size || tested.some(m => !m.owner || !m.ip)) return null;
+    const owners = new Set(tested.map(m => identity(m.owner!)));
+    const ips = new Set(tested.map(m => m.ip));
+    const free = sessions.filter(m => !exclude.has(m.hotkey) && m.owner && m.ip && !owners.has(identity(m.owner)) && !ips.has(m.ip) &&
+      m.models.some(s => s.id === model && s.verified && !s.holding && s.max - s.active >= 2));
     const pick = free.find(m => hub.teeVerified(m.hotkey)) ?? free[Math.floor(Math.random() * free.length)];
+    const attested = pick && hub.teeVerified(pick.hotkey);
     console.info(JSON.stringify({event: 'load_test_referee', model, sample, source: pick ?
-      (hub.teeVerified(pick.hotkey) ? 'attested_miner' : 'peer_owner') : 'unavailable', hotkey: pick?.hotkey}));
-    return pick ? hub.collect(pick.hotkey, body, 12) : null;
+      (attested ? 'attested_miner' : 'peer_owner') : 'unavailable', hotkey: pick?.hotkey}));
+    if (!pick) return null;
+    const chunks = await hub.collect(pick.hotkey, body, 12);
+    if (attested) return chunks;
+    return corroboratePeer(chunks, observed, async () => {
+      const alternatives = free.filter(m => identity(m.owner!) !== identity(pick.owner!) && m.ip !== pick.ip);
+      const keys = [candidate, pick.hotkey, ...alternatives.map(m => m.hotkey)];
+      const rows = await sql`SELECT h.hotkey, r.gpus FROM subnet_hardware_hosts h
+        JOIN LATERAL (SELECT ok,checked_at,gpus FROM subnet_hardware_results WHERE hotkey=h.hotkey AND mode='active'
+          ORDER BY checked_at DESC LIMIT 1) r ON r.ok AND r.checked_at>=greatest(h.registered_at,now()-interval '24 hours')
+        WHERE h.hotkey IN (SELECT jsonb_array_elements_text(${JSON.stringify(keys)}::text::jsonb))`;
+      const classes = new Map<string,string|null>(rows.map((r: any) => [r.hotkey, classKey(r.gpus)]));
+      const candidates = alternatives.filter(m => comparableWitness(classes.get(candidate), classes.get(pick.hotkey), classes.get(m.hotkey)));
+      const witness = candidates[Math.floor(Math.random() * candidates.length)];
+      const witnessChunks = witness ? await hub.collect(witness.hotkey, body, 12).catch(() => null) : null;
+      const text = (ps: typeof observed) => ps.slice(0, 12).map(p => p.token.slice(0, 80));
+      console.info(JSON.stringify({event: 'load_test_witness', model, sample, candidate, first: pick.hotkey, hotkey: witness?.hotkey,
+        candidate_class: classes.get(candidate), first_class: classes.get(pick.hotkey), witness_class: witness && classes.get(witness.hotkey),
+        candidate_tokens: text(observed), referee_tokens: text(positionsFromChunks(chunks)),
+        witness_tokens: witnessChunks && text(positionsFromChunks(witnessChunks))}));
+      return witnessChunks;
+    });
   };
   const hardware = async (hotkey: string) => {
     const [r] = await sql`SELECT h.registered_at,x.gpus FROM subnet_hardware_hosts h JOIN LATERAL (SELECT gpus FROM subnet_hardware_results

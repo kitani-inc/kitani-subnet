@@ -82,11 +82,11 @@ advertised slots. A level **passes** only if:
 3. the 10th-percentile stream decodes at or above the model's floor: 20 tokens/s for the three Qwen4 models,
    12 for Qwen3.8 27B and GLM 5.3 Flash (`KITANI_LOAD_TEST_FLOORS` overrides).
 
-The climb stops at the first failed level. Then two outputs are re-run on an independent referee, and both
-must match token for token with a close top-5 spread. One is taken from the highest passed level and one at
-random. The referee is the Kitani reference endpoint if one is configured. Otherwise it is an attested miner,
-and failing that an idle miner of another owner. A mismatch means the miner answered with something other
-than the pinned model, so **proven = 0** for that test. **Proven concurrency** is the highest level passed.
+The climb stops at the first failed level. The gateway samples the highest passed level and a second distinct stream when available. A passing sample needs at least eight comparable positions with close top-five token distributions.
+
+The gateway uses the Kitani reference endpoint when configured, then an attested miner, then an independent open-tier peer. If an open peer disagrees, another independent reviewer must corroborate the result before the test can record **proven = 0**. Both reviewers need recent passing SSH hardware checks. At least one must match the candidate’s GPU class, and the reviewers must agree with each other for at least eight positions. An unavailable or divided panel produces an inconclusive attempt and leaves the previous conclusive result in place. A new miner earns proven units once it obtains a conclusive pass.
+
+**Proven concurrency** is the highest level that passed the checks.
 A failure that happens later, under the group's combined load, lowers an earlier pass.
 
 **When tests run.**
