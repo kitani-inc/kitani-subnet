@@ -65,7 +65,8 @@ export async function tierDemand(sql: SQL, now: number, wallets: string[]): Prom
       extract(epoch FROM coalesce(nullif(j.claimed_at,''),j.created_at)::timestamptz)*1000 started,
       extract(epoch FROM nullif(j.completed_at,'')::timestamptz)*1000 ended
     FROM subnet_served s JOIN jobs j ON j.id=s.job_id JOIN api_keys k ON k.id=j.api_key_id
-    WHERE s.created_at>=${new Date(now - WEEK_MS)} AND j.status='completed' AND j.charged_cost_usd>0 AND ${funded(sql)} AND ${linkedFilter(sql, wallets)}
+    JOIN (SELECT job_id FROM subnet_funding_events GROUP BY job_id HAVING sum(delta)>0) funded_jobs ON funded_jobs.job_id=s.job_id
+    WHERE s.created_at>=${new Date(now - WEEK_MS)} AND j.status='completed' AND j.charged_cost_usd>0 AND ${linkedFilter(sql, wallets)}
     LIMIT 2000000`;
   return TIERS.flatMap(tier => MODEL_SPECS.map(({model}) => {
     const spans = rows.filter((r: any) => r.model === model && (r.zdr ? 'zdr' : 'open') === tier && r.ended).map((r: any) => [Number(r.started), Number(r.ended)] as const);

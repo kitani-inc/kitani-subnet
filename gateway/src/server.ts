@@ -199,7 +199,7 @@ let previousServing: ServingWindow | undefined;
 let servingInProgress=false;
 const hub: Hub = new Hub({
   fairRouting:activePlan,
-  qualificationPick:(model,free)=>rostersV2 ? rostersV2.trial(model,free) : paidRosters?.trial(model,free),
+  qualificationPick:(model,free)=>rostersV2 && epochs.current() >= rostersV2.from ? rostersV2.trial(model,free) : paidRosters?.trial(model,free),
   paidRoster:()=>rostersV2?.active() ?? paidRosters?.active(),
   gpuWorkPilot: rewards ? new RewardCapacity(window => {
     const slot=Math.floor(window.started/(epochMs/4));
@@ -264,6 +264,7 @@ const minerUids = registryDisabled ? undefined : async () => {
 // SSH hardware verification (docs/HARDWARE.md). Off unless KITANI_HARDWARE_MODE is shadow or active.
 const hwConfig = hardwareConfig(process.env);
 let hardware: { config: NonNullable<typeof hwConfig>; store: HardwareStore; checker: Awaited<ReturnType<typeof loadChecker>> } | undefined;
+let hardwareTick: (() => Promise<void>) | undefined;
 if (hwConfig) {
   try { await sql.unsafe(await Bun.file(join(import.meta.dir, '../schema/106-hardware.sql')).text()); }
   catch (e: any) {
@@ -285,7 +286,7 @@ if (hwConfig) {
       record: (hotkey, ok, detail) => epochs.recordCheck(hotkey, 'hardware', ok, undefined, detail),
     },
   });
-  const tick = async () => {
+  hardwareTick = async () => {
     if (deps.draining) return;
     try {
       zdrMiners = await zdrPolicy.approvedHotkeys(h => hub.sessionOwner(h)).catch(() => zdrMiners);
@@ -294,7 +295,6 @@ if (hwConfig) {
   };
   // In-flight hotkeys and the concurrency cap are guarded by the verifier; slow checks must not
   // delay a newly registered host when a slot is available.
-  setInterval(() => void tick(), 15_000).unref();
   console.info(JSON.stringify({ event: 'hardware_verification', mode: hwConfig.mode, checker_sha256: hardware.checker.sha256, required_from_epoch: hwConfig.requiredFrom ?? null }));
 }
 if(rewards?.paidFrom) {
@@ -310,8 +310,6 @@ if(rewards?.v2From) {
   rostersV2=new PaidRostersV2(sql,rewards.v2From,epochMs,live,{livenessSeconds:config.livenessSeconds,barMs:v2Bar,ceilings:loadCeilings});
   rostersV2.quality=(h,m)=>hub.qualificationQuality(h,m);
   rostersV2.persons=()=>personMap(sql);
-  const refreshV2=()=>rostersV2!.refresh().catch(e=>console.error('v2_roster_refresh_failed',e.message));
-  await refreshV2();setInterval(()=>void refreshV2(),30_000).unref();
   console.info(JSON.stringify({event:'emissions_v2',from_epoch:rewards.v2From,activation:new Date(rewards.v2From*epochMs).toISOString(),publish_by:rostersV2.publishBy,p95_ttft_bar_ms:v2Bar}));
 }
 // v2 proven concurrency (docs/PAID-CAPACITY.md): gateway-run load tests. They start as soon as migration 109 exists,
@@ -357,6 +355,12 @@ const deps = { paidRosters, rostersV2, hardware, minerUids, zdrPolicy, context, 
   limits: { handshakes: new RateLimiter(30, 30) }, supportToken:process.env.KITANI_SUPPORT_GATEWAY_TOKEN, internalKey: config.internalKey };
 await startMinerBanRefresh(sql, () => hub.enforceBans());
 const server = serve(deps, config.port);
+// Start periodic work after the gateway can accept miners and all callbacks can read deps.
+if (hardwareTick) setInterval(hardwareTick, 15_000).unref();
+if (rostersV2) {
+  const refresh = () => rostersV2!.refresh().catch(e => console.error('v2_roster_refresh_failed', e.message));
+  setInterval(refresh, 30_000).unref();
+}
 
 // A return to a previous coldkey must require a fresh opt-in after we observe an ownership change.
 let checkingZdrOwnership = false;
