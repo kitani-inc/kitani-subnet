@@ -115,7 +115,7 @@ export type Proven = {hotkey: string; model: string; proven: number; units: numb
 /** Latest conclusive test per hotkey and model before `at` (and no older than LOAD.maxAgeMs). Settlement and planning both read this. */
 export async function provenAt(sql: SQL, at: number): Promise<Map<string, Proven>> {
   const rows = await sql`SELECT DISTINCT ON (hotkey,model) hotkey,model,proven,units::float8 units,ceiling_units::float8 ceiling,tested_at,hardware,reason,
-    (reason='output_mismatch' AND (levels->0->>'comparison_version') IS NULL) AS legacy_mismatch
+    (reason='output_mismatch' AND (levels->0->>'comparison_version') IS DISTINCT FROM '3') AS legacy_mismatch
     FROM subnet_load_tests WHERE conclusive AND tested_at<${new Date(at)} AND tested_at>=${new Date(at - LOAD.maxAgeMs)}
     ORDER BY hotkey,model,tested_at DESC`;
   return new Map(rows.map((r: any) => [`${r.hotkey}|${r.model}`, {hotkey: r.hotkey, model: r.model, proven: Number(r.proven), units: Number(r.units),
@@ -135,7 +135,28 @@ export interface LoadTestHub {
   capacityObservation(hotkey: string): {uninterrupted(): boolean} | undefined;
 }
 /** Re-runs a synthetic request elsewhere (Kitani reference, attested miner, or an unrelated peer) and returns its chunks; null when no referee is available. */
-export type Referee = (model: string, body: Record<string, unknown>, exclude: ReadonlySet<string>) => Promise<unknown[] | null>;
+export type Referee = (model: string, body: Record<string, unknown>, exclude: ReadonlySet<string>, observed: Position[], candidate: string) => Promise<unknown[] | null | 'unconfirmed_peer_mismatch'>;
+
+/** Both reviewers need checked hardware; at least one must reproduce the candidate's GPU class. */
+export function comparableWitness(candidate: string | null | undefined, first: string | null | undefined, second: string | null | undefined) {
+  return !!(candidate && first && second && (candidate === first || candidate === second));
+}
+/** Confirm a negative open-peer verdict independently. A split panel supplies no conclusive result. */
+export async function corroboratePeer(first: unknown[], observed: Position[], next: () => Promise<unknown[] | null>) {
+  const thresholds = seededThresholds(DEFAULT_THRESHOLDS);
+  const primary = positionsFromChunks(first).slice(0, 12);
+  if (primary.length < 8 || agreement(primary, observed, thresholds).pass) return first;
+  const second = await next();
+  if (!second) return 'unconfirmed_peer_mismatch' as const;
+  const other = positionsFromChunks(second).slice(0, 12);
+  if (other.length < 8 || agreement(other, observed, thresholds).pass) return 'unconfirmed_peer_mismatch' as const;
+  // Both referees must reproduce each other's distributions on enough shared context.
+  // Two unrelated continuations that each disagree with the candidate prove nothing.
+  const forward = agreement(primary, other, thresholds);
+  const reverse = agreement(other, primary, thresholds);
+  if (forward.compared < 8 || !forward.pass || !reverse.pass) return 'unconfirmed_peer_mismatch' as const;
+  return first;
+}
 export type Hardware = {key: string; classes: (string | null)[]};
 
 type Target = {hotkey: string; model: string; advertised: number; ceiling: number; hardware: string};
@@ -335,7 +356,12 @@ export class LoadTester {
           const picks = [first, others.length ? others[randomInt(others.length)] : undefined].filter(Boolean) as Sample[];
           output = 'pass';
           for (const p of picks) {
-            const chunks = await this.referee(t.model, p.body, exclude).catch(() => null);
+            const chunks = await this.referee(t.model, p.body, exclude, p.positions, t.hotkey).catch(() => null);
+            if (chunks === 'unconfirmed_peer_mismatch') {
+              output = 'unavailable';
+              reason = 'unconfirmed_peer_mismatch';
+              break;
+            }
             if (!chunks) { output = 'unavailable'; break; }
             const trusted = positionsFromChunks(chunks).slice(0, 12);
             const m = agreement(trusted, p.positions, seededThresholds(DEFAULT_THRESHOLDS));
@@ -362,7 +388,7 @@ export class LoadTester {
         records.push(rec);
         await this.sql`INSERT INTO subnet_load_tests(hotkey,model,tested_at,conclusive,proven,units,ceiling_units,advertised,hardware,reason,output_check,levels,group_hotkeys)
           VALUES(${t.hotkey},${t.model},${new Date(this.now())},${conclusive},${proven},${units},${t.ceiling},${t.advertised},${t.hardware},${rec.reason},${output},
-          ${JSON.stringify(s.levels.map((level, i) => i === 0 && output === 'fail' ? {...level, comparison_version: 2} : level))}::text::jsonb,${JSON.stringify(keys)}::text::jsonb)`;
+          ${JSON.stringify(s.levels.map((level, i) => i === 0 && output === 'fail' ? {...level, comparison_version: 3} : level))}::text::jsonb,${JSON.stringify(keys)}::text::jsonb)`;
         const k = `${t.hotkey}|${t.model}`;
         this.next.set(k, conclusive ? this.now() + LOAD.retestMinMs + randomInt(LOAD.retestMaxMs - LOAD.retestMinMs) : this.now() + LOAD.inconclusiveRetryMs);
         if (conclusive) this.dueSince.delete(t.hotkey);
