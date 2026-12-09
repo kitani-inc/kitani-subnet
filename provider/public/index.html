@@ -116,8 +116,9 @@
       <span id="operator-verification" class="badge"></span>
     </div>
     <p id="operator-hint" class="mt-2 text-sm text-muted"></p>
+    <p id="operator-eligibility" class="mt-2 text-sm text-ink-2"></p>
     <a id="operator-apply" class="btn btn-secondary mt-4 hidden" href="#zdr">Verify coldkey</a>
-    <button id="operator-agreement" class="btn btn-secondary mt-4 hidden" type="button">Review operator agreement</button>
+    <button id="operator-agreement" class="btn btn-secondary mt-4 hidden" type="button">Review hotkey management terms</button>
     <div id="operator-terms" class="panel mt-4 hidden">
       <div class="agreement" id="operator-terms-text" tabindex="0" role="region" aria-label="Coldkey operator agreement"></div>
       <label class="mt-4 flex items-start gap-3 text-sm"><input type="checkbox" class="checkbox" id="operator-accept"> I have read and accept these terms for this coldkey.</label>
@@ -136,7 +137,9 @@
 <!-- ZDR -->
 <section class="view" id="v-zdr">
   <h1 class="title">Become a ZDR provider</h1>
-  <p class="lede mt-6">Verify your identity once per coldkey. After approval, you can enable ZDR for individual hotkeys on your dashboard. Kitani usually reviews applications within one business day.</p>
+  <p class="lede mt-6">Use one coldkey for all your miners. Each verified person can register one coldkey, and each coldkey can belong to one verified person. Confirmed cheating results in a permanent ban from mining on Kitani.</p>
+  <p class="mt-4 max-w-[70ch] text-muted">Previously approved hotkeys keep their ZDR settings. To enable another hotkey, complete Sumsub verification. Uptime rewards require a verified coldkey and a signed ZDR Operator Agreement.</p>
+  <p id="z-sandbox" class="notice mt-5 hidden" role="status"><span id="z-sandbox-state">The Sumsub sandbox is for test documents only.</span> Sandbox results grant no mining privileges. <button type="button" class="link" id="z-sandbox-test">Open test verification</button></p>
   <div class="mt-12 grid items-start gap-x-16 gap-y-6 lg:grid-cols-[200px_minmax(0,720px)]">
   <ol class="stepper scroll-mt-24 lg:sticky lg:top-24 lg:pt-2" id="wiz" aria-label="Application progress"><li data-s="1"><span class="num">1</span><span class="lbl">Confirm your coldkey</span></li><li data-s="2"><span class="num">2</span><span class="lbl">Your details</span></li><li data-s="3"><span class="num">3</span><span class="lbl">Sign the agreement</span></li><li data-s="4"><span class="num">4</span><span class="lbl">Verify your identity</span></li><li data-s="5"><span class="num">5</span><span class="lbl">Done</span></li></ol>
   <div class="min-w-0">
@@ -156,16 +159,17 @@
   </div>
 
   <div class="step panel hidden" data-step="2">
-    <p class="mb-6 text-sm text-muted">These go into the agreement. An individual can use their own name and home address; "entity type" is then "individual" and the registration number can be blank.</p>
+    <h2 class="text-base font-medium">Operator and signatory</h2>
+    <p id="z-name-guidance" class="mb-6 mt-2 text-sm text-muted">Enter the signatory’s full legal name as it appears on the ID they will present to Sumsub. Include all given names and family names. A company must name its authorized representative as the signatory.</p>
     <div class="grid gap-x-5 sm:grid-cols-2">
-      <div class="field"><label class="label" for="f-legal_name">Legal name</label><input id="f-legal_name" class="input" autocomplete="organization"></div>
+      <div class="field"><label class="label" for="f-legal_name">Operator’s legal name</label><input id="f-legal_name" class="input" autocomplete="organization" aria-describedby="z-operator-name-help"><div id="z-operator-name-help" class="hint">Individual: your full name on your ID. Company: its registered legal name.</div></div>
       <div class="field"><label class="label" for="f-entity">Entity type and jurisdiction</label><input id="f-entity" class="input" placeholder="e.g. a limited company under the laws of Germany"><div class="hint">Or “an individual”.</div></div>
       <div class="field"><label class="label" for="f-registration_number">Registration or tax number <span class="font-normal text-muted">(optional)</span></label><input id="f-registration_number" class="input"></div>
-      <div class="field"><label class="label" for="f-email">Email</label><input id="f-email" class="input" type="email" autocomplete="email"><div class="hint">We send review results and notices here.</div></div>
+      <div class="field"><label class="label" for="f-email">Email</label><input id="f-email" class="input" type="email" autocomplete="email"><div class="hint">Use the email where Kitani can reach the operator.</div></div>
       <div class="field sm:col-span-2"><label class="label" for="f-address">Address</label><input id="f-address" class="input" autocomplete="street-address"></div>
       <div class="field"><label class="label" for="f-hosting_provider">Hosting provider</label><input id="f-hosting_provider" class="input" placeholder="e.g. RunPod, Hetzner, own hardware"></div>
       <div class="field"><label class="label" for="f-models">Models served</label><input id="f-models" class="input" placeholder="qwen/qwen3.8-27b-uncensored"></div>
-      <div class="field"><label class="label" for="f-signer_name">Your full name (signatory)</label><input id="f-signer_name" class="input" autocomplete="name"></div>
+      <div class="field"><label class="label" for="f-signer_name">Signatory’s full name on ID</label><input id="f-signer_name" class="input" autocomplete="name" aria-describedby="z-name-guidance"></div>
       <div class="field"><label class="label" for="f-signer_title">Your title</label><input id="f-signer_title" class="input" placeholder="e.g. Director, or Individual"></div>
     </div>
     <div class="mt-2 flex flex-wrap gap-2"><button class="btn btn-secondary" type="button" data-back="1">Back</button><button id="z-2-next" class="btn btn-primary" type="button">Review the agreement</button></div>
@@ -183,22 +187,22 @@
   </div>
 
   <div class="step panel hidden" data-step="4">
-    <div class="notice good">Agreement signed. Last step: verify your identity.</div>
-    <p class="my-5 text-sm text-muted">Upload a government photo ID and a photo of you holding it next to your face. Files are encrypted as soon as they arrive, only Kitani's reviewer can open them, every view is logged, and they're deleted 30 days after the review.</p>
-    <div class="field"><label class="label" for="d-type">Document type</label>
-      <select id="d-type"><option value="">Choose…</option><option value="passport">Passport</option><option value="drivers_license">Driver's licence</option><option value="national_id">National ID card</option></select></div>
-    <div class="grid gap-x-5 sm:grid-cols-2">
-      <div class="field"><label class="label" for="d-front">Front of the document</label><input type="file" class="input" id="d-front" accept="image/jpeg,image/png,application/pdf"><div class="hint">JPEG, PNG or PDF, up to 10 MB.</div></div>
-      <div class="field"><label class="label" for="d-back">Back <span class="font-normal text-muted">(licence or ID card)</span></label><input type="file" class="input" id="d-back" accept="image/jpeg,image/png,application/pdf"></div>
+    <h2 class="text-xl font-medium tracking-tight">Verify with Sumsub</h2>
+    <p class="mt-3 text-sm text-muted">Kitani compares your verified name and a temporary digital fingerprint of your approved ID photos with earlier manual approvals. Kitani does not save the new ID photos in its database.</p>
+    <p id="z-verification-status" class="mt-3 text-sm text-muted" role="status"></p>
+    <div class="mt-5 flex flex-wrap gap-2">
+      <button id="z-4-next" class="btn btn-primary hidden" type="button">Continue to Sumsub</button>
+      <button id="z-correct" class="btn btn-primary hidden" type="button">Correct signed name</button>
+      <button id="z-recheck" class="btn btn-primary hidden" type="button">Check corrected agreement</button>
+      <button id="z-refresh" class="btn btn-secondary" type="button">Refresh status</button>
+      <a class="btn btn-secondary" href="#account">Dashboard</a>
     </div>
-    <div class="field"><label class="label" for="d-selfie">Photo of you holding the document</label><input type="file" class="input" id="d-selfie" accept="image/jpeg,image/png" capture="user"><div class="hint">Your face and the document's photo page must both be clearly visible.</div></div>
-    <button id="z-4-next" class="btn btn-primary" type="button">Submit for review</button>
     <div class="err-text empty:hidden" id="z-4-err" role="alert"></div>
   </div>
-
   <div class="step panel hidden" data-step="5">
-    <h2 class="text-xl font-medium tracking-tight">Application submitted</h2>
-    <p class="mt-3 text-sm text-ink-2">Kitani will email the review decision. After approval, <a href="#account" id="z-done-acct">open your dashboard</a> to enable ZDR for the hotkeys you choose.</p>
+    <h2 class="text-xl font-medium tracking-tight">Identity verified</h2>
+    <p class="mt-3 text-sm text-ink-2">You can enable ZDR for registered hotkeys that meet your agreement.</p>
+    <a class="btn btn-primary mt-5" href="#account">Manage hotkeys</a>
   </div>
   </div></div>
 </section>
@@ -241,8 +245,8 @@
     if (!r.ok) throw Object.assign(new Error(b.error || ('HTTP ' + r.status)), { status: r.status });
     return b;
   };
-  const store = { get(k) { try { return JSON.parse(sessionStorage.getItem(k)); } catch { return null; } },
-                  set(k, v) { try { sessionStorage.setItem(k, JSON.stringify(v)); } catch {} } };
+  // Earlier portal versions cached a legacy document upload token here.
+  try { sessionStorage.removeItem('kp_apply'); } catch {}
 
   // Views
   function show() {
@@ -446,12 +450,12 @@
     ...(body ? { body: JSON.stringify(body) } : {}),
   });
   let operator = null, operatorRevision = 0, saving = false, termsVersion = null, manualChallenge = null;
-  const verificationLabels = { unverified: 'Verification needed', awaiting_id: 'ID upload needed', pending_review: 'Under review', verified: 'Coldkey verified', revoked: 'Verification revoked' };
   const verificationHints = {
+    under_review: 'Your Sumsub verification needs another review. Open identity verification to check its status.',
+    revoked: 'Your coldkey is restricted. Contact zdrp@kitani.ai if you need the decision reviewed.',
+    manual: 'Existing ZDR hotkeys stay enabled. Once you turn one off, enabling it again requires Sumsub verification.',
+    unverified: 'Verify with Sumsub and sign the ZDR Operator Agreement to qualify for uptime rewards and enable ZDR.',
     verified: 'Choose which registered hotkeys may serve ZDR requests. New hotkeys start off.',
-    pending_review: 'Your identity review is in progress. We’ll email you when it’s complete.',
-    revoked: 'Your coldkey’s approval was revoked. Contact zdrp@kitani.ai about the decision.',
-    unverified: 'Complete identity verification once to manage ZDR for this coldkey.',
   };
   function drawOperator() {
     const o = operator;
@@ -467,14 +471,24 @@
     drawApplication();
     if (!o) return;
     const verified = o.verification_status === 'verified';
-    $('operator-verification').textContent = verificationLabels[o.verification_status] || 'Status unavailable';
-    $('operator-hint').textContent = verified && !o.agreement_accepted
-      ? 'Your existing settings are preserved. Review the operator agreement before enabling a hotkey.'
-      : verificationHints[o.verification_status] || 'Check your verification status before enabling a hotkey.';
-    $('operator-agreement').classList.toggle('hidden', !verified || o.agreement_accepted);
-    $('operator-apply').classList.toggle('hidden', !['unverified','awaiting_id'].includes(o.verification_status));
+    const restricted = o.verification_status === 'revoked';
+    const liveApproved = verified && o.live_sumsub_approved;
+    $('operator-verification').textContent = restricted ? 'Restricted' : liveApproved ? 'Sumsub verified' : verified ? 'Manually verified' : o.verification_status === 'under_review' ? 'Identity under review' : 'Unverified';
+    const hint = restricted ? verificationHints.revoked : liveApproved ? verificationHints.verified : verified ? verificationHints.manual : verificationHints[o.verification_status] || verificationHints.unverified;
+    const statuses = {pending:'Verification in progress',review:'Under review',retry:'More information requested',rejected:'Declined',approved:'Approved'};
+    const outcome = statuses[o.verification?.status];
+    const latest = o.verification?.reason === 'legacy_identity_review' ? 'A previous manual verification may match. Use the original verified coldkey or contact support about a possible namesake. '
+      : o.verification?.action === 'correct_agreement' ? 'The name on your signed agreement did not match your identity check. ' : outcome && !liveApproved && !restricted
+      ? (o.verification.environment === 'sandbox' ? 'Sandbox verification: ' : 'Sumsub verification: ') + outcome + '. ' : '';
+    $('operator-hint').textContent = latest + hint;
+    $('operator-eligibility').textContent = verified && o.zdr_agreement_signed ? 'Uptime eligibility: identity verified and ZDR agreement signed.'
+      : verified ? 'Uptime eligibility: sign the ZDR Operator Agreement.'
+      : o.zdr_agreement_signed && !restricted ? 'Uptime eligibility: agreement signed, identity verification required.' : '';
+    $('operator-agreement').classList.toggle('hidden', !liveApproved || !o.zdr_agreement_signed || o.agreement_accepted);
+    $('operator-apply').textContent = verified && !o.zdr_agreement_signed ? 'Sign ZDR agreement' : 'Identity verification';
+    $('operator-apply').classList.toggle('hidden', restricted || (liveApproved && o.zdr_agreement_signed));
     $('operator-rows').innerHTML = o.miners.map(m => {
-      const disabled = saving || m.blocked || (!m.enabled && (!verified || !o.agreement_accepted));
+      const disabled = saving || m.blocked || restricted || (!m.enabled && (!liveApproved || !o.zdr_agreement_signed || !o.agreement_accepted));
       return `<tr><td class="tabular-nums">${esc(m.uid)}</td>
         <td class="key-cell"><a class="link font-mono text-xs" href="#account?hotkey=${encodeURIComponent(m.hotkey)}">${esc(m.hotkey)}</a></td>
         <td><div class="flex items-center justify-end gap-2"><span class="text-xs text-muted">${m.blocked ? 'Restricted' : m.enabled ? 'On' : 'Off'}</span>
@@ -487,7 +501,11 @@
     $('operator-error').textContent = '';
     $('operator-retry').classList.add('hidden');
     try {
-      const data = await privateRequest('/api/operator', 'GET');
+      const [data, verification] = await Promise.all([
+        privateRequest('/api/operator', 'GET'),
+        privateRequest('/api/operator/verification', 'GET').catch(() => null),
+      ]);
+      data.verification = verification;
       if (revision !== operatorRevision) return;
       if (operator && operator.coldkey !== data.coldkey) clearApplication();
       operator = data;
@@ -610,63 +628,111 @@
     finally { $('operator-logout').disabled = false; }
   };
 
-  // A signed, in-progress submission can still upload after reload or upgrade.
-  // Application details and wallet signatures are kept in memory only.
-  const savedApplication = store.get('kp_apply');
-  const st = savedApplication?.app && savedApplication?.token
-    ? { app: savedApplication.app, token: savedApplication.token, coldkey: savedApplication.coldkey, step: 4 } : {};
-  const save = () => store.set('kp_apply', st.token ? { app: st.app, token: st.token, coldkey: st.coldkey, step: 4 } : null);
+  const st = {};
   function clearApplication() {
     for (const name of Object.keys(st)) delete st[name];
     for (const field of FIELDS) $('f-' + field).value = '';
     $('z-agreement').replaceChildren();
     $('z-typed').value = ''; $('z-accept').checked = false;
-    for (const id of ['d-front','d-back','d-selfie']) $(id).value = '';
+    $('z-4-err').textContent = '';
     step(1);
   }
   function drawApplication() {
-    const o = operator, status = o?.verification_status;
-    if (o && st.coldkey && st.coldkey !== o.coldkey) clearApplication();
-    if (!o && [2,3].includes(st.step)) clearApplication();
-    const canApply = !!o && ['unverified','awaiting_id'].includes(status) && o.miners.length > 0;
+    const o = operator, verification = o?.verification;
+    if (st.coldkey && st.coldkey !== o?.coldkey) clearApplication();
+    const restricted = o?.verification_status === 'revoked';
+    const manual = o?.verification_status === 'verified' && !o.live_sumsub_approved;
+    const sandbox = verification?.environment === 'sandbox' && verification.available && !restricted;
+    const live = verification?.environment === 'production' && verification.available;
+    const correcting = !!st.correct_application_id && verification?.action === 'correct_agreement'
+      && verification.application_id === st.correct_application_id && live && !restricted;
+    const canSign = !!o && !restricted && o.miners.length > 0 && (correcting || (!o.zdr_agreement_signed && (manual || live)));
+    $('z-sandbox').classList.toggle('hidden', !sandbox);
+    if (sandbox) {
+      const sandboxStatus = {pending:'In progress',approved:'Approved',retry:'Resubmission requested',review:'Under review',rejected:'Declined'};
+      const label = sandboxStatus[verification.status];
+      $('z-sandbox-state').textContent = (label ? 'Sandbox result: ' + label + '. ' : '') + 'Use test documents only. Never submit your real ID to the sandbox.';
+      $('z-sandbox-test').hidden = ['approved','rejected','review'].includes(verification.status);
+    }
     $('z-signin').classList.toggle('hidden', !!o);
-    $('z-anchor').classList.toggle('hidden', !canApply);
-    $('z-dashboard').classList.toggle('hidden', !o || canApply);
-    const hint = !o ? 'Sign in with the coldkey that owns your miners on Subnet 132.'
-      : status === 'verified' ? 'This coldkey is already verified. Manage its hotkeys on your dashboard.'
-      : status === 'pending_review' ? verificationHints.pending_review
-      : status === 'revoked' ? verificationHints.revoked
+    $('z-anchor').classList.toggle('hidden', !canSign);
+    $('z-dashboard').classList.toggle('hidden', !o || canSign);
+    $('z-session-hint').textContent = !o ? 'Sign in with the coldkey that owns your miners on Subnet 132.'
+      : restricted ? verificationHints.revoked
       : !o.miners.length ? 'Register a hotkey on Subnet 132 before applying.'
-      : 'Signed in as ' + o.coldkey;
-    $('z-session-hint').textContent = hint;
-    $('z-session-hint').classList.add('break-all');
+      : canSign ? 'Choose a registered hotkey to sign the ZDR Operator Agreement for this coldkey.'
+      : 'Live identity verification is currently unavailable. Existing verification and hotkey settings are preserved.';
     $('z-hotkey').replaceChildren(...(o?.miners || []).map(m => new Option('UID ' + m.uid + ' · ' + m.hotkey, m.hotkey)));
+    const state = verification?.status || 'not_started';
+    const messages = {
+      not_started: 'Continue to Sumsub to verify your identity. Your identity documents go directly to Sumsub.',
+      pending: 'Your verification is in progress. Resume in Sumsub or refresh here to see its decision.',
+      retry: 'Sumsub needs more information. Reopen your verification to continue.',
+      review: 'Your identity check needs review. Refresh here for updates.',
+      rejected: 'Your identity check was declined. Contact zdrp@kitani.ai for help.',
+      approved: 'Your identity check is complete. Refresh to see your coldkey status.',
+    };
+    const reasons = {
+      identity_name_mismatch: 'The name on the agreement could not be matched to the ID. Check the spelling and all given and family names, then sign a corrected agreement.',
+      identity_name_unavailable: 'Sumsub could not confirm the name on the document. Contact zdrp@kitani.ai for a review. Keep your ID and document number out of email.',
+      legacy_identity_review: 'Your verification may match a previous manual approval. Sign in with your original verified coldkey. If this could be a namesake, contact zdrp@kitani.ai for a review.',
+    };
+    $('z-verification-status').textContent = live ? (reasons[verification?.reason] || messages[state])
+      : (manual && o?.zdr_agreement_signed ? 'Your existing verification and signed agreement qualify you for uptime rewards. ' : 'Your signed agreement is on file. ')
+        + 'Live Sumsub verification is currently unavailable.';
+    $('z-correct').classList.toggle('hidden', !live || !o?.miners.length || verification?.action !== 'correct_agreement');
+    $('z-recheck').classList.toggle('hidden', !live || verification?.action !== 'recheck');
+    $('z-4-next').classList.toggle('hidden', !live || !o?.miners.length || !['not_started','pending','retry'].includes(state));
+    if (!o || restricted) step(1);
+    else if (correcting && [1,2,3].includes(st.step)) step(st.step);
+    else if (o.live_sumsub_approved && o.zdr_agreement_signed) step(5);
+    else if (o.zdr_agreement_signed) step(4);
+    else if (![2,3].includes(st.step) || !canSign) step(1);
   }
   function step(n) {
-    st.step = n; save();
+    st.step = n;
     document.querySelectorAll('.step').forEach(s => s.classList.toggle('hidden', s.dataset.step != n));
     document.querySelectorAll('#wiz li').forEach(s => {
       s.classList.toggle('on', s.dataset.s == n); s.classList.toggle('done', s.dataset.s < n);
       if (s.dataset.s == n) s.setAttribute('aria-current', 'step'); else s.removeAttribute('aria-current');
     });
     // A shorter step must not leave the reader below its content.
-    if ($('wiz').getBoundingClientRect().top < 0) $('wiz').scrollIntoView({ behavior: reducedMotion.matches ? 'auto' : 'smooth' });
+    if ($('v-zdr').classList.contains('on') && $('wiz').getBoundingClientRect().top < 0) $('wiz').scrollIntoView({ behavior: reducedMotion.matches ? 'auto' : 'smooth' });
   }
   document.querySelectorAll('[data-back]').forEach(b => b.onclick = () => step(Number(b.dataset.back)));
   const FIELDS = ['legal_name', 'entity', 'registration_number', 'email', 'address', 'hosting_provider', 'models', 'signer_name', 'signer_title'];
   const details = () => Object.fromEntries(FIELDS.map(f => [f, $('f-' + f).value.trim()]));
 
-  $('z-1-next').onclick = () => {
+  $('z-correct').onclick = () => {
+    const v = operator?.verification;
+    if (v?.action !== 'correct_agreement' || !v.application_id) return;
+    st.correct_application_id = v.application_id; st.coldkey = operator.coldkey;
+    step(1); drawApplication();
+  };
+  $('z-1-next').onclick = async event => {
     if (!operator || !$('z-hotkey').value) return;
-    st.hotkey = $('z-hotkey').value;
-    st.coldkey = operator.coldkey;
-    step(2);
+    const button = event.currentTarget, coldkey = operator.coldkey;
+    button.disabled = true; $('z-1-err').textContent = '';
+    try {
+      const prior = st.correct_application_id ? await privateRequest('/api/operator/agreement-correction?id=' + encodeURIComponent(st.correct_application_id),'GET') : null;
+      if (operator?.coldkey !== coldkey) return;
+      const editable = prior ? ['signer_name', ...(prior.individual_operator ? ['legal_name'] : [])] : FIELDS;
+      for (const name of FIELDS) {
+        const field = $('f-' + name);
+        field.closest('.field').classList.toggle('hidden',!editable.includes(name));
+        if (prior && editable.includes(name)) field.value = prior[name] || '';
+      }
+      st.hotkey = $('z-hotkey').value; st.coldkey = coldkey;
+      step(2);
+    } catch (e) { $('z-1-err').textContent = e.message; }
+    finally { button.disabled = false; }
   };
   $('z-2-next').onclick = async () => {
     $('z-2-err').textContent = '';
     try {
-      const pv = await privateRequest('/api/agreement/preview', 'POST', { hotkey: st.hotkey, ...details() });
-      st.details = details(); st.hash = pv.sha256; st.version = pv.version; save();
+      const fields = st.correct_application_id ? {correct_application_id:st.correct_application_id,signer_name:$('f-signer_name').value.trim(),legal_name:$('f-legal_name').value.trim()} : details();
+      const pv = await privateRequest('/api/agreement/preview', 'POST', { hotkey: st.hotkey, ...fields });
+      st.details = fields; st.hash = pv.sha256; st.version = pv.version;
       $('z-agreement').innerHTML = md(pv.text); $('z-hash').textContent = pv.sha256;
       $('z-typed').value = ''; $('z-accept').checked = false; step(3);
     } catch (e) { $('z-2-err').textContent = e.message; }
@@ -678,24 +744,43 @@
     if (!$('z-accept').checked) { $('z-3-err').textContent = 'Tick the box to accept the agreement.'; return; }
     $('z-3-next').disabled = true;
     try {
-      const r = await privateRequest('/api/applications', 'POST', { hotkey: st.hotkey, ...st.details, accept: true,
+      await privateRequest('/api/applications', 'POST', { hotkey: st.hotkey, ...st.details, accept: true,
         agreement_version: st.version, agreement_sha256: st.hash });
-      st.app = r.id; st.token = r.upload_token; save(); step(4);
+      const corrected = !!st.correct_application_id;
+      clearApplication();
+      await loadOperator();
+      if (corrected && operator?.verification?.action === 'recheck') await recheckAgreement();
     } catch (e) { $('z-3-err').textContent = e.message; }
     finally { $('z-3-next').disabled = false; }
   };
-  $('z-4-next').onclick = async () => {
-    $('z-4-err').textContent = '';
-    const f = new FormData();
-    f.set('token', st.token || ''); f.set('document_type', $('d-type').value);
-    for (const [k, id] of [['id_front', 'd-front'], ['id_back', 'd-back'], ['selfie', 'd-selfie']]) if ($(id).files[0]) f.set(k, $(id).files[0]);
-    $('z-4-next').disabled = true; $('z-4-next').textContent = 'Uploading…';
+  async function startVerification(button, environment) {
+    const coldkey = operator?.coldkey;
+    if (!coldkey || !operator?.verification?.available || operator.verification.environment !== environment) return;
+    const message = environment === 'sandbox' ? $('z-sandbox-state') : $('z-4-err');
+    button.disabled = true;
     try {
-      await api(`/api/applications/${st.app}/documents`, { method: 'POST', body: f });
-      delete st.token; save(); step(5);
-      await loadOperator();
-    } catch (e) { $('z-4-err').textContent = e.message; }
-    finally { $('z-4-next').disabled = false; $('z-4-next').textContent = 'Submit for review'; }
+      const session = await privateRequest('/api/operator/verification', 'POST');
+      if (operator?.coldkey !== coldkey || session.environment !== environment) throw Error('Verification changed. Refresh and try again.');
+      const link = new URL(session.url);
+      if (link.protocol !== 'https:') throw Error('Invalid verification link.');
+      location.assign(link.href);
+    } catch (e) { message.textContent = e.message; }
+    finally { button.disabled = false; }
+  }
+  $('z-4-next').onclick = event => startVerification(event.currentTarget, 'production');
+  $('z-sandbox-test').onclick = event => startVerification(event.currentTarget, 'sandbox');
+  async function recheckAgreement() {
+    const button = $('z-recheck');
+    button.disabled = true; $('z-4-err').textContent = '';
+    try { await privateRequest('/api/operator/verification/recheck','POST'); await loadOperator(); }
+    catch(e) { $('z-4-err').textContent = e.message; }
+    finally { button.disabled = false; }
+  }
+  $('z-recheck').onclick = recheckAgreement;
+  $('z-refresh').onclick = async event => {
+    const button = event.currentTarget;
+    button.disabled = true;
+    try { await loadOperator(); } finally { button.disabled = false; }
   };
 
   // Minimal markdown for the agreement: headings, bold, code, lists, paragraphs. Input is escaped first.
