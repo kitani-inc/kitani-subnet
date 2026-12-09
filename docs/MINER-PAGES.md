@@ -21,7 +21,7 @@ Add `?mock=1` to either page to see every section with sample data (for example,
 | `GET /v1/subnet/leaderboard?view=capacity&hotkey=` | live | qualification evidence (requests, completion, p95) |
 | `GET /v1/subnet/hardware/<hotkey>` | live | SSH hardware check |
 | `GET /v1/subnet/economics` | v2 (codex/v2-emissions; 404 until `KITANI_V2_FROM_EPOCH`) | pool $/day, $/unit/day, paid units, TAO price. While it 404s the Dec 8 estimate ($2,470/day pool, 49 units) is shown, labelled "Estimate" |
-| `v2` object on the `hotkey=` lookup | v2 (null until the hotkey passes SSH, liveness and GPU-claim pre-checks) | tier, KYC, 7-day uptime, vesting, rank, challenge, projected earnings |
+| `v2` object on the `hotkey=` lookup | v2 (null until the hotkey passes SSH, liveness and GPU-claim pre-checks) | tier, KYC, 7-day uptime, vesting, load test, rank, challenge, projected earnings |
 | `models[].tiers` at the top level of `view=capacity` | v2 (the v1 view moves under `v1`) | positions per model and tier |
 
 ### `GET /v1/subnet/economics`
@@ -39,6 +39,7 @@ Add `?mock=1` to either page to see every section with sample data (for example,
   "position": {"model": "qwen/qwen4-35b-a3b", "role": "primary|reserve", "units": 1, "slots": 4} ,
   "rank": {"model": "qwen/qwen4-35b-a3b", "rank": 11, "positions": 10, "weakest_holder_gap": "uptime 0.4% lower"},
   "challenge": {"model": "...", "since": "ISO", "hours": 9, "of": 24},
+  "load_test": {"model": "qwen/qwen4-35b-a3b", "proven_concurrency": 8, "units": 2, "ceiling_units": 2, "last_test_at": "2026-12-10T03:12:00Z", "note": null},
   "projected_usd_per_day": {"capacity": 37.8, "traffic": 4.1, "leftover": 1.2, "basis": "assigned|if_assigned"} } }
 ```
 
@@ -47,6 +48,8 @@ Add `?mock=1` to either page to see every section with sample data (for example,
 ```json
 { "model": "qwen/qwen4-35b-a3b", "...": "...", "tiers": { "zdr": {"positions": 4, "filled": 2}, "open": {"positions": 6, "filled": 6} } }
 ```
+
+`load_test` (added in 606f57b) may be missing or null; the checklist then says no test is on record. Each `evidence[]` row can carry its own `load_test`, used when `v2` has none.
 
 The pages read both shapes: v1 (`preview.models[]` with primary/reserve counts) and v2 (top-level `models[].tiers`; evidence under `progress`).
 Every field is optional. Missing fields fall back to derived values or a plain explanation.

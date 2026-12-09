@@ -217,7 +217,7 @@
   </div>
   <div class="mt-20 grid gap-x-16 gap-y-6 border-t border-line pt-12 md:grid-cols-[minmax(0,.7fr)_minmax(0,1.3fr)]">
     <h2 class="text-2xl font-medium tracking-tight">How you're scored</h2>
-    <div><p>From Fri Dec 11, 12:00 PM EST (v2): miners get 41% of SN132 emissions. 75% of that pays paid-roster positions (a Qwen position is 1 unit, a GLM 5.3 Flash position is 4 units), scaled by the concurrency you serve. 25% pays traffic: up to 70% of customer revenue for requests you serve. Leftover goes to roster miners; only penalties burn. <a href="#start">See the diagram and a worked example</a>.</p>
+    <div><p>From Fri Dec 11, 12:00 PM EST (v2): miners get 41% of SN132 emissions. 75% of that pays paid-roster positions by units: the concurrency your miner proves in the gateway's load tests, capped per GPU class (RTX 5090 1, RTX PRO 6000 or H100 2, H200 3, B200 or B300 4). 25% pays traffic: up to 70% of customer revenue for requests you serve. Leftover goes to roster miners; only penalties burn. <a href="#start">See the diagram and a worked example</a>.</p>
       <a href="https://github.com/kitani-inc/kitani-subnet/blob/main/docs/PAID-CAPACITY.md">Read the selection and payout rules</a></div>
   </div>
   <div class="mt-12 grid gap-x-16 gap-y-4 border-t border-line pt-12 md:grid-cols-[minmax(0,.7fr)_minmax(0,1.3fr)]">
@@ -718,7 +718,7 @@
   show();
 })();
 </script>
-<script src="/miner-guide.js?v=3"></script>
+<script src="/miner-guide.js?v=4"></script>
 <script>KitaniMinerGuide.mount({api:{leaderboard:'/api/subnet/leaderboard',capacity:'/api/subnet/capacity',
   lookup:hk=>'/api/subnet/capacity?hotkey='+encodeURIComponent(hk),hardware:hk=>'/api/subnet/hardware/'+encodeURIComponent(hk),
   economics:'/api/subnet/economics',account:hk=>'/api/account?hotkey='+encodeURIComponent(hk)}});</script>

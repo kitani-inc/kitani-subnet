@@ -16,10 +16,11 @@
     challengeHours: 24, vestingHours: 72, growAbove: 0.80, frozenMonths: 3,
   };
   // Every date the pages show comes from this list. Times are US Eastern; ISO strings are UTC.
-  // Public schedule: assignments Thu Dec 10 12:00 PM EST, launch Fri Dec 11 12:00 PM EST. If the API's
+  // Public schedule: load tests from Wed Dec 9 6:00 PM EST, assignments by Thu Dec 10 11:48 AM EST, launch Fri Dec 11 12:00 PM EST. If the API's
   // earliest_start disagrees with 'launch' by more than SCHEDULE_SLACK_MIN, the timeline shows a small
   // "schedule being updated" note instead of a second date.
   const TIMELINE = [
+    { at: '2026-12-09T23:00:00Z', key: 'loadtest', title: 'Be online: load tests start', body: 'The gateway starts load-testing serving miners that have a passing SSH check. A miner with no passed load test when assignments are published, by Thu Dec 10, 11:48 AM EST, gets no units in the first term.' },
     { at: '2026-12-10T16:48:00Z', title: 'First paid roster assignments published (deadline)', body: 'The first 24-hour term is frozen and published at least 24 hours before it starts, by this time at the latest. Check your hotkey below.', key: 'assign' },
     { at: '2026-12-11T17:00:00Z', title: 'v2 goes live', body: 'Capacity pay moves to paid-roster positions. Traffic pay, ZDR and Open tiers all start together. (On chain, the first v2 epoch opens at 11:48 AM and covers noon.)', key: 'launch' },
     { at: '2027-03-11T17:00:00Z', key: 'frozen', title: 'Split stays frozen until here', body: 'The 41% / 75% / 25% split cannot change for 3 months after launch.' },
@@ -35,10 +36,17 @@
   // Used only when /v1/subnet/economics is not published yet. Dec 8, 2026 figures.
   const ECON_ESTIMATE = { miner_pool_usd_per_day: 2470, capacity_units: 49, updated: '2026-12-08T17:00:00Z', estimate: true };
   const RIGS = [
-    { id: '5090', name: 'RTX 5090', sub: 'Qwen position · 1 unit', units: 1, rent: [0.30, 0.30] },
-    { id: 'pro', name: 'RTX PRO 6000', sub: 'Qwen position · 1 unit', units: 1, rent: [1.20, 1.50] },
-    { id: 'glm', name: '4× RTX PRO 6000', sub: 'GLM 5.3 Flash position · 4 units', units: 4, rent: [4.80, 6.00] },
+    { id: '5090', name: 'RTX 5090', sub: 'Qwen · up to 1 unit (4 streams)', units: 1, rent: [0.30, 0.30] },
+    { id: 'pro', name: 'RTX PRO 6000', sub: 'Qwen · up to 2 units (8 streams)', units: 2, rent: [1.20, 1.50] },
+    { id: 'glm', name: '4× RTX PRO 6000', sub: 'GLM 5.3 Flash · up to 4 units (8 streams)', units: 4, rent: [4.80, 6.00] },
   ];
+  // Load-test ceilings per SSH-verified GPU (docs/PAID-CAPACITY.md). Units = proven concurrency ÷ the model's
+  // reference concurrency, never more than the sum of these over the hotkey's GPUs.
+  const CEILINGS = [
+    ['B300, B200', 4, 16], ['H200, GH200', 3, 12], ['H100, RTX PRO 6000', 2, 8],
+    ['RTX 5090, A100, RTX 6000 Ada, L40S', 1, 4], ['A6000, RTX 4090, RTX 3090', 0.5, 2], ['L4, A10', 0.25, 1],
+  ];
+  const FLOORS = 'a decode floor of 20 tokens/s per stream for the Qwen4 models and 12 for Qwen3.8 27B and GLM 5.3 Flash';
   const HK = /^5[1-9A-HJ-NP-Za-km-z]{47}$/;
 
   /* ---------- helpers ---------- */
@@ -158,7 +166,7 @@
     let util = 1, uptime = 1;
     const stamp = e.estimate ? `Estimate from ${etDate(e.updated)} prices. Live price feed arrives with v2.` : `Live: ${e.alpha_usd ? 'alpha ' + usd(e.alpha_usd) : e.tao_usd ? 'priced from TAO at ' + usd(e.tao_usd) : 'pool quote'} · ${e.capacity_units ? (+e.capacity_units).toLocaleString('en-US', { maximumFractionDigits: 1 }) + ' paid units' : ''} · updated ${et(e.updated)}`;
 
-    const flow = h('div', { class: 'mg-flow', role: 'img', 'aria-label': `Daily SN132 emissions of about ${usd(p.emissions, 0)}: 41% (${usd(p.pool, 0)}) goes to miners. 75% of that (${usd(p.capacity, 0)}) pays capacity positions, about ${usd(p.unit)} per unit per day. 25% (${usd(p.usage, 0)}) pays traffic, up to 70% of customer revenue. Leftover goes to roster miners; only penalties burn.` },
+    const flow = h('div', { class: 'mg-flow', role: 'img', 'aria-label': `Daily SN132 emissions of about ${usd(p.emissions, 0)}: 41% (${usd(p.pool, 0)}) goes to miners. 75% of that (${usd(p.capacity, 0)}) pays capacity positions, split by load-tested units. 25% (${usd(p.usage, 0)}) pays traffic, up to 70% of customer revenue. Leftover goes to roster miners; only penalties burn.` },
       h('div', { class: 'mg-node mg-node-top' }, h('span', {}, 'SN132 emissions / day'), h('b', {}, '≈ ' + usd(p.emissions, 0))),
       h('div', { class: 'mg-arrow' }, h('span', {}, '41% to miners')),
       h('div', { class: 'mg-node mg-node-pool' }, h('span', {}, 'Miner pool / day'), h('b', {}, usd(p.pool, 0))),
@@ -166,8 +174,8 @@
         h('div', { class: 'mg-branch' },
           h('div', { class: 'mg-arrow' }, h('span', {}, '75%')),
           h('div', { class: 'mg-node mg-node-cap' }, h('span', {}, 'Capacity · ' + usd(p.capacity, 0) + '/day'),
-            h('b', {}, usd(p.unit) + ' per unit per day'),
-            h('small', {}, 'Paid to paid-roster positions. Qwen position = 1 unit. GLM 5.3 Flash position = 4 GPUs = 4 units. Scaled by the concurrency you actually serve.'))),
+            h('b', {}, 'Split by load-tested units'),
+            h('small', {}, `Paid to paid-roster positions. Units = the concurrency you prove in gateway load tests ÷ the model's reference (4 Qwen streams, 8 GLM streams per 4 units), capped by GPU class. Today that works out near ${usd(p.unit)} per unit per day; it moves with the alpha price and the total units on the roster.`))),
         h('div', { class: 'mg-branch' },
           h('div', { class: 'mg-arrow' }, h('span', {}, '25%')),
           h('div', { class: 'mg-node mg-node-use' }, h('span', {}, 'Traffic · up to ' + usd(p.usage, 0) + '/day'),
@@ -185,8 +193,8 @@
         h('td', { class: 'mg-' + tone }, h('b', {}, range(netLo, netHi))), h('td', { class: 'mg-' + tone }, verdict));
     }));
     paintRows();
-    const utilSel = select({ label: 'Concurrency you serve', value: '1', onChange: v => { util = +v; paintRows(); },
-      options: [['1', 'Full reference concurrency', '4 requests at once per Qwen GPU · 8 per GLM instance', '100%'], ['0.75', '3 of 4 slots', 'Partial demonstrated concurrency', '75%'], ['0.5', '2 of 4 slots', 'Half the reference load', '50%'], ['0.25', '1 of 4 slots', 'Minimum that still qualifies', '25%']]
+    const utilSel = select({ label: 'Load test result', value: '1', onChange: v => { util = +v; paintRows(); },
+      options: [['1', 'Passes at the GPU ceiling', 'Proves every stream the class can count', '100%'], ['0.75', 'Three quarters of the ceiling', 'e.g. a PRO 6000 proving 6 Qwen streams', '75%'], ['0.5', 'Half the ceiling', 'e.g. a PRO 6000 proving 4 Qwen streams', '50%'], ['0.25', 'A quarter of the ceiling', 'e.g. a 5090 proving 1 Qwen stream', '25%']]
         .map(([value, name, sub, aside]) => ({ value, name, sub, aside })) });
     const upSel = select({ label: 'Uptime', value: '1', onChange: v => { uptime = +v; paintRows(); },
       options: [['1', '100% uptime', 'Online every epoch'], ['0.98', '98% uptime', 'About 30 min offline a day'], ['0.9', '90% uptime', 'About 2.4 h offline a day']]
@@ -195,12 +203,27 @@
     root.replaceChildren(
       h('div', { class: 'mg-card mg-pad' }, flow, h('p', { class: 'mg-stamp' }, e.estimate ? h('span', { class: 'mg-tag mg-tag-warn' }, 'Estimate') : h('span', { class: 'mg-tag mg-tag-ok' }, 'Live'), ' ', stamp)),
       h('div', { class: 'mg-card mg-mt' },
-        h('div', { class: 'mg-cardhead' }, h('div', {}, h('h3', {}, 'Worked example: one position, one day'), h('p', { class: 'mg-muted' }, 'Capacity pay only. Traffic pay comes on top and depends on real customer requests.')),
+        h('div', { class: 'mg-cardhead' }, h('div', {}, h('h3', {}, 'Worked example: one GPU setup, one day'), h('p', { class: 'mg-muted' }, `Capacity pay only, at today's estimate of ${usd(p.unit)} per unit per day. Traffic pay comes on top and depends on real customer requests.`)),
           h('div', { class: 'mg-controls' }, utilSel, upSel)),
         h('div', { class: 'mg-scroll' }, h('table', { class: 'mg-table' },
           h('thead', {}, h('tr', {}, h('th', { scope: 'col' }, 'Setup'), h('th', { scope: 'col' }, 'Capacity pay'), h('th', { scope: 'col' }, 'Typical rent'), h('th', { scope: 'col' }, 'Net / day'), h('th', { scope: 'col' }, 'Verdict'))), body)),
         h('p', { class: 'mg-fine' }, h('b', {}, 'This is an estimate, not a promise of income. '),
-          `It assumes you hold a paid-roster position all day. Without a position, capacity pay is $0 and you earn only traffic pay. The alpha price moves every block, so ${usd(p.unit)}/unit/day can go up or down. A PRO 6000 on a Qwen position earns the same 1 unit as a 5090: rent the cheaper GPU unless you need the memory. Rent figures are what miners report paying, not quotes.`)));
+          `It assumes you hold paid-roster positions for every unit all day. Without a position, capacity pay is $0 and you earn only traffic pay. There is no fixed price per unit: it moves with the alpha price every block and with the total units on the roster. Units count only after the gateway's load test proves them. Rent figures are what miners report paying, not quotes.`)),
+      loadTestCard());
+  }
+
+  function loadTestCard() {
+    return h('div', { class: 'mg-card mg-pad mg-mt' },
+      h('h3', {}, 'Units come from load tests, not from your GPU count'),
+      h('p', { class: 'mg-muted' }, 'The gateway sends simultaneous synthetic requests to your miner and climbs (1, 2, 4, 6, 8, 12, 16…) until a level fails. A level passes only if every request completes, p95 time to first token stays within the bar, ', FLOORS, ', and sampled outputs match a referee. The highest passed level is your proven concurrency.'),
+      h('div', { class: 'mg-scroll' }, h('table', { class: 'mg-table' },
+        h('thead', {}, h('tr', {}, h('th', { scope: 'col' }, 'GPU class (from the SSH check)'), h('th', { scope: 'col' }, 'Most units per GPU'), h('th', { scope: 'col' }, 'Qwen streams that count'))),
+        h('tbody', {}, ...CEILINGS.map(([n, u, s]) => h('tr', {}, h('th', { scope: 'row' }, n), h('td', {}, String(u)), h('td', {}, String(s))))))),
+      h('ul', { class: 'mg-list' },
+        h('li', {}, 'An RTX 5090 proving 4 Qwen streams earns 1 unit. Proving 16 still earns 1: that is its ceiling.'),
+        h('li', {}, 'An RTX PRO 6000 proving 8 Qwen streams earns 2 units; proving 6 earns 1.5.'),
+        h('li', {}, 'A single B300 proving 8 GLM streams earns the full 4 units of a GLM position.')),
+      h('p', { class: 'mg-small mg-mt-s' }, h('b', {}, 'Re-tests are random and unannounced, '), 'every 12 to 24 hours and after any hardware change. A failed re-test lowers your units from that epoch on. Real customer traffic can never raise your level.'));
   }
 
   /* ---------- 2. Should I rent a GPU? ---------- */
@@ -234,7 +257,7 @@
       rows.length ? null : h('p', { class: 'mg-status mg-status-warn mg-mt-s' }, 'No positions are published right now. Wait for the next preview before renting.'),
       anyFull ? h('p', { class: 'mg-status mg-status-bad mg-mt-s' }, h('b', {}, 'Some models are full.'), ' Pick a model with open positions before you rent a GPU.') : null,
       h('div', { class: 'mg-grid' }, ...rows.map(card)),
-      h('p', { class: 'mg-fine' }, `Positions grow automatically when paid demand stays above ${RULES.growAbove * 100}% of roster capacity. There is no per-operator cap: separate verified GPUs can each hold a position. Paid reserves earn too. `,
+      h('p', { class: 'mg-fine' }, h('b', {}, 'Position counts are set by demand. '), 'They change term to term, so use the live numbers above, not a fixed limit you heard elsewhere. ', `Positions grow automatically when paid demand stays above ${RULES.growAbove * 100}% of roster capacity. There is no per-operator cap: separate verified GPUs can each hold a position. Paid reserves earn too. `,
         h('b', {}, 'Nobody is guaranteed a position'), ': check this before you rent, not after.')].filter(Boolean));
   }
 
@@ -292,6 +315,18 @@
       else add('ok', 'SSH hardware check', `Passed ${hw.checked_at ? et(hw.checked_at) : ''}${hw.gpus && hw.gpus.length ? ' · ' + hw.gpus.length + '× ' + hw.gpus[0].name.replace('NVIDIA ', '') : ''}`);
     }
 
+    // Load test (v2): v2.load_test, else the busiest evidence row's.
+    const lt = v2 && v2.load_test || ((look && look.evidence) || []).map(e => e.load_test).find(Boolean) || null;
+    const assignAt = et(TIMELINE.find(t => t.key === 'assign').at);
+    if (!lt || !lt.last_test_at) add(lt && lt.note ? 'bad' : 'warn', 'Load test', lt && lt.note ? lt.note : 'No load test on record yet. The first one runs once the miner is serving with a passing SSH check (load tests start Wed Dec 9, 6:00 PM EST).',
+      [h('span', {}, `Stay online and idle enough to be tested. No passed load test by ${assignAt} means no units in the first term.`)]);
+    else {
+      const proven = +lt.proven_concurrency || 0, u = +lt.units || 0, cap = lt.ceiling_units;
+      const detail = `Proven ${proven} concurrent stream${proven === 1 ? '' : 's'}${lt.model ? ' on ' + model(lt.model).name : ''} · ${u.toLocaleString('en-US', { maximumFractionDigits: 3 })} unit${u === 1 ? '' : 's'}${cap != null ? ' of a ' + cap + '-unit ceiling' : ''} · last test ${et(lt.last_test_at)}${lt.note ? ' · ' + lt.note : ''}`;
+      if (proven <= 0) add('bad', 'Load test', detail, [h('span', {}, 'The last test passed no level, or its output did not match the pinned model. Check the served config, MTP off, and that vLLM is not out of memory. A new test comes within 12 to 24 hours.')]);
+      else add(cap != null && u < cap ? 'warn' : 'ok', 'Load test', detail, cap != null && u < cap ? [h('span', {}, 'Below your GPU ceiling. Raise the max concurrent requests your miner advertises if the GPU can hold the decode floor; the next random re-test can credit more from the following term.')] : null);
+    }
+
     // Version
     if (miner) {
       const minV = lb.version_policy && lb.version_policy.minimum || RULES.minVersion;
@@ -343,10 +378,10 @@
       [h('span', {}, 'Meet every item above before then. Ties go to 7-day uptime, then SSH history, then verified GPU work.')]);
 
     // Projected
-    const units = member ? member.units : v2 && v2.position ? v2.position.units : ev ? model(ev.model).units : (miner && miner.models && miner.models[0] ? model(miner.models[0]).units : 1);
+    const units = member ? member.units : v2 && v2.position ? v2.position.units : lt && lt.units > 0 ? +lt.units : ev ? model(ev.model).units : (miner && miner.models && miner.models[0] ? model(miner.models[0]).units : 1);
     const proj = v2 && v2.projected_usd_per_day;
     const projLine = proj ? `≈ ${usd(proj.capacity)} capacity + ${usd(proj.traffic)} traffic${proj.leftover ? ' + ' + usd(proj.leftover) + ' leftover' : ''} per day${proj.basis === 'if_assigned' || (!member && !(v2 && v2.position)) ? ' if you win a position' : ''}` : member || (v2 && v2.position) ? `≈ ${usd(p.unit * units)} per day capacity pay, plus traffic` : `If you win a position: ≈ ${usd(p.unit * units)} per day capacity pay. Until then: $0 capacity, traffic pay only`;
-    add('info', 'Projected v2 earnings', projLine + '. Estimate, not a promise: the alpha price moves.');
+    add('info', 'Projected v2 earnings', projLine + '. Estimate, not a promise: the alpha price, total roster units and your load-tested units all move.');
 
     const bad = items.filter(i => i.state === 'bad').length, wait = items.filter(i => i.state === 'warn').length;
     out.replaceChildren(
@@ -427,9 +462,12 @@
       ['Does KYC matter if I am not doing ZDR?', 'No. Open positions need no KYC and no agreement. Only ZDR positions, which serve zero-data-retention customers, need Sumsub plus the operator agreement.'],
       ['Why do burns happen?', 'In v2 only penalties burn. The main one: running a miner older than the minimum version cuts your pay by 50%, and that half is burned. Unused budget, such as an empty position, goes to miners holding roster positions instead of burning.'],
       ['I am outside the US. Is latency a problem?', `Rarely. The bar is p95 completion under ${RULES.maxP95 / 60} minutes per request, and network distance adds well under a second. Ranking uses 7-day uptime, SSH history and verified GPU work, not ping. Requests that ask for the fastest miner may favour closer GPUs, which can lower traffic pay slightly.`],
-      ['I have several GPUs. How does that work?', 'One GPU = one hotkey, and each hotkey can hold one position. There is no per-operator cap, so 4 GPUs can hold 4 Qwen positions, each on its own hotkey. A model that needs several GPUs in one instance (GLM, 4 GPUs) is one hotkey and one position worth 4 units.'],
-      ['How does GLM 5.3 Flash work?', 'A GLM position is one model instance across 4 Blackwell GPUs, credited as 4 units, so it earns 4× a Qwen position when you serve its full concurrency (8 requests at once). It is the most expensive to rent: check the worked example and open positions first.'],
-      ['When do I start earning?', `Capacity pay starts when you hold a position (v2 live: ${et(launch_())}). Capacity credit vests after ${RULES.vestingHours} hours without an outage, so a brand-new hotkey is not paid out on day one. Traffic pay starts with your first paid request.`],
+      ['How many units does my GPU earn?', 'As many as it proves in the gateway\'s load test, up to its class ceiling: RTX 5090 1, RTX PRO 6000 or H100 2, H200 3, B200 or B300 4. One unit is 4 Qwen streams at once. A GPU that proves more than one unit fills several reference positions in the same model.'],
+      ['How do load tests work?', `The gateway sends simultaneous synthetic requests and climbs until a level fails. A level passes only if every request completes, p95 time to first token is within the bar, it meets ${FLOORS}, and sampled outputs match a referee. Re-tests come at random every 12 to 24 hours and after any hardware change. A failed re-test lowers your units; real traffic never raises them.`],
+      ['I have several GPUs. How does that work?', 'One GPU = one hotkey. There is no per-operator cap. Hotkeys on one IP, coldkey or person are load-tested together, so one GPU cannot answer for two hotkeys.'],
+      ['How does GLM 5.3 Flash work?', 'A full GLM position is 4 units at 8 streams at once. A single B300 that proves 8 GLM streams earns all 4. Four RTX 5090s also have a ceiling of 4, but earn only what they prove: 4 GLM streams is 2 units.'],
+      ['How many Qwen positions are there?', 'It depends on demand. Position counts are sized from the last 7 days of paid traffic and change term to term. See the live open positions on this page for today\'s numbers.'],
+      ['When do I start earning?', `Be online by ${et(TIMELINE.find(t => t.key === 'loadtest').at)}, when load tests start: no passed load test by ${et(TIMELINE.find(t => t.key === 'assign').at)} means no units in the first term. Capacity pay starts when you hold a position (v2 live: ${et(launch_())}). Capacity credit vests after ${RULES.vestingHours} hours without an outage, so a brand-new hotkey is not paid out on day one. Traffic pay starts with your first paid request.`],
       ['How does vesting work? What does an outage cost?', `Capacity credit vests once a hotkey has run ${RULES.vestingHours} hours without an outage. An outage forfeits only that hotkey's still-pending credit: credit that already vested stays yours, and your other hotkeys are not affected.`],
       ['PRO 6000 Qwen4 checks failing?', 'The reference outputs are being re-taken with MTP off before launch. Keep MTP off per the published config.'],
       ['Can the split change after launch?', `Not for ${RULES.frozenMonths} months. 41% to miners, 75% capacity / 25% traffic is frozen until ${etDate(TIMELINE.find(t => t.key === 'frozen').at)}. Position counts can still grow with demand.`],
@@ -458,7 +496,7 @@
     },
     hardware: hk => ({ hotkey: hk, checked: true, mode: 'active', ok: true, failures: [], gpus: [{ name: 'NVIDIA GeForce RTX 5090' }], checked_at: new Date(Date.now() - 3 * 36e5).toISOString() }),
     lookup: hk => ({ hotkey: hk, evidence: [{ model: 'qwen/qwen4-35b-a3b-abliterated', progress: { requests: 87, required_requests: 100, observed_slots: 3, success: 0.996, p95_completion_seconds: 41 } }],
-      v2: { tier: 'open', kyc: 'none', agreement: false, uptime_7d: 0.994, vesting: { hours: 41, of: 72 }, position: null, rank: { model: 'qwen/qwen4-35b-a3b-abliterated', rank: 3, positions: 5 }, challenge: null,
+      v2: { tier: 'open', kyc: 'none', agreement: false, uptime_7d: 0.994, vesting: { hours: 41, of: 72 }, load_test: { model: 'qwen/qwen4-35b-a3b-abliterated', proven_concurrency: 4, units: 1, ceiling_units: 1, last_test_at: new Date(Date.now() - 9 * 36e5).toISOString(), note: null }, position: null, rank: { model: 'qwen/qwen4-35b-a3b-abliterated', rank: 3, positions: 5 }, challenge: null,
         projected_usd_per_day: { capacity: 28.1, traffic: 3.4, leftover: 1.2, basis: 'if_assigned' } } }),
   };
 
@@ -473,7 +511,7 @@ color:var(--mg-ink2);font-size:14px;line-height:1.55}
 .mg code{font:12.5px/1.5 var(--mg-mono)}
 .mg-card{border:1px solid #000;border-radius:14px;background:var(--mg-card);box-shadow:var(--mg-shadow)}
 .mg-pad{padding:20px}.mg-mt{margin-top:14px}.mg-mt-s{margin-top:10px}
-.mg-muted{color:var(--mg-muted)}.mg-small{font-size:12.5px;color:var(--mg-muted)}.mg-fine{margin-top:14px;max-width:86ch;color:var(--mg-muted);font-size:12.5px;line-height:1.6}.mg-fine b{color:var(--mg-ink2)}
+.mg-muted{color:var(--mg-muted)}.mg-list{margin:12px 0 0;padding-left:18px;display:grid;gap:4px}.mg-list li{color:var(--mg-ink2)}.mg-small{font-size:12.5px;color:var(--mg-muted)}.mg-fine{margin-top:14px;max-width:86ch;color:var(--mg-muted);font-size:12.5px;line-height:1.6}.mg-fine b{color:var(--mg-ink2)}
 .mg-ok{color:var(--mg-ok)}.mg-warn{color:var(--mg-warn)}.mg-bad{color:var(--mg-bad)}
 .mg-tag{display:inline-flex;align-items:center;height:20px;padding:0 8px;margin-left:6px;border:1px solid var(--mg-line2);border-radius:999px;color:var(--mg-muted);font-size:11px;font-weight:510;vertical-align:1px;white-space:nowrap}
 .mg-stamp .mg-tag:first-child{margin-left:0}
