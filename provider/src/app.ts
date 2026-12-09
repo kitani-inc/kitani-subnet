@@ -300,12 +300,31 @@ export function createApp(deps: Deps) {
   const siteCsp = "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
   const adminCsp = "default-src 'self'; img-src 'self' blob: data:; frame-src 'self' blob:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 
+  // Public gateway data for the miner guide (same-origin, so the portal CSP stays connect-src 'self').
+  // Only fixed public paths are forwarded; a hotkey must be a valid SS58 address.
+  async function subnet(path: string, hotkey: string | null): Promise<Response> {
+    const hk = hotkey ?? '';
+    if (hotkey !== null && !/^5[1-9A-HJ-NP-Za-km-z]{47}$/.test(hk)) throw bad('That is not a valid hotkey address.');
+    const target = path === 'leaderboard' ? '/v1/subnet/leaderboard'
+      : path === 'economics' ? '/v1/subnet/economics'
+      : path === 'capacity' ? '/v1/subnet/leaderboard?view=capacity' + (hotkey !== null ? '&hotkey=' + hk : '')
+      : /^hardware\/5[1-9A-HJ-NP-Za-km-z]{47}$/.test(path) ? '/v1/subnet/' + path : null;
+    if (!target) return json({ error: 'Not found' }, 404);
+    try {
+      return json(await deps.gateway(target), 200, { 'cache-control': hotkey !== null || path.startsWith('hardware') ? 'no-store' : 'public, max-age=30' });
+    } catch {
+      return json({ error: 'Subnet data temporarily unavailable' }, 503);
+    }
+  }
+
   async function handle(r: Request): Promise<Response> {
     const url = new URL(r.url), p = url.pathname, m = r.method;
     if (m === 'GET' && (p === '/' || p === '/index.html')) return page('index.html', siteCsp);
     if (m === 'GET' && p === '/favicon.svg') return new Response(Bun.file(deps.publicDir + p), { headers: { ...headers, 'content-type': 'image/svg+xml' } });
     if (m === 'GET' && p === '/admin') return page('admin.html', adminCsp);
     if (m === 'GET' && (p === '/portal-ui.js' || p === '/kitani-sans.woff2' || p === '/inter-variable.woff2')) return new Response(Bun.file(deps.publicDir + p), { headers: { ...headers, 'content-type': p.endsWith('.js') ? 'text/javascript' : 'font/woff2' } });
+    if (m === 'GET' && p === '/miner-guide.js') return new Response(Bun.file(deps.publicDir + p), { headers: { ...headers, 'content-type': 'text/javascript', 'cache-control': 'public, max-age=300' } });
+    if (m === 'GET' && p.startsWith('/api/subnet/')) return subnet(p.slice('/api/subnet/'.length), url.searchParams.get('hotkey'));
     if (m === 'GET' && p === '/portal.css') return new Response(Bun.file(deps.publicDir + '/portal.css'), { headers: { ...headers, 'content-type': 'text/css' } });
     if (m === 'GET' && p === '/api/wallet') {
       const raw = url.searchParams.get('address') ?? '';

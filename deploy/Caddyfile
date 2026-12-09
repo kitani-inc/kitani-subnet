@@ -7,7 +7,7 @@
 		not remote_ip {$API_HOST_IP}
 	}
 	respond @internal_denied 404
-	@other not path /v1/registry-snapshot / /leaderboard /favicon.svg /fonts/*.woff2 /services.json /health /v1/subnet/miner /v1/subnet/hardware/* /v1/subnet/epochs/latest /v1/subnet/leaderboard /internal/*
+	@other not path /v1/registry-snapshot / /leaderboard /favicon.svg /miner-guide.js /fonts/*.woff2 /services.json /health /v1/subnet/miner /v1/subnet/hardware/* /v1/subnet/epochs/latest /v1/subnet/leaderboard /v1/subnet/economics /internal/*
 	respond @other `{"error":{"message":"Not found. The Kitani API is at https://api.kitani.ai/v1","type":"not_found"}}` 404
 	# Minimal landing page; everything else is the gateway.
 	handle /v1/registry-snapshot {
@@ -30,6 +30,12 @@
 		file_server
 	}
 	# Debot Store listing (registered on chain with set_service).
+	# The miner guide (pay, open positions, hotkey checklist, setup, timeline, FAQ). provider.kitani.ai serves a copy.
+	handle /miner-guide.js {
+		root * /srv/site
+		header Cache-Control "public, max-age=300"
+		file_server
+	}
 	handle /favicon.svg {
 		root * /srv/site
 		file_server
