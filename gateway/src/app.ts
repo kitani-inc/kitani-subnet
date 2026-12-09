@@ -10,7 +10,7 @@ import { minerChoice, type MinerChoice } from './lib/chunk';
 import { encodeEvent, DONE } from './lib/sse';
 import { ApiError, publicError } from './lib/errors';
 import type { ContextLimits } from './context';
-import { ALL, OPEN, PRIVATE, clientRejection, type Hub, type Socket } from './hub';
+import { ALL, OPEN, PRIVATE, clientRejection, type FreeEligibility, type Hub, type Socket } from './hub';
 import type { Epochs } from './scoring';
 import type { SpotChecker } from './spot';
 import { MIN_SPOT_POSITIONS, minerRequest, type Position } from './verify';
@@ -24,6 +24,7 @@ const MAX_OUTPUT = 32_768;
 const DEFAULT_OUTPUT = 4_096;
 
 export interface AppDeps {
+  freeEligible?: FreeEligibility;
   paidRosters?: PaidRosters;
   /** SN132 v2 roster (KITANI_V2_FROM_EPOCH). Takes over the capacity view and hotkey lookup when set. */
   rostersV2?: PaidRostersV2;
@@ -159,7 +160,7 @@ function sameKey(a: string, b: string) {
  * enforces their limits, reserves and settles the bill, and falls back to managed capacity on 429. The gateway
  * picks a miner, counts usage itself (miner-reported usage is ignored) and returns it for api2 to bill.
  */
-export async function chat(deps: AppDeps, request: Request, zdr=false): Promise<Response> {
+export async function chat(deps: AppDeps, request: Request, zdr=false, free=false): Promise<Response> {
   const started = performance.now();
   const token = request.headers.get('authorization')?.match(/^Bearer\s+(\S+)$/i)?.[1];
   if (!deps.internalKey || !token || !sameKey(token, deps.internalKey)) throw new ApiError(401, 'Unauthorized.', 'authentication_error');
@@ -168,6 +169,9 @@ export async function chat(deps: AppDeps, request: Request, zdr=false): Promise<
   if (!JOB_ID.test(jobId)) throw new ApiError(422, 'x-kitani-job-id is required.');
   let body: ChatRequest;
   try { body = validateChat(await request.json()); } catch (e) { if (e instanceof ApiError) throw e; throw new ApiError(422, 'Invalid JSON body.'); }
+  if (free && !['qwen/qwen4-35b-a3b','qwen/qwen4-35b-a3b-uncensored','qwen/qwen4-35b-a3b-abliterated','qwen/qwen3.8-27b-uncensored'].includes(body.model))
+    throw new ApiError(403, 'This model requires paid traffic.');
+  const priority = free ? {free:deps.freeEligible ?? (() => undefined)} : 'paid';
   const tiers = tiersFor(request, zdr?'open':deps.defaultTier);
   // `X-Kitani-Routing: ttft` (api2's ttft-first mode): prefer the miner with the lowest measured time to first token.
   const fastest = request.headers.get('x-kitani-routing')?.trim().toLowerCase() === 'ttft';
@@ -202,7 +206,7 @@ export async function chat(deps: AppDeps, request: Request, zdr=false): Promise<
     const linked = deps.hub.linkedHotkeys(avoid);
     if (linked.size && !exclude) deps.metrics?.inc('kitani_subnet_self_linked_skips_total');
     const skip = linked.size ? new Set([...linked, ...(exclude ?? [])]) : exclude;
-    return deps.hub.pick(body.model,tiers,skip,allowed,affinityKey(body, customer),fastest,window && !exclude ? hot=>count(hot,'eligible') : undefined);
+    return deps.hub.pick(body.model,tiers,skip,allowed,affinityKey(body, customer),fastest,window && !exclude ? hot=>count(hot,'eligible') : undefined, priority);
   };
   if (!deps.hub.models(tiers).includes(body.model)) throw unavailable(`No subnet miner serves ${body.model}.`);
   if (Number(body.n ?? 1) !== 1) throw new ApiError(422, 'n must be 1.');
@@ -215,6 +219,12 @@ export async function chat(deps: AppDeps, request: Request, zdr=false): Promise<
   const inputTokens = band ? Math.ceil((band.floor + band.ceiling) / 2) : estimatePrompt(body);
   const reservedHeader = Number(request.headers.get('x-kitani-input-reserved'));
   const reservedInput = Number.isSafeInteger(reservedHeader) && reservedHeader > 0 ? reservedHeader : estimatePrompt(body);
+  // api2 sets this flag only when the byte bound exceeds the free account's input limit.
+  // Require the locally pinned tokenizer before admitting such a request.
+  if (free && request.headers.get('x-kitani-check-prompt-limit') === '1' &&
+      (!band || !Number.isSafeInteger(reservedHeader) || band.ceiling > reservedHeader)) {
+    throw unavailable('Free input token limit could not be satisfied.');
+  }
   try { maxOutput = await deps.context.checkContext(body.model, inputTokens, maxOutput, explicit); }
   catch { throw unavailable('Request does not fit the subnet context window.'); }
   if (zdr && deps.supportWindow) deps.supportWindow.zdrPicks++;
@@ -261,7 +271,7 @@ export async function chat(deps: AppDeps, request: Request, zdr=false): Promise<
           // Same normalization as routing: prompt-adjusted time to first token from dispatch to this miner.
           firstTokenMs = (performance.now()-dispatchedAt) / (1 + Math.max(0, inputTokens-1000)/4000);
           deps.metrics?.observe('kitani_subnet_ttft_seconds', (performance.now()-started)/1000,{tier});
-        }})[Symbol.asyncIterator]();
+        }}, priority)[Symbol.asyncIterator]();
       // Served means generated: read (and hold) chunks until one carries output the customer receives. A stream that
       // ends first (no chunk, or only empty, role, finish, usage or malformed chunks) served nothing: next miner.
       head = [];
@@ -274,6 +284,7 @@ export async function chat(deps: AppDeps, request: Request, zdr=false): Promise<
       served = true;
       break;
     } catch (error) {
+      if (free) throw unavailable('Free subnet capacity is unavailable.');
       const status = clientRejection(error);
       if (status && rejected?.status === status) {
         rejected = undefined;
@@ -305,14 +316,14 @@ export async function chat(deps: AppDeps, request: Request, zdr=false): Promise<
     deps.metrics?.inc('kitani_subnet_usage_source_total', { source: counter.source() });
     // Credit is the amount api2 finally charges for this job, looked up when the epoch closes.
     if (counter.uncheckable()) deps.metrics?.inc('kitani_subnet_uncheckable_total', { tier });
-    else await deps.epochs.recordServed(jobId, minerHotkey, body.model, {zdr, region: /^[A-Z]{2}$/.test(country) ? country : undefined, ttftMs: firstTokenMs})
+    else if (!free) await deps.epochs.recordServed(jobId, minerHotkey, body.model, {zdr, region: /^[A-Z]{2}$/.test(country) ? country : undefined, ttftMs: firstTokenMs})
       .catch(e => console.error('record served', e));
-    if (counter.missingLogprobs()) {
+    if (!free && counter.missingLogprobs()) {
       // A real model server always sends the logprobs it was asked for: this miner is dodging spot checks.
       deps.metrics?.inc('kitani_subnet_missing_logprobs_total', { tier });
       await deps.epochs.recordCheck(minerHotkey, 'spot', false, body.model, 'missing_logprobs').catch(e => console.error('record check', e));
       deps.hub.penalize(minerHotkey, body.model, 'missing_logprobs');
-    } else if(!zdr) deps.spot?.maybe(body.model, upstream, minerHotkey, tier, positions);
+    } else if(!free && !zdr) deps.spot?.maybe(body.model, upstream, minerHotkey, tier, positions);
     // ZDR conversations are never retained for or replayed to spot verifiers/reference workers.
     deps.metrics?.inc('kitani_subnet_completion_tokens_total', { tier }, completion);
     // Never bill above the input api2 reserved for this job (its settlement refuses more); api2 sends that
@@ -497,6 +508,8 @@ export function serve(deps: AppDeps, port: number) {
         if (url.pathname === '/v1/subnet/leaderboard' && request.method === 'GET')
           return Response.json(await leaderboard(deps), { headers: { 'cache-control': 'public, max-age=30' } });
         // Customers use api.kitani.ai; only api2 calls this, with the internal key.
+        if (url.pathname === '/internal/v1/free/chat/completions' && request.method === 'POST') return await chat(deps, request, false, true);
+        if (url.pathname === '/internal/v1/free/zdr/chat/completions' && request.method === 'POST') return await chat(deps, request, true, true);
         if (url.pathname === '/internal/v1/zdr/chat/completions' && request.method === 'POST') return await chat(deps, request, true);
         if (url.pathname === '/internal/v1/chat/completions' && request.method === 'POST') return await chat(deps, request);
         if (url.pathname === '/internal/v1/models' && request.method === 'GET') {
