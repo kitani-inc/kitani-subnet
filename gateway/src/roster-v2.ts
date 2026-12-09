@@ -73,6 +73,41 @@ export async function tierDemand(sql: SQL, now: number, wallets: string[]): Prom
   }));
 }
 
+/** Sorted GPU classes of an SSH result, or null when any GPU's class is unknown. */
+export function classKey(gpus: unknown): string | null {
+  const list = Array.isArray(gpus) ? gpus.map((g: any) => g?.class ?? null) : [];
+  return list.length && list.every(c => typeof c === 'string' && c) ? [...list].sort().join(',') : null;
+}
+
+/**
+ * Start of the unbroken run of passing SSH results on the same GPU classes that ends at the registration, or
+ * undefined when the last result before the registration was on different hardware. `history` is oldest first.
+ */
+export function sameClassSince(history: readonly {at: number; classes: string | null}[], classes: string): number | undefined {
+  let start: number | undefined;
+  for (const h of history) start = h.classes === classes ? start ?? h.at : undefined;
+  return start;
+}
+
+/**
+ * Evidence carry-over after a re-registration on the same GPU classes. Rented GPUs are often reclaimed, so a
+ * miner that moves to identical hardware keeps the requests counted since its same-class run began, but only
+ * for a model whose first load test on the new hardware passes at or above the level last proven before the
+ * move (`prior`, per model). A different class starts again from the registration, as before.
+ */
+export async function carriedEvidence(sql: SQL, hotkey: string, gpus: unknown, regAt: number, now: number):
+  Promise<{since: number; prior: Map<string, number>} | undefined> {
+  const classes = classKey(gpus);
+  if (!classes || regAt <= now - WEEK_MS) return undefined;
+  const history = await sql`SELECT checked_at,gpus FROM subnet_hardware_results WHERE hotkey=${hotkey} AND mode='active' AND ok
+    AND checked_at>=${new Date(now - WEEK_MS)} AND checked_at<${new Date(regAt)} ORDER BY checked_at`;
+  const since = sameClassSince(history.map((h: any) => ({at: new Date(h.checked_at).getTime(), classes: classKey(h.gpus)})), classes);
+  if (since === undefined) return undefined;
+  const prior = await exists(sql, 'subnet_load_tests') ? await sql`SELECT DISTINCT ON (model) model,proven FROM subnet_load_tests
+    WHERE hotkey=${hotkey} AND conclusive AND tested_at>=${new Date(since)} AND tested_at<${new Date(regAt)} ORDER BY model,tested_at DESC` : [];
+  return {since, prior: new Map(prior.map((r: any) => [r.model, Number(r.proven)]))};
+}
+
 /**
  * Pass/fail checks and ranking evidence for live miners. Metadata only: no prompt, response, key, IP or email.
  * Open positions need no identity verification. ZDR positions need production Sumsub and a signed agreement.
@@ -121,8 +156,10 @@ export async function rosterCandidatesV2(sql: SQL, live: readonly Live[], now: n
     const kyc: V2Candidate['kyc'] = identity || enrolled?.approved ? 'verified' : enrolled?.approved === false ? 'pending' : 'none';
     const work = rounds ? (await sql`SELECT count(*) FILTER(WHERE jsonb_exists(coalesce(rates->'rates',rates),${miner.hotkey}))::float8/nullif(count(*),0) r
       FROM subnet_capacity_rounds WHERE observed_at>=${new Date(now - WEEK_MS)}`)[0]?.r : 0;
-    const since = new Date(Math.max(now - WEEK_MS, new Date(row.registered_at).getTime()));
-    const evidence = await sql`WITH j AS (
+    // Evidence counts from the current registration. A move to the same GPU class can keep the earlier evidence (see carriedEvidence).
+    const regAt = new Date(row.registered_at).getTime();
+    const carry = await carriedEvidence(sql, miner.hotkey, row.gpus, regAt, now);
+    const evidenceSince = async (since: Date) => await sql`WITH j AS (
       SELECT s.model,s.region,s.normalized_ttft_ms ttft,j.status,coalesce(nullif(j.claimed_at,''),j.created_at)::timestamptz started,nullif(j.completed_at,'')::timestamptz ended
       FROM subnet_served s JOIN jobs j ON j.id=s.job_id JOIN api_keys k ON k.id=j.api_key_id
       WHERE s.hotkey=${miner.hotkey} AND s.created_at>=${since} AND j.charged_cost_usd>0 AND ${funded(sql)} AND ${linkedFilter(sql, wallets)}
@@ -137,11 +174,21 @@ export async function rosterCandidatesV2(sql: SQL, live: readonly Live[], now: n
     busy AS(SELECT model,at,sum(sum(d)) OVER(PARTITION BY model ORDER BY at) active FROM ev GROUP BY model,at),
     peaks AS(SELECT model,max(active)::int peak FROM busy GROUP BY model)
     SELECT stats.*,peaks.peak FROM stats LEFT JOIN peaks USING(model)`;
+    const regSince = new Date(Math.max(now - WEEK_MS, regAt));
+    const evidence = await evidenceSince(regSince);
+    // Keep the pre-move evidence only for models whose load test on the new hardware passed at or above the previous proven level.
+    const keeps = (model: string) => {
+      const test = proven.get(`${miner.hotkey}|${model}`);
+      return !!carry && !!test && test.hardware === hwKey && test.testedAt >= regAt && test.proven >= Math.max(1, carry.prior.get(model) ?? 0);
+    };
+    const carriedSince = carry && miner.models.some(keeps) ? new Date(Math.max(now - WEEK_MS, carry.since)) : undefined;
+    const carried = carriedSince ? await evidenceSince(carriedSince) : [];
     const zdr = !!identity;
     progress.set(miner.hotkey, zdr ? 'Eligible for ZDR and open positions.' : 'Eligible for open positions. ZDR positions need Sumsub verification and the signed operator agreement.');
     for (const model of miner.models) {
       if (!MODEL_SPECS.some(t => t.model === model)) continue;
-      const e = evidence.find((r: any) => r.model === model);
+      const kept = !!carriedSince && keeps(model);
+      const e = (kept ? carried : evidence).find((r: any) => r.model === model);
       const us = Number(e?.us_n ?? 0) >= V2.minTimedSamples, all = Number(e?.all_n ?? 0) >= V2.minTimedSamples;
       // Load-test evidence for the current hardware only. A test older than 72 hours counts only up to what customers confirmed.
       const test = proven.get(`${miner.hotkey}|${model}`), peak = Number(e?.peak ?? 0);
@@ -153,7 +200,7 @@ export async function rosterCandidatesV2(sql: SQL, live: readonly Live[], now: n
         observedSlots: peak, requests: Number(e?.requests ?? 0), success: Number(e?.success ?? 0), p95Seconds: Number(e?.p95 ?? 0),
         uptime7d: Math.min(1, Number(row.up) / expected), sshPassRate: Number(row.ssh ?? 0), gpuWorkRate: Number(work ?? 0),
         ttftP95Ms: us ? Number(e.us_p95) : all ? Number(e.all_p95) : null, ttftMedianMs: us ? Number(e.us_p50) : all ? Number(e.all_p50) : null,
-        latencyBasis: us ? 'us' : all ? 'all' : 'none', kyc, agreement: !!row.agreement, sshHistoryDays: Number(row.ssh_days ?? 0)});
+        latencyBasis: us ? 'us' : all ? 'all' : 'none', evidenceSince: (kept ? carriedSince! : regSince).toISOString(), evidenceCarried: kept, kyc, agreement: !!row.agreement, sshHistoryDays: Number(row.ssh_days ?? 0)});
     }
   }
   return out;
@@ -312,7 +359,8 @@ export class PaidRostersV2 {
       const units = member?.units ?? (fail ? 0 : unitsFor(c.model, c.provenSlots, c.ceilingUnits));
       return {model: c.model, load_test: loadTestOf(c), assigned: member ? {tier: member.tier, role: member.role, rank: member.rank, units: member.units, incumbent: member.incumbent} : null,
         tiers, qualification: fail ?? 'Qualified for selection', qualified: !fail,
-        progress: {requests: c.requests, required_requests: V2.minRequests, success: c.success, p95_completion_seconds: c.p95Seconds, observed_slots: c.observedSlots},
+        progress: {requests: c.requests, required_requests: V2.minRequests, success: c.success, p95_completion_seconds: c.p95Seconds, observed_slots: c.observedSlots,
+          evidence_since: c.evidenceSince ?? null, carried_from_previous_hardware: !!c.evidenceCarried},
         uptime_7d: c.uptime7d, ssh_pass_rate_7d: c.sshPassRate, gpu_work_rate_7d: c.gpuWorkRate,
         normalized_ttft_ms: {p95: c.ttftP95Ms, median: c.ttftMedianMs, basis: c.latencyBasis, bar_p95: this.o.barMs},
         projected_v2: this.projection(member ? member.units : 0, hotkey, plan), projected_v2_if_assigned: member ? undefined : this.projection(units, hotkey, plan)};

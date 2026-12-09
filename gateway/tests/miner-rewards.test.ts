@@ -7,7 +7,7 @@ import { allocateRewards, minerPoolQuote, rewardMode, rewardSettlement, storeCap
 import { Epochs } from '../src/scoring';
 import { initializeTestDatabase, testDatabase } from './db';
 import { planRosterV2, sizeTargets } from '../src/emissions-v2';
-import { PaidRostersV2, personMap } from '../src/roster-v2';
+import { PaidRostersV2, personMap, rosterCandidatesV2, sameClassSince, classKey } from '../src/roster-v2';
 
 test('capacity is independent of spend, split hotkeys cannot double the same measured rate, and unearned usage burns', () => {
   const calc = (parts: number[], cash: bigint) =>
@@ -650,4 +650,57 @@ test('v2 roster service: tiers from real evidence, US latency bar, publication 2
   expect(JSON.stringify(view)).not.toContain(A);                       // no coldkeys or GPU ids in the public view
   expect(JSON.stringify(view)).not.toContain('GPU-');
   await sql`DELETE FROM subnet_paid_rosters WHERE plan->>'policy'='demand-roster-v2'`;
+});
+
+test('v2 evidence carry-over: same GPU class keeps pre-move requests once the new load test matches the old level', () => {
+  expect(classKey([{class: 'rtx5090'}, {class: 'h100'}])).toBe('h100,rtx5090');
+  expect(classKey([{class: 'rtx5090'}, {}])).toBeNull();                 // an unknown class never carries evidence
+  const r = (at: number, classes: string | null) => ({at, classes});
+  expect(sameClassSince([r(1, 'h100'), r(2, 'rtx5090'), r(3, 'rtx5090')], 'rtx5090')).toBe(2);
+  expect(sameClassSince([r(1, 'rtx5090'), r(2, 'h100')], 'rtx5090')).toBeUndefined();   // the hardware just before the move differed
+  expect(sameClassSince([], 'rtx5090')).toBeUndefined();
+});
+
+test('v2 evidence carry-over from the database: same class, new test at or above the old level, fresh SSH', async () => {
+  const now = Date.now(), H = 3600000, D = 24 * H, QWEN = 'qwen/qwen4-35b-a3b';
+  await sql.unsafe(`ALTER TABLE jobs ADD COLUMN IF NOT EXISTS created_at text, ADD COLUMN IF NOT EXISTS claimed_at text, ADD COLUMN IF NOT EXISTS completed_at text;`);
+  const hk = (c: string) => '5' + c.repeat(47);
+  const oldReg = new Date(now - 5 * D), newReg = new Date(now - D);
+  // [hotkey, class before the move, class after, proven on the new hardware (null: not yet tested)]
+  const cases = [[hk('p'), 'rtx5090', 'rtx5090', 4], [hk('q'), 'rtx5090', 'rtx5090', 2], [hk('r'), 'rtxpro6000', 'rtx5090', 4], [hk('s'), 'rtx5090', 'rtx5090', null]] as const;
+  let job = 0;
+  for (const [n, [hotkey, before, after, proven]] of cases.entries()) {
+    const gpu = (tag: string) => `GPU-${tag}${String(n).repeat(7)}-0000-0000-0000-000000000000`;
+    const oldGpu = gpu('a'), newGpu = gpu('b');
+    await sql`INSERT INTO subnet_hardware_hosts(hotkey,host,port,login,signed_at,signature,registered_at) VALUES(${hotkey},'h',22,'kitani',${newReg},'s',${newReg})`;
+    for (const at of [now - 4 * D, now - 3 * D, now - 2 * D]) await sql`INSERT INTO subnet_hardware_results(hotkey,mode,ok,gpus,trigger,checked_at)
+      VALUES(${hotkey},'active',true,${JSON.stringify([{uuid: oldGpu, class: before}])}::text::jsonb,'schedule',${new Date(at)})`;
+    await sql`INSERT INTO subnet_hardware_results(hotkey,mode,ok,gpus,trigger,checked_at) VALUES(${hotkey},'active',true,${JSON.stringify([{uuid: newGpu, class: after}])}::text::jsonb,'changed',${new Date(now - H)})`;
+    await sql`INSERT INTO subnet_gpu_claims(uuid,hotkey,last_seen) VALUES(${newGpu},${hotkey},${new Date(now)})`;
+    // Proven 4 before the move; the new hardware's test (if any) is what decides.
+    await sql`INSERT INTO subnet_load_tests(hotkey,model,tested_at,conclusive,proven,units,ceiling_units,advertised,hardware,output_check,levels,group_hotkeys)
+      VALUES(${hotkey},${QWEN},${new Date(now - 3 * D)},true,4,1,1,4,${hardwareKey(oldReg, [oldGpu])},'pass','[]'::jsonb,'[]'::jsonb)`;
+    if (proven !== null) await sql`INSERT INTO subnet_load_tests(hotkey,model,tested_at,conclusive,proven,units,ceiling_units,advertised,hardware,output_check,levels,group_hotkeys)
+      VALUES(${hotkey},${QWEN},${new Date(now - 2 * H)},true,${proven},${proven / 4},1,4,${hardwareKey(newReg, [newGpu])},'pass','[]'::jsonb,'[]'::jsonb)`;
+    await sql`INSERT INTO subnet_checks(hotkey,epoch,kind,ok,detail,created_at) VALUES(${hotkey},1,'liveness',true,'miner_version=0.2.5',${new Date(now - 60000)})`;
+    await sql`INSERT INTO api_keys VALUES(${'kc-' + hotkey},${'buyer-c-' + hotkey}) ON CONFLICT DO NOTHING`;
+    // 30 customer requests before the move (day 3) and 5 after it.
+    for (const start of [...Array.from({length: 30}, (_, i) => now - 3 * D + i * 60000), ...Array.from({length: 5}, (_, i) => now - 12 * H + i * 60000)]) {
+      const id = 'carry-' + job++;
+      await sql`INSERT INTO jobs(id,api_key_id,status,charged_cost_usd,created_at,completed_at) VALUES(${id},${'kc-' + hotkey},'completed',1,${new Date(start).toISOString()},${new Date(start + 5000).toISOString()})`;
+      await sql`INSERT INTO subnet_served(job_id,hotkey,model,epoch,usd,zdr,region,normalized_ttft_ms,created_at) VALUES(${id},${hotkey},${QWEN},1,0,false,'US',800,${new Date(start)})`;
+      await sql`INSERT INTO subnet_funding_events(job_id,delta,funded_at,occurred_at) VALUES(${id},1000000,${new Date(start)},${new Date(start)})`;
+    }
+  }
+  const live = cases.map(([hotkey]) => ({hotkey, owner: hotkey.replace('5', '6'), models: [QWEN]}));
+  const out = await rosterCandidatesV2(sql, live, now, new Map(), {livenessSeconds: 300, wallets: []});
+  const by = new Map(out.map(c => [c.hotkey, c]));
+  // Same class, new test matches the old level: all 35 requests count, from the start of the same-class run.
+  expect(by.get(cases[0][0])).toMatchObject({requests: 35, evidenceCarried: true, evidenceSince: new Date(now - 4 * D).toISOString(), provenSlots: 4});
+  // Same class but the new test proved less (2 < 4): only post-move evidence.
+  expect(by.get(cases[1][0])).toMatchObject({requests: 5, evidenceCarried: false, evidenceSince: newReg.toISOString(), provenSlots: 2});
+  // A different class resets, whatever the new test proves.
+  expect(by.get(cases[2][0])).toMatchObject({requests: 5, evidenceCarried: false});
+  // No test on the new hardware yet: nothing carries over, and the old level does not count.
+  expect(by.get(cases[3][0])).toMatchObject({requests: 5, evidenceCarried: false, provenSlots: 0});
 });

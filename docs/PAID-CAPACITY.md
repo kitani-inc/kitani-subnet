@@ -196,8 +196,8 @@ A candidate must pass all of these checks. None of them is a ranking.
 3. A passing **active SSH hardware check** after the current registration, no older than 24 hours, and every
    claimed GPU still belongs to this hotkey (one GPU per hotkey).
 4. No failed non-admission verification (spot check, recheck, attestation) in the last 24 hours.
-5. Qualification evidence since `max(now − 7 days, hardware registration)`, counting only completed, charged,
-   net-funded, non-miner-linked jobs:
+5. Qualification evidence since `max(now − 7 days, hardware registration)`, or earlier after a same-class move
+   (see "Moving to the same GPU class" below), counting only completed, charged, net-funded, non-miner-linked jobs:
    - at least 100 requests;
    - at least 99% of settled requests completed;
    - p95 completion time of 180 s or less;
@@ -209,6 +209,27 @@ A candidate must pass all of these checks. None of them is a ranking.
    once there are at least 20 timed US requests. Below that it uses all customers, and with fewer than 20
    timed requests in total the check fails. The bar is pass/fail, so a miner far from the Atlanta gateway is
    not ranked lower for distance once it clears the bar.
+
+### Moving to the same GPU class
+
+Rented GPUs are often reclaimed, so a miner that re-registers on identical hardware does not start again
+from zero requests. The evidence window reaches back before the new registration when all of these hold:
+
+- the GPU classes of the new registration (from the SSH check, for example one `rtx5090`) are the same as on
+  every passing active SSH check since the start of an unbroken same-class run, and the last check before
+  the move was on that class. Any GPU of unknown class means no carry-over;
+- the new registration has passed a fresh SSH check (eligibility check 3);
+- the gateway's load test on the new hardware passed, per model, at or above the last proven concurrency
+  from before the move (and at least 1).
+
+The window then starts at `max(now − 7 days, the first SSH check of that same-class run)`, so customer
+requests served on the earlier same-class hardware still count. Uptime, SSH pass history and GPU-work rate
+are per hotkey over 7 days and were never reset by a move. A move to a **different** GPU class still
+starts from the registration. The forced load test after any re-registration still runs, and the proven
+concurrency, units and pay come only from the new test. A model whose new test is pending or below the
+old level counts only post-move evidence until a later test reaches the old level. Qualification traffic
+rotation is unchanged. The hotkey lookup shows `progress.evidence_since` and
+`progress.carried_from_previous_hardware` for each model.
 
 Miners still collecting evidence receive qualification traffic: every 20th ordinary routing decision for a
 model goes to a healthy, unassigned miner that is still below 100 requests or 20 timed responses. These
@@ -412,7 +433,7 @@ Everything below is public and contains no coldkeys, GPU ids, emails, IPs or pro
   `challenges` with `since` and `ready_at`, and `miners`, a per-hotkey preview.
 - `GET /v1/subnet/leaderboard?view=capacity&hotkey=<ss58>` returns, per model, the assignment (tier, role,
   rank, units, incumbent); the rank in each eligible tier and any challenge clock; qualification progress
-  (requests, completion, p95, concurrency); `uptime_7d`, `ssh_pass_rate_7d` and `gpu_work_rate_7d`; normalized
+  (requests, completion, p95, concurrency, `evidence_since`, `carried_from_previous_hardware`); `uptime_7d`, `ssh_pass_rate_7d` and `gpu_work_rate_7d`; normalized
   TTFT (p95, median, basis, bar); and **`projected_v2`**. That projection is a shadow estimate of USD per day
   for capacity, traffic and leftover at the latest pool quote, assuming full uptime and a vested streak. For
   unassigned miners there is `projected_v2_if_assigned` instead.

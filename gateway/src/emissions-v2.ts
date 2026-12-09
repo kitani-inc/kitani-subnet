@@ -124,6 +124,8 @@ export type V2Candidate = {
   observedSlots: number; requests: number; success: number; p95Seconds: number;
   /** Highest concurrency the gateway's own load test proved on the current hardware, and the GPU-class unit ceiling. */
   provenSlots: number; ceilingUnits: number; loadTestedAt?: string | null; loadTestReason?: string | null;
+  /** Start of the counted evidence window, and whether it reaches back before a same-class re-registration. */
+  evidenceSince?: string; evidenceCarried?: boolean;
   serviceMs?: number | null; unhealthy?: boolean;
   uptime7d: number; sshPassRate: number; gpuWorkRate: number;
   ttftP95Ms: number | null; ttftMedianMs: number | null; latencyBasis: 'us' | 'all' | 'none';
