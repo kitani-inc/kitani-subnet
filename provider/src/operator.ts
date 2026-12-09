@@ -27,6 +27,21 @@ const registryUnavailable = () => new HttpError(503, 'The SN132 ownership regist
 export const managementVersion = 'coldkey-v1';
 export type OperatorSession = {coldkey: string; message: string; signature: string};
 
+export async function signedOperatorAgreement(sql: SQL, coldkey: string): Promise<boolean> {
+  const rows = await sql`SELECT 1 FROM subnet_signed_operator_agreements WHERE coldkey=${coldkey} LIMIT 1`;
+  return rows.length > 0;
+}
+
+function liveVerification(sql: SQL, coldkey: string) {
+  return sql`SELECT 1 FROM provider_sumsub_enrollments WHERE coldkey=${coldkey}
+    AND environment='production' AND status='approved'`;
+}
+
+function hasLiveApproval(row: {status:string; verification_method:string; verification_source:string} | undefined, enrollment: {length:number}) {
+  return row?.status === 'verified' && row.verification_method === 'sumsub'
+    && row.verification_source === 'sumsub:production' && enrollment.length > 0;
+}
+
 export function createOperator(deps: Deps) {
   function checkWrite(r: Request) {
     if (r.headers.get('x-kitani-operator') !== '1' || r.headers.get('origin') !== new URL(deps.baseUrl).origin)
@@ -79,15 +94,19 @@ export function createOperator(deps: Deps) {
   async function dashboard(coldkey: string) {
     if (!deps.ownedMiners) throw registryUnavailable();
     const miners = await deps.ownedMiners(coldkey).catch(() => { throw registryUnavailable(); });
-    const [verification, agreement, pending, rows] = await Promise.all([
-      deps.sql`SELECT status FROM subnet_zdr_coldkeys WHERE coldkey=${coldkey}`,
+    const [verification, agreement, signed, enrollment, rows] = await Promise.all([
+      deps.sql`SELECT status,verification_method,verification_source FROM subnet_zdr_coldkeys WHERE coldkey=${coldkey}`,
       deps.sql`SELECT 1 FROM provider_operator_agreements WHERE coldkey=${coldkey} AND version=${managementVersion}`,
-      deps.sql`SELECT 1 FROM provider_applications WHERE coldkey=${coldkey} AND status='pending_review' LIMIT 1`,
+      signedOperatorAgreement(deps.sql, coldkey),
+      liveVerification(deps.sql, coldkey),
       miners.length ? deps.sql`SELECT hotkey,coldkey,enabled,operator_blocked FROM subnet_zdr_providers WHERE hotkey = ANY(string_to_array(${miners.map(m => m.hotkey).join(',')}, ','))` : [],
     ]);
     const lookup = new Map(rows.map((row: any) => [row.hotkey, row]));
-    const status = verification[0]?.status ?? (pending.length ? 'pending_review' : 'unverified');
-    return {coldkey, verification_status: status, agreement_version: managementVersion, agreement_accepted: !!agreement.length,
+    const row = verification[0];
+    const status = row?.status === 'revoked' && row.verification_source === 'sumsub:review'
+      ? 'under_review' : row?.status ?? 'unverified';
+    return {coldkey, verification_status: status, live_sumsub_approved: hasLiveApproval(verification[0], enrollment),
+      zdr_agreement_signed: signed, agreement_version: managementVersion, agreement_accepted: !!agreement.length,
       miners: miners.map(m => {
         const row: any = lookup.get(m.hotkey);
         return {...m, enabled: status === 'verified' && row?.enabled === true && row?.coldkey === coldkey && !row.operator_blocked,
@@ -105,10 +124,17 @@ export function createOperator(deps: Deps) {
   async function setEnabled(coldkey: string, hotkey: string, enabled: unknown) {
     if (!validHotkey(hotkey) || typeof enabled !== 'boolean') throw new HttpError(400,'Choose a registered hotkey and a boolean switch value.');
     await deps.sql.begin(async tx => {
-      const [verification] = await tx`SELECT status FROM subnet_zdr_coldkeys WHERE coldkey=${coldkey} FOR UPDATE`;
+      const [verification] = await tx`SELECT status,verification_method,verification_source FROM subnet_zdr_coldkeys WHERE coldkey=${coldkey} FOR UPDATE`;
       if (verification?.status !== 'verified') throw new HttpError(403,'Your coldkey must be verified.');
       await requireOwner(coldkey, hotkey);
       if (enabled) {
+        const [already] = await tx`SELECT enabled,operator_blocked FROM subnet_zdr_providers
+          WHERE hotkey=${hotkey} AND coldkey=${coldkey} FOR UPDATE`;
+        if (already?.operator_blocked) throw new HttpError(403,'Kitani has suspended this hotkey.');
+        if (already?.enabled) return;
+        if (!hasLiveApproval(verification, await liveVerification(tx, coldkey)))
+          throw new HttpError(403,'Verify this coldkey with Sumsub before enabling another hotkey.');
+        if (!(await signedOperatorAgreement(tx, coldkey))) throw new HttpError(409,'Sign the ZDR Operator Agreement first.');
         const [terms] = await tx`SELECT 1 FROM provider_operator_agreements WHERE coldkey=${coldkey} AND version=${managementVersion}`;
         if (!terms) throw new HttpError(409,'Accept the hotkey management terms first.');
         const [updated] = await tx`INSERT INTO subnet_zdr_providers(hotkey,coldkey,enabled) VALUES(${hotkey},${coldkey},true)

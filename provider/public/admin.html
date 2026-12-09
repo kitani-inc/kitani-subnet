@@ -21,7 +21,7 @@
     <p id="login-msg" class="mt-4 text-[13px] text-ink-2 empty:hidden" role="status"></p><p id="login-err" class="err-text empty:hidden" role="alert"></p></div>
   <div id="app" class="reveal hidden">
     <div class="flex flex-wrap items-center justify-between gap-4"><h1 class="text-[28px] leading-tight font-medium tracking-tight">Applications</h1>
-      <div class="flex flex-wrap items-center gap-2"><select id="filter" class="w-48" aria-label="Application status"><option value="">Open and decided</option><option value="pending_review">Under review</option><option value="awaiting_id">Waiting for ID</option><option value="approved">Approved</option><option value="rejected">Rejected</option><option value="withdrawn">Withdrawn</option></select>
+      <div class="flex flex-wrap items-center gap-2"><select id="filter" class="w-48" aria-label="Application status"><option value="">Open and decided</option><option value="pending_review">Under review</option><option value="awaiting_id">Awaiting verification</option><option value="approved">Approved</option><option value="rejected">Rejected</option><option value="withdrawn">Withdrawn</option></select>
       <button class="btn btn-secondary h-10" id="show-audit" type="button" aria-expanded="false" aria-controls="audit">Audit log</button></div></div>
     <div class="table-wrap mt-6"><table class="data"><thead><tr><th>Submitted</th><th>Status</th><th>Operator</th><th>Coldkey</th><th>Host</th><th>Application hotkey</th><th>Hotkey ZDR</th></tr></thead><tbody id="rows"></tbody></table></div>
     <div id="detail" class="mt-8 scroll-mt-20"></div>
@@ -55,7 +55,7 @@
     return b;
   };
   const STATUS = { awaiting_id: 'warn', pending_review: 'warn', approved: 'ok', rejected: 'bad', withdrawn: 'muted' };
-  const LABEL = { awaiting_id: 'Waiting for ID', pending_review: 'Under review', approved: 'Approved', rejected: 'Rejected', withdrawn: 'Withdrawn', id_front: 'ID front', id_back: 'ID back', selfie: 'Selfie' };
+  const LABEL = { awaiting_id: 'Awaiting verification', pending_review: 'Under review', approved: 'Approved', rejected: 'Rejected', withdrawn: 'Withdrawn', id_front: 'ID front', id_back: 'ID back', selfie: 'Selfie' };
   const label = k => esc(LABEL[k] || k.replace('_', ' '));
   const status = s => `<span class="status ${STATUS[s]}">${label(s)}</span>`;
   const urls = [];
@@ -143,25 +143,32 @@
         ${a.reviewed_at ? `<dt>Reviewed</dt><dd>${when(a.reviewed_at)} by ${esc(a.reviewed_by)}${a.review_note ? ' · ' + esc(a.review_note) : ''}</dd>` : ''}
       </dl>
       <h3 class="${h}">Identity documents</h3>
-      <p class="mb-4 text-[13px] text-muted">Check that the name matches the signatory, the photo matches the selfie, and the document is valid. Each view is logged.</p>
+      <p class="mb-4 text-[13px] text-muted">Historical manual submissions are available until their retention period ends. Each view is logged. Current identity checks take place in Sumsub.</p>
       <div class="docs">${docs.join('') || '<p class="text-sm text-muted">None uploaded.</p>'}</div>
       <h3 class="${h}">Signed agreement</h3><div class="agreement-raw" tabindex="0" role="region" aria-label="Signed agreement">${esc(a.agreement_text)}</div>
       <h3 class="${h}"><label for="note">Decision</label></h3>
       <textarea id="note" class="input font-sans! text-sm!" placeholder="Note (shown to the applicant if rejected)"></textarea>
-      ${!a.coldkey && a.status === 'pending_review' ? (a.registered_coldkey ? `<label class="mt-4 flex items-start gap-3 text-[13px] text-ink-2"><input class="checkbox" type="checkbox" id="check-owner"><span>I independently verified that this applicant controls the current registered coldkey <code class="break-all">${esc(a.registered_coldkey)}</code>.</span></label>` : '<p class="mt-4 text-sm text-warn">Current coldkey ownership is unavailable. Refresh before approving this legacy application.</p>') : ''}
       <div class="mt-4 flex flex-wrap gap-2">
-        ${a.status === 'pending_review' ? `<button class="btn btn-primary" data-d="approve" data-label="Approve verification" ${!a.coldkey ? 'disabled' : ''}>Approve verification</button>` : ''}
         ${['pending_review', 'awaiting_id'].includes(a.status) ? '<button class="btn btn-secondary" data-d="reject" data-label="Reject">Reject</button>' : ''}
         ${a.status === 'approved' ? '<button class="btn btn-danger" data-d="revoke" data-label="Revoke approval">Revoke ZDR approval</button>' : ''}
+        ${a.coldkey ? '<button class="btn btn-danger" id="ban-operator">Ban for confirmed cheating</button>' : ''}
         ${documents.some(d => !d.purged_at) ? '<button class="btn btn-secondary" id="purge">Delete ID documents now</button>' : ''}
       </div><p class="err-text empty:hidden" id="d-err" role="alert"></p></div>`;
-    if ($('check-owner')) $('check-owner').onchange = () => { document.querySelector('[data-d="approve"]').disabled = !$('check-owner').checked; };
     document.querySelectorAll('[data-d]').forEach(b => b.onclick = async () => {
-      const verb = { approve: 'Verify the coldkey for', reject: 'Reject the application from', revoke: a.coldkey ? 'Revoke coldkey verification and disable every linked ZDR hotkey for' : 'Revoke ZDR for the legacy hotkey of' }[b.dataset.d];
-      if (!await ask(`${verb} ${a.legal_name} (${a.coldkey || (b.dataset.d === 'approve' && a.registered_coldkey) || a.hotkey})?`, { label: b.dataset.label, danger: b.dataset.d !== 'approve' })) return;
-      try { await api(`/api/admin/applications/${id}/decision`, { method: 'POST', body: JSON.stringify({ decision: b.dataset.d, note: $('note').value, ...(!a.coldkey && b.dataset.d === 'approve' && $('check-owner')?.checked ? { confirmed_coldkey: a.registered_coldkey } : {}) }) }); await list(); open(id); }
+      const verb = { reject: 'Reject the application from', revoke: a.coldkey ? 'Revoke coldkey verification and disable every linked ZDR hotkey for' : 'Revoke ZDR for the legacy hotkey of' }[b.dataset.d];
+      if (!await ask(`${verb} ${a.legal_name} (${a.coldkey || a.hotkey})?`, { label: b.dataset.label, danger: true })) return;
+      try { await api(`/api/admin/applications/${id}/decision`, { method: 'POST', body: JSON.stringify({ decision: b.dataset.d, note: $('note').value }) }); await list(); open(id); }
       catch (e) { $('d-err').textContent = e.message; }
     });
+    if ($('ban-operator')) $('ban-operator').onclick = async () => {
+      const note = $('note').value.trim();
+      if (!note) { $('d-err').textContent = 'Record the reason for the confirmed cheating decision first.'; return; }
+      if (!await ask(`Permanently ban the operator of ${a.coldkey} from Kitani mining for confirmed cheating?`, { label:'Permanently ban', danger:true })) return;
+      try {
+        await api('/api/admin/coldkeys/' + encodeURIComponent(a.coldkey) + '/ban', { method:'POST', body:JSON.stringify({confirmed:true,note}) });
+        await list(); await open(id); $('d-err').textContent = 'Permanent ban recorded.';
+      } catch (e) { $('d-err').textContent = e.message; }
+    };
     if ($('purge')) $('purge').onclick = async () => {
       if (!await ask('Permanently delete this applicant\'s identity documents? This cannot be undone.', { label: 'Delete documents', danger: true })) return;
       try { await api(`/api/admin/applications/${id}/purge`, { method: 'POST', body: '{}' }); open(id); }
