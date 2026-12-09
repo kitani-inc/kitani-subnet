@@ -1,0 +1,394 @@
+import type { SQL } from 'bun';
+import { isBlockedMiner } from './miner-bans';
+import {
+  V2, V2_POLICY, MODEL_SPECS, TIERS, beatingNow, cleanStreak, compareCandidates, epochsFor, rankKey, concurrencyStats, groupKey, planRosterV2, publicRosterV2,
+  qualification, readyChallenges, sizeTargets, updateChallenges, validateV2,
+  type Demand, type Tier, type V2Candidate, type V2Roster,
+} from './emissions-v2';
+
+const DAY_MS = 86_400_000, WEEK_MS = 7 * DAY_MS;
+type Live = {hotkey: string; owner: string; models: readonly string[]};
+const exists = async (sql: SQL, table: string) => !!(await sql`SELECT to_regclass(${table}) IS NOT NULL AS ok`)[0]?.ok;
+
+export async function readRosterV2(sql: SQL, epoch: number, epochMs: number): Promise<V2Roster | undefined> {
+  const [row] = await sql`SELECT plan FROM subnet_paid_rosters WHERE epoch=${epoch} AND published_at<${new Date(epoch * epochMs)}`;
+  const plan = row?.plan as V2Roster | undefined;
+  if (!plan || plan.policy !== V2_POLICY) return undefined;
+  if (plan.epoch !== epoch) throw Error('invalid_paid_roster_epoch');
+  return validateV2(plan);
+}
+
+/** The epoch's own assignment, else the latest earlier v2 assignment (a missed publication keeps the previous one). */
+export async function rosterForEpoch(sql: SQL, epoch: number, epochMs: number, from: number): Promise<V2Roster | undefined> {
+  const own = await readRosterV2(sql, epoch, epochMs);
+  if (own) return own;
+  const [row] = await sql`SELECT plan FROM subnet_paid_rosters WHERE epoch<${epoch} AND epoch>=${from} AND plan->>'policy'=${V2_POLICY}
+    AND published_at<to_timestamp(epoch::float8*${epochMs}/1000) ORDER BY epoch DESC LIMIT 1`;
+  return row ? validateV2(row.plan as V2Roster) : undefined;
+}
+
+/**
+ * Coldkey -> one person (one Sumsub identity). Uses the gateway's subnet_verified_persons map, then the
+ * enrollment's Sumsub applicant if the provider schema exposes one; otherwise the coldkey stands alone.
+ */
+export async function personMap(sql: SQL): Promise<Map<string, string>> {
+  const out = new Map<string, string>();
+  if (await exists(sql, 'provider_sumsub_enrollments')) {
+    const rows = await sql`SELECT coldkey, coalesce(to_jsonb(e)->>'person_id', to_jsonb(e)->>'applicant_id') person
+      FROM provider_sumsub_enrollments e WHERE environment='production' AND status='approved'`;
+    for (const r of rows) if (r.person) out.set(String(r.coldkey), 'sumsub:' + r.person);
+  }
+  if (await exists(sql, 'subnet_verified_persons'))
+    for (const r of await sql`SELECT coldkey, person FROM subnet_verified_persons`) out.set(String(r.coldkey), 'sumsub:' + r.person);
+  return out;
+}
+
+/** Wallets of registered or recently observed miners: their customers never count as demand or evidence. */
+async function minerWallets(sql: SQL, live: readonly Live[], now: number) {
+  const past = await sql`SELECT DISTINCT substring(detail from 'readiness_v1=([1-9A-HJ-NP-Za-km-z]{48}),') owner,hotkey FROM subnet_checks
+    WHERE kind='liveness' AND created_at>=${new Date(now - 30 * DAY_MS)}`;
+  const registered = await sql`SELECT coldkey FROM subnet_zdr_coldkeys`;
+  return [...new Set([...live.flatMap(m => [m.hotkey, m.owner]), ...past.flatMap((m: any) => [m.hotkey, m.owner].filter(Boolean)), ...registered.map((m: any) => m.coldkey)])];
+}
+
+const linkedFilter = (sql: SQL, wallets: string[]) => sql`NOT EXISTS(SELECT 1 FROM subnet_customer_wallets w WHERE w.user_id=k.user_id
+  AND w.wallet IN(SELECT jsonb_array_elements_text(${JSON.stringify(wallets)}::text::jsonb)))`;
+const funded = (sql: SQL) => sql`EXISTS(SELECT 1 FROM subnet_funding_events f WHERE f.job_id=s.job_id GROUP BY f.job_id HAVING sum(f.delta)>0)`;
+
+/** 7-day time-weighted p99 and peak concurrency of paid, funded, non-miner-linked jobs per model and tier. */
+export async function tierDemand(sql: SQL, now: number, wallets: string[]): Promise<Demand[]> {
+  const rows = await sql`SELECT s.model, coalesce(s.zdr,false) zdr,
+      extract(epoch FROM coalesce(nullif(j.claimed_at,''),j.created_at)::timestamptz)*1000 started,
+      extract(epoch FROM nullif(j.completed_at,'')::timestamptz)*1000 ended
+    FROM subnet_served s JOIN jobs j ON j.id=s.job_id JOIN api_keys k ON k.id=j.api_key_id
+    WHERE s.created_at>=${new Date(now - WEEK_MS)} AND j.status='completed' AND j.charged_cost_usd>0 AND ${funded(sql)} AND ${linkedFilter(sql, wallets)}
+    LIMIT 2000000`;
+  return TIERS.flatMap(tier => MODEL_SPECS.map(({model}) => {
+    const spans = rows.filter((r: any) => r.model === model && (r.zdr ? 'zdr' : 'open') === tier && r.ended).map((r: any) => [Number(r.started), Number(r.ended)] as const);
+    return {model, tier, ...concurrencyStats(spans, now - WEEK_MS, now)};
+  }));
+}
+
+/**
+ * Pass/fail checks and ranking evidence for live miners. Metadata only: no prompt, response, key, IP or email.
+ * Open positions need no identity verification. ZDR positions need production Sumsub and a signed agreement.
+ */
+export async function rosterCandidatesV2(sql: SQL, live: readonly Live[], now: number, progress: Map<string, string>,
+  o: {livenessSeconds: number; persons?: ReadonlyMap<string, string>; wallets?: string[]}): Promise<V2Candidate[]> {
+  const miners = live.filter(m => !isBlockedMiner(m.hotkey, m.owner));
+  if (!miners.length) return [];
+  const wallets = o.wallets ?? await minerWallets(sql, live, now);
+  const rounds = await exists(sql, 'subnet_capacity_rounds');
+  const hasEnrollments = await exists(sql, 'provider_sumsub_enrollments');
+  const expected = Math.max(1, Math.floor(WEEK_MS / (o.livenessSeconds * 1000)));
+  const out: V2Candidate[] = [];
+  for (const miner of miners) {
+    progress.set(miner.hotkey, 'Check your latest liveness observation and SSH hardware result in the provider portal.');
+    const [row] = await sql`SELECT r.registered_at,h.ok,h.checked_at,h.gpus,
+      EXISTS(SELECT 1 FROM subnet_checks l WHERE l.hotkey=${miner.hotkey} AND l.kind='liveness' AND l.ok AND l.created_at>=${new Date(now - 15 * 60_000)}) live,
+      EXISTS(SELECT 1 FROM subnet_checks c WHERE c.hotkey=${miner.hotkey} AND NOT c.ok AND c.kind NOT IN('liveness','admission')
+        AND coalesce(c.detail,'') NOT LIKE 'admission:%' AND c.created_at>=${new Date(now - DAY_MS)}) recent_failure,
+      (SELECT count(*) FILTER(WHERE l.ok)::int FROM subnet_checks l WHERE l.hotkey=${miner.hotkey} AND l.kind='liveness' AND l.created_at>=${new Date(now - WEEK_MS)}) up,
+      (SELECT count(*) FILTER(WHERE x.ok)::float8/nullif(count(*),0) FROM subnet_hardware_results x WHERE x.hotkey=${miner.hotkey} AND x.mode='active' AND x.checked_at>=${new Date(now - WEEK_MS)}) ssh,
+      (SELECT floor(extract(epoch FROM ${new Date(now)}::timestamptz-min(x.checked_at))/86400)::int FROM subnet_hardware_results x WHERE x.hotkey=${miner.hotkey} AND x.mode='active' AND x.ok) ssh_days,
+      EXISTS(SELECT 1 FROM subnet_signed_operator_agreements a WHERE a.coldkey=${miner.owner} AND a.signed_at<=${new Date(now)}) agreement
+      FROM (SELECT 1) one LEFT JOIN subnet_hardware_hosts r ON r.hotkey=${miner.hotkey}
+      LEFT JOIN LATERAL (SELECT ok,checked_at,gpus FROM subnet_hardware_results WHERE hotkey=${miner.hotkey} AND mode='active' ORDER BY checked_at DESC LIMIT 1) h ON true`;
+    const reason = !row?.registered_at ? 'Register your SSH hardware check.' :
+      !row.ok || new Date(row.checked_at).getTime() < Math.max(now - DAY_MS, new Date(row.registered_at).getTime()) ? 'A fresh passing SSH check (within 24 hours) is required for your current registration.' :
+      !row.live ? 'Waiting for a successful liveness check.' :
+      row.recent_failure ? 'Review the failed verification in the last 24 hours.' : undefined;
+    if (reason) { progress.set(miner.hotkey, reason); continue; }
+    const gpus = (Array.isArray(row.gpus) ? row.gpus : []).map((g: any) => String(g.uuid));
+    if (!gpus.length) continue;
+    const [claims] = await sql`SELECT count(*)::int AS n FROM subnet_gpu_claims WHERE hotkey=${miner.hotkey}
+      AND uuid IN(SELECT jsonb_array_elements_text(${JSON.stringify(gpus)}::text::jsonb)) AND last_seen>=${new Date(now - DAY_MS)}`;
+    if (claims.n !== gpus.length) { progress.set(miner.hotkey, 'Refresh your GPU claims and run the SSH check again.'); continue; }
+    // ZDR tier: a current production Sumsub verification plus the signed operator agreement.
+    const [identity] = hasEnrollments ? await sql`SELECT 1 AS ok FROM subnet_zdr_coldkeys c WHERE c.coldkey=${miner.owner} AND c.status='verified'
+      AND c.verified_at<=${new Date(now)} AND NOT public.kitani_coldkey_blocked(c.coldkey)
+      AND EXISTS(SELECT 1 FROM subnet_signed_operator_agreements a WHERE a.coldkey=c.coldkey AND a.signed_at<=${new Date(now)})
+      AND c.verification_method='sumsub' AND c.verification_source='sumsub:production'
+      AND EXISTS(SELECT 1 FROM provider_sumsub_enrollments e WHERE e.coldkey=c.coldkey AND e.environment='production' AND e.status='approved')` : [];
+    const [enrolled] = hasEnrollments ? await sql`SELECT bool_or(status='approved' AND environment='production') approved FROM provider_sumsub_enrollments WHERE coldkey=${miner.owner}` : [];
+    const kyc: V2Candidate['kyc'] = identity || enrolled?.approved ? 'verified' : enrolled?.approved === false ? 'pending' : 'none';
+    const work = rounds ? (await sql`SELECT count(*) FILTER(WHERE jsonb_exists(coalesce(rates->'rates',rates),${miner.hotkey}))::float8/nullif(count(*),0) r
+      FROM subnet_capacity_rounds WHERE observed_at>=${new Date(now - WEEK_MS)}`)[0]?.r : 0;
+    const since = new Date(Math.max(now - WEEK_MS, new Date(row.registered_at).getTime()));
+    const evidence = await sql`WITH j AS (
+      SELECT s.model,s.region,s.normalized_ttft_ms ttft,j.status,coalesce(nullif(j.claimed_at,''),j.created_at)::timestamptz started,nullif(j.completed_at,'')::timestamptz ended
+      FROM subnet_served s JOIN jobs j ON j.id=s.job_id JOIN api_keys k ON k.id=j.api_key_id
+      WHERE s.hotkey=${miner.hotkey} AND s.created_at>=${since} AND j.charged_cost_usd>0 AND ${funded(sql)} AND ${linkedFilter(sql, wallets)}
+    ), stats AS (SELECT model,count(*)::int requests,count(*) FILTER(WHERE status='completed')::float8/count(*) success,
+      percentile_cont(.95) WITHIN GROUP(ORDER BY extract(epoch FROM ended-started)) p95,
+      count(ttft) FILTER(WHERE region='US')::int us_n,
+      percentile_cont(.95) WITHIN GROUP(ORDER BY ttft) FILTER(WHERE region='US') us_p95,
+      percentile_cont(.5) WITHIN GROUP(ORDER BY ttft) FILTER(WHERE region='US') us_p50,
+      count(ttft)::int all_n,percentile_cont(.95) WITHIN GROUP(ORDER BY ttft) all_p95,percentile_cont(.5) WITHIN GROUP(ORDER BY ttft) all_p50
+      FROM j GROUP BY model),
+    ev AS(SELECT model,started at,1 d FROM j WHERE ended>started AND status='completed' UNION ALL SELECT model,ended at,-1 d FROM j WHERE ended>started AND status='completed'),
+    busy AS(SELECT model,at,sum(sum(d)) OVER(PARTITION BY model ORDER BY at) active FROM ev GROUP BY model,at),
+    peaks AS(SELECT model,max(active)::int peak FROM busy GROUP BY model)
+    SELECT stats.*,peaks.peak FROM stats LEFT JOIN peaks USING(model)`;
+    const zdr = !!identity;
+    progress.set(miner.hotkey, zdr ? 'Eligible for ZDR and open positions.' : 'Eligible for open positions. ZDR positions need Sumsub verification and the signed operator agreement.');
+    for (const model of miner.models) {
+      if (!MODEL_SPECS.some(t => t.model === model)) continue;
+      const e = evidence.find((r: any) => r.model === model);
+      const us = Number(e?.us_n ?? 0) >= V2.minTimedSamples, all = Number(e?.all_n ?? 0) >= V2.minTimedSamples;
+      out.push({hotkey: miner.hotkey, owner: miner.owner, person: o.persons?.get(miner.owner), model, gpus, zdr,
+        observedSlots: Number(e?.peak ?? 0), requests: Number(e?.requests ?? 0), success: Number(e?.success ?? 0), p95Seconds: Number(e?.p95 ?? 0),
+        uptime7d: Math.min(1, Number(row.up) / expected), sshPassRate: Number(row.ssh ?? 0), gpuWorkRate: Number(work ?? 0),
+        ttftP95Ms: us ? Number(e.us_p95) : all ? Number(e.all_p95) : null, ttftMedianMs: us ? Number(e.us_p50) : all ? Number(e.all_p50) : null,
+        latencyBasis: us ? 'us' : all ? 'all' : 'none', kyc, agreement: !!row.agreement, sshHistoryDays: Number(row.ssh_days ?? 0)});
+    }
+  }
+  return out;
+}
+
+export class PaidRostersV2 {
+  current?: V2Roster; preview?: V2Roster; upcoming?: V2Roster;
+  quality?: (hotkey: string, model: string) => {service_ms: number | null; deprioritized: boolean};
+  persons?: () => Promise<ReadonlyMap<string, string>>;
+  private running = false; private lastPreview = 0; private frozen = false;
+  private candidates: V2Candidate[] = []; private progress = new Map<string, string>();
+  private challenges = new Map<string, number>(); private demand: Demand[] = [];
+  private poolPerEpoch = 0; private cash7d = new Map<string, number>();
+  private quote?: {tao_usd: number; daily_miner_tao: number; quoted_at: string};
+  private revenue24h: number | null = null; private streaks = new Map<string, number>();
+  private picks = new Map<string, number>(); private rotations = new Map<string, number>();
+  readonly term: number;
+  constructor(private sql: SQL, readonly from: number, private epochMs: number, private live: () => Live[],
+    private o: {livenessSeconds: number; barMs: number}, private now = Date.now) {
+    if (!Number.isSafeInteger(from) || from <= 0) throw Error('invalid_paid_roster_cutover');
+    this.term = Math.ceil(DAY_MS / epochMs);
+  }
+  /** Earliest publication of the activation term: 24 hours before its first epoch. */
+  get publishBy() { return new Date(this.from * this.epochMs - DAY_MS).toISOString(); }
+
+  async refresh() {
+    if (this.running) return;
+    this.running = true;
+    try {
+      const now = this.now(), epoch = Math.floor(now / this.epochMs);
+      this.current = epoch >= this.from ? await rosterForEpoch(this.sql, epoch, this.epochMs, this.from) : undefined;
+      if (now - this.lastPreview < 300_000) return;
+      const next = this.from + Math.max(0, Math.floor((epoch - this.from) / this.term) + 1) * this.term;
+      const target = next * this.epochMs - now < DAY_MS ? next + this.term : next;
+      const progress = new Map<string, string>();
+      const persons = await this.persons?.().catch(() => undefined);
+      const {candidates, demand} = await this.sql.begin(async tx => {
+        await tx`SET LOCAL statement_timeout='20s'`;
+        const live = this.live(), wallets = await minerWallets(tx as unknown as SQL, live, now);
+        return {candidates: await rosterCandidatesV2(tx as unknown as SQL, live, now, progress, {livenessSeconds: this.o.livenessSeconds, persons, wallets}),
+          demand: await tierDemand(tx as unknown as SQL, now, wallets)};
+      });
+      for (const c of candidates) {
+        const q = this.quality?.(c.hotkey, c.model);
+        c.serviceMs = q?.service_ms; c.unhealthy = q?.deprioritized;
+      }
+      const previous = await rosterForEpoch(this.sql, target - 1, this.epochMs, this.from);
+      // Challenge clocks survive restarts. A lapse in any refresh deletes the row and restarts the 24 hours.
+      const stored = new Map<string, number>((await this.sql`SELECT model,tier,hotkey,since FROM subnet_roster_challenges`)
+        .map((r: any) => [`${r.model}|${r.tier}|${r.hotkey}`, new Date(r.since).getTime()] as [string, number]));
+      const challenges = updateChallenges(stored, beatingNow(previous, candidates, this.o.barMs), now);
+      await this.sql.begin(async tx => {
+        for (const key of stored.keys()) if (!challenges.has(key)) {
+          const [model, tier, hotkey] = splitKey(key);
+          await tx`DELETE FROM subnet_roster_challenges WHERE model=${model} AND tier=${tier} AND hotkey=${hotkey}`;
+        }
+        for (const [key, since] of challenges) if (!stored.has(key)) {
+          const [model, tier, hotkey] = splitKey(key);
+          await tx`INSERT INTO subnet_roster_challenges(model,tier,hotkey,since) VALUES(${model},${tier},${hotkey},${new Date(since)}) ON CONFLICT DO NOTHING`;
+        }
+      });
+      const targets = sizeTargets(demand, previous?.targets, target, this.epochMs);
+      const preview = planRosterV2(target, targets, candidates, {previous, ready: readyChallenges(challenges, now), barMs: this.o.barMs, now});
+      // Publish every epoch of the term atomically, at least 24 hours before it starts. Never rewritten.
+      if (target * this.epochMs - now <= DAY_MS + this.epochMs && !(await readRosterV2(this.sql, target, this.epochMs))) {
+        await this.sql`INSERT INTO subnet_paid_rosters(epoch,published_at,plan)
+          SELECT e,statement_timestamp(),jsonb_set(${JSON.stringify(preview)}::text::jsonb,'{epoch}',to_jsonb(e))
+          FROM generate_series(${target}::bigint,${target + this.term - 1}::bigint) e
+          WHERE statement_timestamp()<=${new Date(target * this.epochMs - DAY_MS)}
+          ON CONFLICT(epoch) DO NOTHING`;
+      }
+      this.upcoming = await readRosterV2(this.sql, next, this.epochMs);
+      const published = await readRosterV2(this.sql, target, this.epochMs);
+      this.preview = published ?? preview;
+      this.frozen = !!published;
+      const [quote] = await this.sql`SELECT pool_micro_usd,tao_usd,daily_miner_tao,quoted_at FROM subnet_reward_quotes ORDER BY epoch DESC LIMIT 1`.catch(() => []);
+      this.poolPerEpoch = Number(quote?.pool_micro_usd ?? 0);
+      this.quote = quote ? {tao_usd: Number(quote.tao_usd), daily_miner_tao: Number(quote.daily_miner_tao), quoted_at: new Date(quote.quoted_at).toISOString()} : undefined;
+      // Vesting progress for the preview: outage-free streak over the signed epochs, newest first.
+      const vest = epochsFor(V2.vestMs, this.epochMs);
+      const signed = new Map<number, Record<string, {uptime: number; gated: boolean}>>();
+      for (const r of await this.sql`SELECT epoch,payload FROM subnet_epochs WHERE epoch>=${epoch - vest - 1} AND epoch<${epoch}`)
+        signed.set(Number(r.epoch), JSON.parse(String(r.payload)).stats ?? {});
+      const history = Array.from({length: vest + 1}, (_, i) => signed.get(epoch - 1 - i) ?? null);
+      const first = history.findIndex(h => h !== null);
+      this.streaks = new Map(candidates.map(c => [c.hotkey, first < 0 ? 0 : cleanStreak(c.hotkey, history[first]!, history.slice(first + 1, first + vest))]));
+      if (await exists(this.sql, 'subnet_funding_events')) {
+        const cash = await this.sql`SELECT s.hotkey,sum(f.delta)::float8 cash FROM subnet_funding_events f JOIN subnet_served s ON s.job_id=f.job_id
+          WHERE f.occurred_at>=${new Date(now - WEEK_MS)} GROUP BY s.hotkey`;
+        this.cash7d = new Map(cash.map((r: any) => [String(r.hotkey), Math.max(0, Number(r.cash))]));
+        const [day] = await this.sql`SELECT coalesce(sum(delta) FILTER(WHERE delta>0),0)::float8 usd FROM subnet_funding_events WHERE occurred_at>=${new Date(now - DAY_MS)}`;
+        this.revenue24h = Math.round(Number(day.usd) / 1e4) / 100;
+      }
+      this.candidates = candidates; this.progress = progress; this.challenges = challenges; this.demand = demand;
+      this.lastPreview = now;
+    } finally { this.running = false; }
+  }
+
+  /** Routing uses the epoch's assignment from activation on. */
+  active() { return Math.floor(this.now() / this.epochMs) >= this.from ? this.current : undefined; }
+
+  /** Every twentieth ordinary selection offers a healthy newcomer qualification traffic, rotating owners. */
+  trial(model: string, free: [string, number][]) {
+    if (!free.length || this.now() - this.lastPreview > 600_000) return;
+    const count = (this.picks.get(model) ?? 0) + 1;
+    this.picks.set(model, count % 20);
+    if (count % 20) return;
+    const assigned = new Set(this.active()?.members.map(m => m.hotkey));
+    const available = new Set(free.map(([h]) => h));
+    const byOwner = new Map<string, string[]>();
+    for (const c of this.candidates) {
+      if (c.model !== model || !available.has(c.hotkey) || assigned.has(c.hotkey) || c.unhealthy ||
+        (c.requests >= V2.minRequests && c.ttftP95Ms !== null)) continue;
+      byOwner.set(c.owner, [...(byOwner.get(c.owner) ?? []), c.hotkey]);
+    }
+    const owners = [...byOwner.keys()].sort();
+    if (!owners.length) return;
+    const i = this.rotations.get(model) ?? 0;
+    this.rotations.set(model, i + 1);
+    const keys = byOwner.get(owners[i % owners.length])!.sort();
+    return keys[Math.floor(i / owners.length) % keys.length];
+  }
+
+  /** Shadow estimate at the latest pool quote, full uptime, vested; leftover assumes today's fill. */
+  private projection(units: number, hotkey: string, plan?: V2Roster) {
+    const perDay = this.poolPerEpoch * DAY_MS / this.epochMs / 1e6;
+    const capacityDay = perDay * 0.75, trafficDay = perDay - capacityDay;
+    if (!plan || !perDay) return null;
+    const perUnit = capacityDay / plan.totalUnits;
+    const traffic = 0.7 * (this.cash7d.get(hotkey) ?? 0) / 7 / 1e6;
+    const trafficTotal = [...this.cash7d.values()].reduce((n, c) => n + 0.7 * c / 7 / 1e6, 0);
+    const unused = Math.max(0, capacityDay - plan.filledUnits * perUnit) + Math.max(0, trafficDay - trafficTotal);
+    const leftover = plan.filledUnits > 0 && units > 0 ? unused * units / plan.filledUnits : 0;
+    const r = (x: number) => Math.round(x * 100) / 100;
+    return {basis: 'shadow', capacity_usd_day: r(units * perUnit), traffic_usd_day: r(traffic), leftover_usd_day: r(leftover),
+      total_usd_day: r(units * perUnit + traffic + leftover), per_unit_usd_day: r(perUnit), pool_usd_day: r(perDay)};
+  }
+
+  private ranked(model: string, tier: Tier) {
+    const slots = MODEL_SPECS.find(s => s.model === model)!.slots;
+    return this.candidates.filter(c => c.model === model && (tier === 'open' || c.zdr) && !qualification(c, this.o.barMs))
+      .sort((a, b) => compareCandidates(a, b, slots));
+  }
+
+  lookup(hotkey: string) {
+    const plan = this.preview;
+    const evidence = this.candidates.filter(c => c.hotkey === hotkey).map(c => {
+      const member = plan?.members.find(m => m.hotkey === hotkey && m.model === c.model);
+      const fail = qualification(c, this.o.barMs);
+      const tiers = TIERS.filter(t => t === 'open' || c.zdr).map(tier => {
+        const rank = this.ranked(c.model, tier).findIndex(x => x.hotkey === hotkey);
+        const since = this.challenges.get(`${groupKey(c.model, tier)}|${hotkey}`);
+        return {tier, rank: rank < 0 ? null : rank + 1, of: this.ranked(c.model, tier).length,
+          challenge: since ? {since: new Date(since).toISOString(), ready_at: new Date(since + V2.challengeMs).toISOString()} : null};
+      });
+      const spec = MODEL_SPECS.find(s => s.model === c.model)!;
+      const units = member?.units ?? (fail ? 0 : Math.min(spec.gpuUnits, c.gpus.length) * Math.min(spec.slots, c.observedSlots) / spec.slots);
+      return {model: c.model, assigned: member ? {tier: member.tier, role: member.role, rank: member.rank, units: member.units, incumbent: member.incumbent} : null,
+        tiers, qualification: fail ?? 'Qualified for selection', qualified: !fail,
+        progress: {requests: c.requests, required_requests: V2.minRequests, success: c.success, p95_completion_seconds: c.p95Seconds, observed_slots: c.observedSlots},
+        uptime_7d: c.uptime7d, ssh_pass_rate_7d: c.sshPassRate, gpu_work_rate_7d: c.gpuWorkRate,
+        normalized_ttft_ms: {p95: c.ttftP95Ms, median: c.ttftMedianMs, basis: c.latencyBasis, bar_p95: this.o.barMs},
+        projected_v2: this.projection(member ? member.units : 0, hotkey, plan), projected_v2_if_assigned: member ? undefined : this.projection(units, hotkey, plan)};
+    });
+    return {policy: V2_POLICY, hotkey, earliest_start: new Date(this.from * this.epochMs).toISOString(), checked_at: this.lastPreview || null, status: this.progress.get(hotkey) ??
+      'Check admission, miner version (0.2.5 or newer), and that the miner is online and serving.', evidence, v2: this.v2Of(hotkey)};
+  }
+
+  /** The miner-pages `v2` object (docs/PAID-CAPACITY.md, Public preview). Null until the hotkey is a candidate. */
+  private v2Of(hotkey: string) {
+    const own = this.candidates.filter(c => c.hotkey === hotkey);
+    if (!own.length) return null;
+    const member = this.preview?.members.find(m => m.hotkey === hotkey);
+    const c = (member && own.find(x => x.model === member.model)) ?? own.find(x => !qualification(x, this.o.barMs)) ?? own[0];
+    const tier: Tier = member?.tier ?? (c.zdr ? 'zdr' : 'open');
+    const vest = epochsFor(V2.vestMs, this.epochMs), hours = (e: number) => Math.round(e * this.epochMs / 3_600_000);
+    const target = this.preview?.targets.find(t => t.model === c.model && t.tier === tier);
+    const ranked = this.ranked(c.model, tier), at = ranked.findIndex(x => x.hotkey === hotkey);
+    const holders = this.preview?.members.filter(m => m.model === c.model && m.tier === tier) ?? [];
+    const weakest = holders.length ? this.candidates.find(x => x.hotkey === holders[holders.length - 1].hotkey && x.model === c.model) : undefined;
+    let gap: string | null = null;
+    if (!member && weakest && at >= 0) {
+      const names = ['uptime', 'SSH pass rate', 'GPU-work rate'], steps = [10, 1, 1];
+      const mine = rankKey(c), theirs = rankKey(weakest);
+      const i = mine.findIndex((v, k) => v !== theirs[k]);
+      gap = i < 0 ? 'tied on ranking criteria' : `${names[i]} ${Math.abs(theirs[i] - mine[i]) / steps[i]}% ${mine[i] < theirs[i] ? 'lower' : 'higher'}`;
+    }
+    const since = this.challenges.get(`${groupKey(c.model, tier)}|${hotkey}`);
+    const spec = MODEL_SPECS.find(x => x.model === c.model)!;
+    const units = member?.units ?? Math.min(spec.gpuUnits, c.gpus.length) * Math.min(spec.slots, c.observedSlots) / spec.slots;
+    const p = this.projection(units, hotkey, this.preview);
+    return {tier, kyc: c.kyc ?? 'none', agreement: !!c.agreement, uptime_7d: c.uptime7d, ssh_history_days: c.sshHistoryDays ?? 0,
+      vesting: {hours: hours(Math.min(this.streaks.get(hotkey) ?? 0, vest)), of: hours(vest)},
+      position: member ? {model: member.model, role: member.role, units: member.units, slots: member.slots} : null,
+      rank: at >= 0 ? {model: c.model, rank: at + 1, positions: target ? target.primary + target.reserve : 0, weakest_holder_gap: gap} : null,
+      challenge: since ? {model: c.model, since: new Date(since).toISOString(), hours: Math.floor((this.now() - since) / 3_600_000), of: V2.challengeMs / 3_600_000} : null,
+      projected_usd_per_day: p ? {capacity: p.capacity_usd_day, traffic: p.traffic_usd_day, leftover: p.leftover_usd_day, basis: member ? 'assigned' : 'if_assigned'} : null};
+  }
+
+  /** Public pool economics for the miner pages, from the latest pinned pool quote. */
+  economics() {
+    if (!this.quote || !this.poolPerEpoch) return null;
+    const pool = this.poolPerEpoch * DAY_MS / this.epochMs / 1e6, units = this.preview?.totalUnits ?? null;
+    const r = (x: number) => Math.round(x * 100) / 100;
+    return {updated: this.quote.quoted_at, policy: V2_POLICY, activation: new Date(this.from * this.epochMs).toISOString(),
+      earliest_start: new Date(this.from * this.epochMs).toISOString(), from_epoch: this.from,
+      // The gateway prices the pool from TAO: daily miner emissions in TAO x TAO-USD. It does not quote alpha.
+      alpha_usd: null, miner_alpha_per_day: null, tao_usd: this.quote.tao_usd, miner_tao_per_day: this.quote.daily_miner_tao,
+      miner_pool_usd_per_day: r(pool), miner_share: 0.41, capacity_share: 0.75, usage_share: 0.25, usage_cash_multiplier: 0.7, customer_cap: 0.25,
+      capacity_units: units, usd_per_unit_day: units ? r(pool * 0.75 / units) : null, usage_revenue_usd_24h: this.revenue24h,
+      leftover: 'roster_capacity', vesting_hours: V2.vestMs / 3_600_000};
+  }
+
+  /** Compact per-hotkey v2 preview for the main leaderboard. Full detail: ?view=capacity&hotkey=. */
+  brief(hotkey: string) {
+    const e = this.lookup(hotkey).evidence;
+    if (!e.length) return null;
+    const best = e.find(x => x.assigned) ?? e.find(x => x.qualified) ?? e[0];
+    const projected = best.projected_v2 ?? best.projected_v2_if_assigned ?? null;
+    return {model: best.model, assigned: best.assigned, ranks: best.tiers, qualified: best.qualified, qualification: best.qualification,
+      uptime_7d: best.uptime_7d, ssh_pass_rate_7d: best.ssh_pass_rate_7d, gpu_work_rate_7d: best.gpu_work_rate_7d,
+      normalized_ttft_ms: best.normalized_ttft_ms, projected_usd_day: projected?.total_usd_day ?? null, projection_basis: projected ? (best.projected_v2 ? 'assigned' : 'if_assigned') : null};
+  }
+
+  view() {
+    const pub = (p?: V2Roster) => p ? publicRosterV2(p) : null;
+    return {policy: V2_POLICY, from_epoch: this.from, activation: new Date(this.from * this.epochMs).toISOString(),
+      earliest_start: new Date(this.from * this.epochMs).toISOString(), publish_by: this.publishBy,
+      notice_hours: 24, term_hours: 24, term_epochs: this.term, preview_frozen: this.frozen,
+      budget: {capacity_percent: 75, traffic_percent: 25, traffic_cash_multiplier: 0.7, customer_cap: 0.25, leftover: 'roster_capacity'},
+      vesting_hours: V2.vestMs / 3_600_000, outage_uptime_below: V2.outageUptime, challenge_hours: V2.challengeMs / 3_600_000,
+      growth: {trigger: 'peak_7d > 0.8 x roster capacity', headroom: V2.headroom, shrink_notice_days: V2.shrinkNoticeMs / DAY_MS},
+      latency_bar: {p95_normalized_ttft_ms: this.o.barMs, customers: 'US', min_samples: V2.minTimedSamples},
+      ranking: ['uptime_7d', 'ssh_pass_rate_7d', 'gpu_work_rate_7d', 'operator_diversity', 'observed_concurrency', 'normalized_service_time', 'hotkey'],
+      demand_7d: this.demand,
+      models: MODEL_SPECS.map(({model}) => ({model, tiers: Object.fromEntries(TIERS.map(tier => {
+        const t = this.preview?.targets.find(x => x.model === model && x.tier === tier);
+        return [tier, {positions: t ? t.primary + t.reserve : 0, filled: this.preview?.members.filter(m => m.model === model && m.tier === tier).length ?? 0}];
+      }))})),
+      active: pub(this.active()), upcoming: pub(this.upcoming), preview: pub(this.preview),
+      challenges: [...this.challenges].map(([k, since]) => { const [model, tier, hotkey] = splitKey(k);
+        return {model, tier, hotkey, since: new Date(since).toISOString(), ready_at: new Date(since + V2.challengeMs).toISOString()}; }),
+      miners: [...new Set(this.candidates.map(c => c.hotkey))].sort().map(h => this.lookup(h)),
+      no_guaranteed_income: true};
+  }
+}
+
+function splitKey(key: string): [string, Tier, string] {
+  const i = key.lastIndexOf('|'), j = key.lastIndexOf('|', i - 1);
+  return [key.slice(0, j), key.slice(j + 1, i) as Tier, key.slice(i + 1)];
+}

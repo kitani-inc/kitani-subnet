@@ -16,11 +16,12 @@ export function readinessEvidence(owner: string | undefined, firstMs: number | u
 }
 
 /**
- * Temporary allowance for responding to scheduled gateway probes. One observed
- * coldkey can earn at most one unit. Absolute shortfalls remain available to burn.
+ * Temporary allowance for responding to scheduled gateway probes. One verified
+ * person (one Sumsub identity; an unlinked coldkey counts as its own person) can earn at most one unit. Absolute shortfalls remain available to burn.
  * Does not infer GPU count, sustained throughput, or ownership from an IP.
  */
-export function readinessShares(checks: readonly Check[], stats: Stats, burn: string) {
+/** `persons` maps a coldkey to one verified person (one Sumsub identity): coldkeys of one person share one unit. */
+export function readinessShares(checks: readonly Check[], stats: Stats, burn: string, persons?: ReadonlyMap<string, string>) {
   const observations = new Map<string, { owner?: string; conflict: boolean; ok: number; times: number[] }>();
   for (const check of checks) {
     if (check.kind !== 'liveness' || check.hotkey === burn) continue;
@@ -56,9 +57,10 @@ export function readinessShares(checks: readonly Check[], stats: Stats, burn: st
     const speed = ttft === null || sample.times.length < 3
       ? 0.75
       : 1 - 0.5 * Math.max(0, Math.min(1, (ttft - 2_000) / 6_000));
-    const members = groups.get(sample.owner) ?? [];
+    const group = persons?.get(sample.owner) ?? sample.owner;
+    const members = groups.get(group) ?? [];
     members.push({ hotkey, score: coverage * speed });
-    groups.set(sample.owner, members);
+    groups.set(group, members);
   }
 
   const shares = new Map<string, number>();

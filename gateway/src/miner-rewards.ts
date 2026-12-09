@@ -7,6 +7,9 @@ import type { VersionCounts } from './version-weights';
 import type { CapacityWindow } from './reward-capacity';
 import { readinessShares } from './reward-readiness';
 import { fullWindowRates, transitionCapacity, type RewardWindowRow } from './reward-transition';
+import { allocateV2, cleanStreak, epochsFor, rosterScoresV2, V2, V2_POLICY } from './emissions-v2';
+import { rosterForEpoch } from './roster-v2';
+import { customerLimit } from './customer-cap';
 
 export interface RewardInput {
   hotkey: string;
@@ -22,7 +25,7 @@ interface RewardAccount {
   recovered: bigint;
   debt: bigint;
 }
-export type RewardMode = { from: number; shadow: boolean; transitionFrom?: number; fairFrom?: number; paidFrom?: number; identityRedistributeFrom?: number; capacityRolloverFrom?: number };
+export type RewardMode = { from: number; shadow: boolean; transitionFrom?: number; fairFrom?: number; paidFrom?: number; identityRedistributeFrom?: number; capacityRolloverFrom?: number; v2From?: number };
 export function rewardMode(setting?: string, from?: string, transition?: string, fair?: string): RewardMode | undefined {
   if (fair && (!transition || !/^[1-9]\d{0,8}$/.test(fair) || Number(fair) < Number(transition)))
     throw Error('Joint capacity must start at or after the reward transition epoch');
@@ -230,18 +233,21 @@ export async function rewardSettlement(
   stats: EpochStats,
   apply: boolean,
   samples = new Map<string, VersionCounts>(),
-  transition?: { from: number; fairFrom?:number; checks: Parameters<typeof readinessShares>[0] },
+  transition?: { from: number; fairFrom?:number; checks: Parameters<typeof readinessShares>[0]; persons?: ReadonlyMap<string,string> },
   selfLinkedJobs: readonly string[] = [],
   identity?: IdentitySamples,
   paidRosterFrom?: number,
   identityRedistributeFrom?: number,
   capacityRolloverFrom?: number,
+  v2From?: number,
 ) {
   const start = new Date(epoch * epochMs),
     end = new Date((epoch + 1) * epochMs);
   const [quote] = await sql`SELECT * FROM subnet_reward_quotes WHERE epoch=${epoch} AND quoted_at<${start}
     AND quoted_at>=${new Date(start.getTime() - 600000)}`;
   if (!quote) throw Error('reward_pool_quote_unavailable');
+  // The v2 summary is a superset in the signed JSON; keep the v1 return type for existing callers.
+  if (v2From !== undefined && epoch >= v2From) return (await settleV2(sql, epoch, epochMs, owner, stats, apply, samples, transition, selfLinkedJobs, v2From, quote)) as never;
   const windows: RewardWindowRow[] = await sql`SELECT slot,eligible,attempted,verified,usable,rates FROM subnet_capacity_rounds
     WHERE slot>=${(epoch - 1) * 4} AND slot<${epoch * 4} ORDER BY slot`;
   const usable = windows.filter(w => w.usable);
@@ -261,7 +267,7 @@ export async function rewardSettlement(
     if(!plan||!transition)throw Error('paid_roster_unavailable');
     const readiness=rosterReadiness(plan);usePaidRoster=readiness.ready;
     if(usePaidRoster) {
-      const {owners}=readinessShares(transition.checks,stats,owner);
+      const {owners}=readinessShares(transition.checks,stats,owner,transition.persons);
       const paid=rosterCapacity(plan,stats,owners);scale=paid.scale;
       measuredScores = paid.scores;
       rolloverBasis = 'paid_positions';
@@ -270,7 +276,7 @@ export async function rewardSettlement(
     paidSummary={...(usePaidRoster?{allocation_basis:'paid_positions_v1'}:{}),paid_roster_status:usePaidRoster?'active':published?'waiting_for_coverage':'no_announced_assignment',paid_roster_epoch:epoch,paid_positions:plan.members.length,paid_units:plan.filledUnits,target_units:plan.totalUnits,paid_roster_blockers:readiness.blockers};
   }
   if(!usePaidRoster && transition && epoch >= transition.from) {
-    const { shares, groups, owners } = readinessShares(transition.checks, stats, owner);
+    const { shares, groups, owners } = readinessShares(transition.checks, stats, owner, transition.persons);
     const blend = transitionCapacity({epoch, from: transition.from, epochMs, readiness: shares, owners, stats, windows, owner});
     scale = blend.scale;
     let scores=blend.scores;
@@ -411,6 +417,112 @@ export async function rewardSettlement(
       capacity_epoch: usePaidRoster ? epoch : epoch - 1,
       ...fairSummary,
       ...paidSummary,
+      quoted_at: new Date(quote.quoted_at).toISOString(),
+    },
+  };
+}
+
+type Transition = { from: number; fairFrom?: number; checks: Parameters<typeof readinessShares>[0]; persons?: ReadonlyMap<string, string> };
+
+/**
+ * v2 (docs/PAID-CAPACITY.md): 75% capacity to demand-sized roster positions with 72-hour uptime vesting,
+ * 25% traffic at 70% of customer-capped funded cash, leftover to roster capacity. Only penalties burn.
+ */
+async function settleV2(sql: SQL, epoch: number, epochMs: number, owner: string, stats: EpochStats, apply: boolean,
+  samples: Map<string, VersionCounts>, transition: Transition | undefined, selfLinkedJobs: readonly string[], v2From: number, quote: any) {
+  if (!transition) throw Error('paid_roster_unavailable');
+  const start = new Date(epoch * epochMs), end = new Date((epoch + 1) * epochMs);
+  const plan = await rosterForEpoch(sql, epoch, epochMs, v2From);
+  if (!plan) throw Error('paid_roster_unavailable');
+  const {owners} = readinessShares(transition.checks, stats, owner, transition.persons);
+  const {scores, scale} = rosterScoresV2(plan, stats, owners);
+  // ZDR positions keep only the share of samples with explicit identity and agreement evidence.
+  const approved = capacityIdentitySamples(transition.checks, true);
+  const identity = new Map<string, {eligible: number; total: number}>();
+  for (const m of plan.members) if (m.tier === 'zdr') identity.set(m.hotkey, approved.get(m.hotkey) ?? {eligible: 0, total: 1});
+  const [prior] = apply ? await sql`SELECT epoch FROM subnet_epochs WHERE payload::jsonb->>'scoring'='capacity_v3' ORDER BY epoch DESC LIMIT 1` : [];
+  if (prior && Number(prior.epoch) >= epoch) throw Error('reward_epoch_superseded');
+  const reversalStart = prior ? new Date((Number(prior.epoch) + 1) * epochMs) : start;
+  const money = await sql`WITH amounts AS (
+    SELECT s.hotkey,f.delta,floor(extract(epoch FROM f.funded_at)*1000/${epochMs})::bigint original_epoch,
+      coalesce('user:'||k.user_id,'key:'||j.api_key_id) customer
+    FROM subnet_funding_events f JOIN subnet_served s ON s.job_id=f.job_id JOIN jobs j ON j.id=f.job_id LEFT JOIN api_keys k ON k.id=j.api_key_id
+    WHERE f.occurred_at>=${reversalStart} AND f.occurred_at<${end} AND j.status='completed' AND coalesce(j.provider_earnings_usd,0)=0
+      AND (f.job_id NOT IN (SELECT jsonb_array_elements_text(${JSON.stringify(selfLinkedJobs)}::text::jsonb))
+        OR (f.delta<0 AND f.funded_at<${start}))
+  ) SELECT a.hotkey,a.customer,coalesce(sum(a.delta) FILTER(WHERE original_epoch=${epoch}),0)::text cash,
+    round(coalesce(sum(-a.delta::numeric*p.usage_value/nullif(p.gross_cash,0)) FILTER(WHERE a.delta<0 AND original_epoch<${epoch}),0))::text AS reversal
+    FROM amounts a LEFT JOIN subnet_reward_accounts p ON p.hotkey=a.hotkey AND p.epoch=a.original_epoch
+    GROUP BY a.hotkey,a.customer`;
+  // No single customer counts for more than 25% of the counted funded cash of qualifying miners.
+  const spend = new Map<string, number>();
+  for (const m of money) if (stats[m.hotkey] && !stats[m.hotkey].gated && BigInt(m.cash) > 0n) spend.set(m.customer, (spend.get(m.customer) ?? 0) + Number(m.cash));
+  const limit = customerLimit([...spend.values()]);
+  const cash = new Map<string, bigint>(), raw = new Map<string, bigint>(), debit = new Map<string, bigint>();
+  for (const m of money) {
+    debit.set(m.hotkey, (debit.get(m.hotkey) ?? 0n) + BigInt(m.reversal));
+    if (!stats[m.hotkey] || stats[m.hotkey].gated) continue;
+    const c = BigInt(m.cash), total = spend.get(m.customer) ?? 0;
+    raw.set(m.hotkey, (raw.get(m.hotkey) ?? 0n) + (c > 0n ? c : 0n));
+    const counted = c > 0n && total > limit ? BigInt(Math.floor(Number(c) * limit / total)) : c;
+    cash.set(m.hotkey, (cash.get(m.hotkey) ?? 0n) + counted);
+  }
+  if (prior) for (const d of await sql`SELECT hotkey,debt_micro_usd FROM subnet_reward_accounts WHERE epoch=${prior.epoch} AND debt_micro_usd>0`)
+    debit.set(d.hotkey, (debit.get(d.hotkey) ?? 0n) + BigInt(d.debt_micro_usd));
+  const keys = new Set([...cash.keys(), ...debit.keys()]);
+  const inputs = [...keys].map(hotkey => ({hotkey, cash: (cash.get(hotkey) ?? 0n) > 0n ? cash.get(hotkey)! : 0n, debit: debit.get(hotkey) ?? 0n}));
+  // Vesting: pending balances after the previous v2 epoch, and outage history from signed epochs.
+  const vestEpochs = epochsFor(V2.vestMs, epochMs);
+  const pending = new Map<string, bigint>();
+  for (const r of await sql`SELECT hotkey,pending_micro_usd FROM subnet_capacity_vesting
+      WHERE epoch=(SELECT max(epoch) FROM subnet_capacity_vesting WHERE epoch<${epoch}) AND pending_micro_usd>0`)
+    pending.set(r.hotkey, BigInt(r.pending_micro_usd));
+  const signed = new Map<number, Record<string, {uptime: number; gated: boolean}>>();
+  for (const r of await sql`SELECT epoch,payload FROM subnet_epochs WHERE epoch>=${epoch - vestEpochs} AND epoch<${epoch}`)
+    signed.set(Number(r.epoch), (JSON.parse(String(r.payload)).stats ?? {}));
+  const history = Array.from({length: vestEpochs - 1}, (_, i) => signed.get(epoch - 1 - i) ?? null);
+  const streaks = new Map<string, number>();
+  const streak = (h: string) => { let n = streaks.get(h); if (n === undefined) streaks.set(h, n = cleanStreak(h, stats, history)); return n; };
+  const result = allocateV2({pool: BigInt(quote.pool_micro_usd), owner, scale, scores, inputs, samples, identity, pending, streak, vestEpochs});
+  if (apply) {
+    const rows = result.accounts.filter(a => a.gross || a.usage || a.debt || raw.get(a.hotkey)).map(a => ({
+      epoch, hotkey: a.hotkey, gross_cash: (raw.get(a.hotkey) ?? 0n).toString(),
+      usage_value: (a.usage > (raw.get(a.hotkey) ?? 0n) ? raw.get(a.hotkey) ?? 0n : a.usage).toString(), debt_micro_usd: a.debt.toString()}));
+    if (rows.length) await sql`INSERT INTO subnet_reward_accounts ${sql(rows)}`;
+    const vesting = result.accounts.filter(a => a.pending || a.released || a.forfeited).map(a => ({epoch, hotkey: a.hotkey,
+      pending_micro_usd: a.pending.toString(), released_micro_usd: a.released.toString(), forfeited_micro_usd: a.forfeited.toString()}));
+    if (vesting.length) await sql`INSERT INTO subnet_capacity_vesting ${sql(vesting)}`;
+  }
+  const n = (x: bigint) => Number(x);
+  const capacity = result.accounts.reduce((t, a) => t + a.base, 0n);
+  return {
+    weights: result.weights,
+    summary: {
+      pool_micro_usd: n(BigInt(quote.pool_micro_usd)),
+      capacity_micro_usd: n(capacity),
+      usage_micro_usd: n(result.usage),
+      recovered_micro_usd: n(result.recovered),
+      burn_micro_usd: n(result.burned),
+      identity_withheld_micro_usd: n(result.identityCut),
+      version_withheld_micro_usd: n(result.withheld),
+      allocation_basis: 'emissions_v2',
+      v2_from_epoch: v2From,
+      paid_roster_status: 'active',
+      paid_roster_policy: V2_POLICY,
+      paid_roster_epoch: plan.epoch,
+      paid_positions: plan.members.length,
+      paid_units: plan.filledUnits,
+      target_units: plan.totalUnits,
+      capacity_credit_micro_usd: n(result.credit),
+      capacity_vested_micro_usd: n(result.vested),
+      capacity_released_micro_usd: n(result.released),
+      capacity_pending_micro_usd: n(result.pending),
+      capacity_forfeited_micro_usd: n(result.forfeited),
+      leftover_to_roster_micro_usd: n(result.leftover),
+      leftover_recipients: result.leftoverRecipients,
+      vesting_epochs: vestEpochs,
+      customer_cap: limit === Infinity ? null : Math.round(limit),
+      capacity_epoch: epoch,
       quoted_at: new Date(quote.quoted_at).toISOString(),
     },
   };

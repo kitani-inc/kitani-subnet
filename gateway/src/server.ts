@@ -1,4 +1,6 @@
 import { PaidRosters } from './paid-roster';
+import { PaidRostersV2, personMap } from './roster-v2';
+import { V2 } from './emissions-v2';
 import { startMinerBanRefresh } from './miner-bans';
 import { hardwareConfig, HardwareStore, HardwareVerifier, loadChecker, SshRunner } from './hardware';
 import { loadFairProfiles } from './fair-capacity';
@@ -27,7 +29,7 @@ import { Hub } from './hub';
 import { Epochs } from './scoring';
 import { verifyBurnDestination, versionPolicy } from './version-weights';
 import { loadFingerprints } from './verify';
-import { References } from './references';
+import { References, referenceRetake } from './references';
 import { loadTokenizers } from './tokenizer';
 import { serve } from './app';
 import { SpotChecker } from './spot';
@@ -81,6 +83,7 @@ if(identityRedistribute) {
   rewards.identityRedistributeFrom=Number(identityRedistribute);
 }
 let paidRosters:PaidRosters|undefined;
+let rostersV2:PaidRostersV2|undefined;
 if (rewards) {
   if (config.netuid !== 132 || !config.ownerHotkey) throw Error('Capacity rewards require SN132 and its burn hotkey');
   await sql`SELECT 1 FROM subnet_capacity_rounds, subnet_reward_quotes, subnet_reward_accounts, subnet_funding_events LIMIT 0`;
@@ -100,6 +103,29 @@ if (rollover) {
     throw Error('Capacity rollover requires an earning epoch with active capacity and version policies');
   rewards.capacityRolloverFrom = Number(rollover);
 }
+// SN132 v2 emissions (docs/PAID-CAPACITY.md, docs/V2-ACTIVATION.md). Unset keeps the current policy.
+const v2Setting = process.env.KITANI_V2_FROM_EPOCH;
+const v2Bar = Number(process.env.KITANI_V2_P95_TTFT_MS ?? V2.ttftBarMs);
+if (!(Number.isSafeInteger(v2Bar) && v2Bar >= 500 && v2Bar <= 60_000)) throw Error('KITANI_V2_P95_TTFT_MS must be an integer from 500 to 60000');
+const [servedDetail] = await sql`SELECT count(*)::int n FROM information_schema.columns
+  WHERE table_name='subnet_served' AND column_name IN ('zdr','region','normalized_ttft_ms')`;
+// Record request evidence as soon as migration 108 is installed, so v2 sizing has history before activation.
+epochs.servedDetail = Number(servedDetail?.n) === 3;
+if (v2Setting) {
+  if (!/^[1-9]\d{0,8}$/.test(v2Setting) || !rewards?.transitionFrom || !epochs.versionPolicy ||
+      Number(v2Setting) < Math.max(rewards.transitionFrom, epochs.versionPolicy.from))
+    throw Error('KITANI_V2_FROM_EPOCH needs an earning epoch with active capacity and version policies');
+  if (!epochs.servedDetail) throw Error('Apply gateway/schema/108-emissions-v2.sql before setting KITANI_V2_FROM_EPOCH');
+  await sql`SELECT 1 FROM subnet_paid_rosters, subnet_roster_challenges, subnet_capacity_vesting, subnet_verified_persons LIMIT 0`;
+  rewards.v2From = Number(v2Setting);
+  // v2 is the only paid-roster policy once configured: an earlier v1 start (e.g. 415939, Wed Dec 9) must not
+  // pay positions before the public v2 date. v1 published snapshots stay readable for history.
+  if (rewards.paidFrom !== undefined) {
+    console.warn(JSON.stringify({event:'paid_roster_v1_disabled',v1_from_epoch:rewards.paidFrom,v2_from_epoch:rewards.v2From}));
+    delete rewards.paidFrom;
+  }
+}
+if (rewards) epochs.persons = () => personMap(sql);
 const registryDisabled = process.env.KITANI_SUBNET_REGISTRY === 'off' && !config.production;
 const registry = registryDisabled
   ? async () => true
@@ -115,7 +141,9 @@ const registry = registryDisabled
       } catch { return false; }
     };
 const fingerprints = loadFingerprints(process.env.KITANI_SUBNET_FINGERPRINTS ?? join(import.meta.dir, '../fingerprints'));
-let references: References | null = new References(sql);
+const retake = referenceRetake();
+if (retake) console.info(JSON.stringify({ event: 'reference_retake', pairs: retake.pairs, after: new Date(retake.after).toISOString(), pinned_hotkeys: retake.hotkeys?.size ?? 0 }));
+let references: References | null = new References(sql, retake);
 try { await sql.unsafe(await Bun.file(join(import.meta.dir, '../schema/102-subnet-references.sql')).text()); }
 catch (e: any) { if (e?.errno !== '42501') throw e; }
 try { await references.load(fingerprints); }
@@ -169,8 +197,8 @@ let previousServing: ServingWindow | undefined;
 let servingInProgress=false;
 const hub: Hub = new Hub({
   fairRouting:activePlan,
-  qualificationPick:(model,free)=>paidRosters?.trial(model,free),
-  paidRoster:()=>paidRosters?.active(),
+  qualificationPick:(model,free)=>rostersV2 ? rostersV2.trial(model,free) : paidRosters?.trial(model,free),
+  paidRoster:()=>rostersV2?.active() ?? paidRosters?.active(),
   gpuWorkPilot: rewards ? new RewardCapacity(window => {
     const slot=Math.floor(window.started/(epochMs/4));
     const previous=previousServing?.observedSlot===slot-1 ? previousServing : undefined;
@@ -273,7 +301,18 @@ if(rewards?.paidFrom) {
   const refresh=()=>paidRosters!.refresh().catch(e=>console.error('paid_roster_refresh_failed',e.message));
   await refresh();setInterval(()=>void refresh(),30_000).unref();
 }
-const deps = { paidRosters, hardware, minerUids, zdrPolicy, context, hub, epochs, spot, tokenizers, metrics, metricsToken: config.metricsToken, draining: false, trustProxy: config.trustProxy, defaultTier: config.defaultTier,
+if(rewards?.v2From) {
+  // v1 publishes no term from v2 activation on; v2 takes over routing preference, qualification traffic and the views.
+  if(paidRosters)paidRosters.until=rewards.v2From;
+  const live=()=>hub.miners().filter(m=>!m.draining&&m.version&&Bun.semver.satisfies(m.version,'>=0.2.5')).map(m=>({hotkey:m.hotkey,owner:hub.sessionOwner(m.hotkey)??'',models:m.models})).filter(m=>m.owner);
+  rostersV2=new PaidRostersV2(sql,rewards.v2From,epochMs,live,{livenessSeconds:config.livenessSeconds,barMs:v2Bar});
+  rostersV2.quality=(h,m)=>hub.qualificationQuality(h,m);
+  rostersV2.persons=()=>personMap(sql);
+  const refreshV2=()=>rostersV2!.refresh().catch(e=>console.error('v2_roster_refresh_failed',e.message));
+  await refreshV2();setInterval(()=>void refreshV2(),30_000).unref();
+  console.info(JSON.stringify({event:'emissions_v2',from_epoch:rewards.v2From,activation:new Date(rewards.v2From*epochMs).toISOString(),publish_by:rostersV2.publishBy,p95_ttft_bar_ms:v2Bar}));
+}
+const deps = { paidRosters, rostersV2, hardware, minerUids, zdrPolicy, context, hub, epochs, spot, tokenizers, metrics, metricsToken: config.metricsToken, draining: false, trustProxy: config.trustProxy, defaultTier: config.defaultTier,
   limits: { handshakes: new RateLimiter(30, 30) }, supportToken:process.env.KITANI_SUPPORT_GATEWAY_TOKEN, internalKey: config.internalKey };
 await startMinerBanRefresh(sql, () => hub.enforceBans());
 const server = serve(deps, config.port);

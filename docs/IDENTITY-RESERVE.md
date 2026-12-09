@@ -22,7 +22,8 @@ Under the identity-only policy, unmeasured or offline capacity, missing position
 units, unused usage budget, version penalties, and recovered debt stay at UID 0. Version penalties and refund debt
 apply after a recipient's capacity award includes its reserve share. The 75/25 budget
 ceilings and 70%-of-funded-usage limit remain unchanged. Hotkey splitting still shares
-one owner readiness allowance under the existing policy.
+one readiness allowance, now per **person** (one Sumsub identity, see `subnet_verified_persons` in
+[PAID-CAPACITY.md](PAID-CAPACITY.md#verification-counts-per-person)) rather than per coldkey.
 
 Signed reports retain `identity_withheld_micro_usd` (gross withholding from ineligible
 miners) and add `identity_redistributed_micro_usd` plus the activation epoch. The actual

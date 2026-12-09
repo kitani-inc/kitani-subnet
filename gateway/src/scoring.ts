@@ -2,6 +2,8 @@ import { countVersionSamples, MINIMUM_REWARD_VERSION, OUTDATED_FACTOR, versionAd
 import { rewardSettlement, type RewardMode } from './miner-rewards';
 import { capacityIdentitySamples, type IdentitySamples } from './reward-identity';
 import { isBlockedMiner } from './miner-bans';
+import { CUSTOMER_CAP, customerLimit } from './customer-cap';
+export { CUSTOMER_CAP, customerLimit };
 import { ApiError } from './lib/errors';
 import type { SQL } from 'bun';
 import { createPrivateKey, createPublicKey, sign } from 'node:crypto';
@@ -40,30 +42,10 @@ export interface EpochResult {
  * customer, or a miner paying for its own traffic, is scaled down across the miners it used. Jobs with no known
  * customer count as one customer. No qualifying miner: all weight to the owner hotkey.
  */
-export const CUSTOMER_CAP = 0.25;
 /** Liveness checks a miner online for a whole epoch gets: one per interval, less two, which covers jitter at the
  *  epoch's edges and one drain of up to ten minutes (a signed auto-update or a restart) without loss. */
 export const expectedLivenessChecks = (epochBlocks: number, livenessSeconds: number) =>
   Math.max(1, Math.floor(epochBlocks * 12 / livenessSeconds) - 2);
-
-/**
- * The most any one customer may count for, so that no customer is over `cap` of the counted total (water-filling:
- * customers under the limit count in full, those over it count as exactly the limit). Infinity when nobody is over.
- * With fewer than 1/cap customers no positive limit satisfies that; then every customer counts as the smallest one.
- */
-export function customerLimit(spend: number[], cap = CUSTOMER_CAP): number {
-  const s = spend.filter(x => x > 0).sort((a, b) => a - b), n = s.length;
-  let prefix = s.reduce((a, x) => a + x, 0);
-  if (!n || s[n - 1] <= cap * prefix) return Infinity;
-  for (let k = n - 1; k >= 0; k--) {
-    // Customers k..n-1 are limited to c, 0..k-1 count in full: c must lie in [s[k-1], s[k]] and be <= cap * counted.
-    prefix -= s[k];
-    const limited = n - k, room = 1 - cap * limited, lo = k ? s[k - 1] : 0;
-    const c = room <= 0 ? s[k] : Math.min(s[k], cap * prefix / room);
-    if (c > 0 && c >= lo) return c;
-  }
-  return s[0];
-}
 
 const OWNER_EVIDENCE = /readiness_v1=(5[1-9A-HJ-NP-Za-km-z]{47})/;
 /** Each hotkey's registered coldkey, from the readiness evidence on its liveness checks. */
@@ -144,6 +126,8 @@ export class Epochs {
   /** From epoch `from`, a miner needs a passing active hardware check (docs/HARDWARE.md) within the
    *  epoch or the 24 hours before it; otherwise it is gated like any failed check. */
   hardwareRequired?: { from: number; passed(from: Date, to: Date): Promise<Set<string>> };
+  /** Coldkey -> verified person (one Sumsub identity). Readiness and roster diversity count persons, not coldkeys. */
+  persons?: () => Promise<ReadonlyMap<string, string>>;
   private signer;
   constructor(private sql: SQL, seedHex: string, private netuid: number, private epochBlocks: number, private ownerHotkey: string,
     private now = () => Date.now(), private workFromEpoch = Infinity, private livenessSeconds = 300, private rewards?: RewardMode) { this.signer = signingKey(seedHex); }
@@ -158,7 +142,16 @@ export class Epochs {
       VALUES(${hotkey},${this.current()},${kind},${model ?? null},${ok},${detail?.slice(0, 500) ?? null})`;
   }
   /** A job a miner served for api2. Its USD is what api2 finally charged (jobs.charged_cost_usd), read at epoch close. */
-  async recordServed(jobId: string, hotkey: string, model: string) {
+  /** Set once schema/108-emissions-v2.sql is installed: v2 tier sizing and the latency bar read these columns. */
+  servedDetail = false;
+  async recordServed(jobId: string, hotkey: string, model: string, detail?: { zdr: boolean; region?: string; ttftMs?: number }) {
+    if (this.servedDetail && detail) {
+      const region = detail.region && /^[A-Z]{2}$/.test(detail.region) ? detail.region : null;
+      const ttft = detail.ttftMs !== undefined && Number.isFinite(detail.ttftMs) && detail.ttftMs >= 0 ? Math.min(Math.round(detail.ttftMs), 2_000_000_000) : null;
+      await this.sql`INSERT INTO subnet_served(job_id,hotkey,model,epoch,usd,zdr,region,normalized_ttft_ms)
+        VALUES(${jobId},${hotkey},${model},${this.current()},0,${detail.zdr},${region},${ttft}) ON CONFLICT(job_id) DO NOTHING`;
+      return;
+    }
     await this.sql`INSERT INTO subnet_served(job_id,hotkey,model,epoch,usd)
       VALUES(${jobId},${hotkey},${model},${this.current()},0) ON CONFLICT(job_id) DO NOTHING`;
   }
@@ -205,6 +198,7 @@ export class Epochs {
     // Paid USD per miner = api2's final charge for each job it served; unsettled or failed jobs count 0.
     // The customer is the billing account (every key of one user), or the key when it has no user.
     // Self traffic: jobs paid by an account linked to the serving miner (its hotkey or coldkey) count 0.
+    const persons = this.rewards && this.persons ? await this.persons() : undefined;
     const owners = ownersFrom(checks as any);
     const self = await this.selfLinkedJobs(epoch, owners);
     const served = (await this.sql`SELECT s.hotkey,COALESCE('user:' || k.user_id, 'key:' || j.api_key_id) AS customer,
@@ -235,8 +229,8 @@ export class Epochs {
         const apply = epoch >= this.rewards.from;
         if (apply || this.rewards.shadow) {
           const from = this.rewards.transitionFrom;
-          const transition = from !== undefined && epoch >= from ? { from, checks, fairFrom:this.rewards.fairFrom } : undefined;
-          const settle = (db: SQL) => rewardSettlement(db, epoch, this.epochBlocks * 12000, this.ownerHotkey, stats, apply, samples, transition, self.jobs, identity, this.rewards?.paidFrom, this.rewards?.identityRedistributeFrom, this.rewards?.capacityRolloverFrom);
+          const transition = from !== undefined && epoch >= from ? { from, checks, fairFrom:this.rewards.fairFrom, persons } : undefined;
+          const settle = (db: SQL) => rewardSettlement(db, epoch, this.epochBlocks * 12000, this.ownerHotkey, stats, apply, samples, transition, self.jobs, identity, this.rewards?.paidFrom, this.rewards?.identityRedistributeFrom, this.rewards?.capacityRolloverFrom, this.rewards?.v2From);
           if (apply) {
             try {
               const payout = await tx.savepoint(sp => settle(sp as unknown as SQL));

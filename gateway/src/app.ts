@@ -1,4 +1,5 @@
 import type { PaidRosters } from './paid-roster';
+import type { PaidRostersV2 } from './roster-v2';
 import { MINIMUM_REWARD_VERSION, OUTDATED_FACTOR } from './version-weights';
 import { RECOMMENDED_MINER_VERSION } from './identity';
 import type {ZdrPolicy} from './zdr';
@@ -24,6 +25,8 @@ const DEFAULT_OUTPUT = 4_096;
 
 export interface AppDeps {
   paidRosters?: PaidRosters;
+  /** SN132 v2 roster (KITANI_V2_FROM_EPOCH). Takes over the capacity view and hotkey lookup when set. */
+  rostersV2?: PaidRostersV2;
   supportToken?: string;
   supportWindow?: { since: string; zdrPicks: number; overflow:boolean; pairs:Map<string,{eligible:number;picked:number;served:number}> };
   zdrPolicy?: ZdrPolicy;
@@ -174,6 +177,9 @@ export async function chat(deps: AppDeps, request: Request, zdr=false): Promise<
   try { avoid = parseAvoidWallets(request.headers.get('x-kitani-avoid-wallets')); }
   catch { throw new ApiError(422, 'x-kitani-avoid-wallets is invalid.'); }
   const customer = (request.headers.get('x-kitani-customer') ?? '').slice(0, 200);
+  // The customer's ISO country as api2 sees it (CF-IPCountry). Only the two letters are kept, for the US latency bar.
+  const country = (request.headers.get('x-kitani-customer-country') ?? '').trim().toUpperCase();
+  let firstTokenMs: number | undefined, dispatchedAt = 0;
   const window = zdr ? deps.supportWindow : undefined;
   const count = (hotkey:string,field:'eligible'|'picked'|'served') => {
     if (!window) return;
@@ -243,8 +249,13 @@ export async function chat(deps: AppDeps, request: Request, zdr=false): Promise<
   for (let attempt = 0; attempt < 3 && hotkey && !abort.signal.aborted; attempt++) {
     tried.add(hotkey); tier = deps.hub.tierOf(hotkey) ?? tier;
     try {
+      dispatchedAt = performance.now(); firstTokenMs = undefined;
       iterator = deps.hub.serve(hotkey, upstream, abort.signal, {...sampleDecode, passiveTokens, promptTokens:inputTokens,
-        draining:()=>!!deps.draining, first:()=>deps.metrics?.observe('kitani_subnet_ttft_seconds', (performance.now()-started)/1000,{tier})})[Symbol.asyncIterator]();
+        draining:()=>!!deps.draining, first:()=>{
+          // Same normalization as routing: prompt-adjusted time to first token from dispatch to this miner.
+          firstTokenMs = (performance.now()-dispatchedAt) / (1 + Math.max(0, inputTokens-1000)/4000);
+          deps.metrics?.observe('kitani_subnet_ttft_seconds', (performance.now()-started)/1000,{tier});
+        }})[Symbol.asyncIterator]();
       // Served means generated: read (and hold) chunks until one carries output the customer receives. A stream that
       // ends first (no chunk, or only empty, role, finish, usage or malformed chunks) served nothing: next miner.
       head = [];
@@ -279,7 +290,8 @@ export async function chat(deps: AppDeps, request: Request, zdr=false): Promise<
     deps.metrics?.inc('kitani_subnet_usage_source_total', { source: counter.source() });
     // Credit is the amount api2 finally charges for this job, looked up when the epoch closes.
     if (counter.uncheckable()) deps.metrics?.inc('kitani_subnet_uncheckable_total', { tier });
-    else await deps.epochs.recordServed(jobId, minerHotkey, body.model).catch(e => console.error('record served', e));
+    else await deps.epochs.recordServed(jobId, minerHotkey, body.model, {zdr, region: /^[A-Z]{2}$/.test(country) ? country : undefined, ttftMs: firstTokenMs})
+      .catch(e => console.error('record served', e));
     if (counter.missingLogprobs()) {
       // A real model server always sends the logprobs it was asked for: this miner is dodging spot checks.
       deps.metrics?.inc('kitani_subnet_missing_logprobs_total', { tier });
@@ -389,7 +401,8 @@ export function leaderboard(deps: AppDeps) {
       const o = online.get(hotkey), s = served.get(hotkey), st = closed?.stats[hotkey];
       return { hotkey, uid: uids?.[hotkey] ?? null, online: !!o, miner_version: o?.version ?? null, draining: o?.draining ?? false, tier: o?.tier ?? null, models: o?.models ?? [], online_since: o?.since ?? null,
         epoch_requests: s?.requests ?? 0, gpu: o?.gpu ?? null, slots: o?.slots ?? {},
-        last_weight: weight.get(hotkey) ?? 0, last_uptime: st?.uptime ?? null, last_gated: st?.gated ?? null };
+        last_weight: weight.get(hotkey) ?? 0, last_uptime: st?.uptime ?? null, last_gated: st?.gated ?? null,
+        ...(deps.rostersV2 ? { v2: deps.rostersV2.brief(hotkey) } : {}) };
     }).sort((a, b) => b.last_weight - a.last_weight || b.epoch_requests - a.epoch_requests || a.hotkey.localeCompare(b.hotkey));
     return { updated: Date.now(), recommended_miner_version: RECOMMENDED_MINER_VERSION,
       version_policy: deps.epochs.versionPolicy ? { from_epoch: deps.epochs.versionPolicy.from, minimum: MINIMUM_REWARD_VERSION, outdated_factor: OUTDATED_FACTOR } : null,
@@ -446,7 +459,14 @@ export function serve(deps: AppDeps, port: number) {
         }
         if (url.pathname === '/v1/subnet/epochs/latest' && request.method === 'GET') return Response.json(await deps.epochs.latest());
         if (url.pathname === '/v1/subnet/leaderboard' && request.method === 'GET' && url.searchParams.get('view') === 'capacity')
-          return Response.json((url.searchParams.has('hotkey')?deps.paidRosters?.lookup((url.searchParams.get('hotkey')??'').slice(0,64)):deps.paidRosters?.view()) ?? {policy:'off'}, {headers:{'cache-control':'no-store'}});
+          return Response.json((url.searchParams.has('hotkey')
+            ? (deps.rostersV2 ?? deps.paidRosters)?.lookup((url.searchParams.get('hotkey')??'').slice(0,64))
+            : deps.rostersV2 ? {...deps.rostersV2.view(), v1: deps.paidRosters?.view() ?? null} : deps.paidRosters?.view()) ?? {policy:'off'}, {headers:{'cache-control':'no-store'}});
+        if (url.pathname === '/v1/subnet/economics' && request.method === 'GET') {
+          const economics = deps.rostersV2?.economics();
+          return economics ? Response.json(economics, { headers: { 'cache-control': 'public, max-age=60' } })
+            : Response.json({ error: 'Economics are published once the v2 roster is configured.' }, { status: 404, headers: { 'cache-control': 'no-store' } });
+        }
         if (url.pathname === '/v1/subnet/leaderboard' && request.method === 'GET' && url.searchParams.get('view') === 'demand') {
           const now = Date.now();
           if (!demandCache || now >= demandCache.until) {
