@@ -225,6 +225,20 @@ export class LoadTester {
   stop() { if (this.timer) clearInterval(this.timer); }
 
   async refresh() { this.latest = await provenAt(this.sql, this.now() + 1); }
+  private async compareSample(target: Target, sample: Sample, exclude: Set<string>) {
+    const chunks = await this.referee(target.model, sample.body, exclude, sample.positions, target.hotkey).catch(() => null);
+    if (chunks === 'unconfirmed_peer_mismatch') return chunks;
+    if (!chunks) return 'unavailable';
+    const trusted = positionsFromChunks(chunks).slice(0, 12);
+    const m = agreement(trusted, sample.positions, seededThresholds(DEFAULT_THRESHOLDS));
+    this.log({event: 'load_test_comparison', hotkey: target.hotkey, model: target.model, sample: (sample.body.messages as {content: string}[])[0].content.match(/reference ([a-f0-9]+)/)?.[1], compared: m.compared,
+      candidate_tokens: sample.positions.slice(0, 12).map(x => x.token.slice(0, 80)), referee_tokens: trusted.map(x => x.token.slice(0, 80)),
+      referee_positions: trusted.length, overlap: m.overlap, distance: m.distance, outside: m.outside, reason: m.reason});
+    if (trusted.length < 8) return 'insufficient_comparison';
+    if (!m.pass) return 'fail';
+    return m.compared < 8 ? 'compatible_short_prefix' : 'pass';
+  }
+
   /** Latest conclusive result per `hotkey|model`, for the public lookup. */
   result(hotkey: string, model: string) { return this.latest.get(`${hotkey}|${model}`); }
 
@@ -304,7 +318,7 @@ export class LoadTester {
       }
       const guards = keys.map(k => this.hub.capacityObservation(k));
       const ladders = group.map(t => ladder(t.model, t.ceiling, t.advertised));
-      const state = group.map(() => ({levels: [] as LevelResult[], stopped: false, samples: [] as Sample[]}));
+      const state = group.map(() => ({levels: [] as LevelResult[], stopped: false, samples: [] as (Sample & {reserve?: Sample})[]}));
       let interrupted = false;
       const reserved = ladders.reduce((n, l) => n + (l.at(-1) ?? 0), 0);
       this.streams += reserved;
@@ -337,7 +351,14 @@ export class LoadTester {
             if (!live.includes(j.i)) { if (!r.pass) st.levels.push({...r, reason: 'contended'}); return; }
             st.levels.push(r);
             const ok = streams.map((x, k) => ({x, k})).filter(y => y.x.ok && y.x.positions.length >= 8);
-            if (ok.length) { const pick = ok[randomInt(ok.length)]; st.samples.push({body: j.bodies[pick.k], positions: pick.x.positions, level: j.level}); }
+            if (ok.length) {
+              const take = (): Sample => {
+                const [pick] = ok.splice(randomInt(ok.length), 1);
+                return {body: j.bodies[pick.k], positions: pick.x.positions, level: j.level};
+              };
+              const primary = take();
+              st.samples.push({...primary, reserve: ok.length ? take() : undefined});
+            }
             if (!r.pass) st.stopped = true;
           });
         }
@@ -353,29 +374,20 @@ export class LoadTester {
           const top = s.samples.filter(x => x.level === proven), rest = s.samples.filter(x => x.level <= proven);
           const first = top[randomInt(Math.max(1, top.length))] ?? rest.at(-1);
           const others = rest.filter(sample => sample !== first);
-          const picks = [first, others.length ? others[randomInt(others.length)] : undefined].filter(Boolean) as Sample[];
+          const picks = [first, others.length ? others[randomInt(others.length)] : undefined];
           output = 'pass';
-          for (const p of picks) {
-            const chunks = await this.referee(t.model, p.body, exclude, p.positions, t.hotkey).catch(() => null);
-            if (chunks === 'unconfirmed_peer_mismatch') {
-              output = 'unavailable';
-              reason = 'unconfirmed_peer_mismatch';
-              break;
-            }
-            if (!chunks) { output = 'unavailable'; break; }
-            const trusted = positionsFromChunks(chunks).slice(0, 12);
-            const m = agreement(trusted, p.positions, seededThresholds(DEFAULT_THRESHOLDS));
-            this.log({event: 'load_test_comparison', hotkey: t.hotkey, model: t.model, sample: (p.body.messages as {content: string}[])[0].content.match(/reference ([a-f0-9]+)/)?.[1], compared: m.compared,
-              candidate_tokens: p.positions.slice(0, 12).map(x => x.token.slice(0, 80)), referee_tokens: trusted.map(x => x.token.slice(0, 80)),
-              referee_positions: trusted.length, overlap: m.overlap, distance: m.distance, outside: m.outside, reason: m.reason});
-            if (trusted.length < 8 || (m.pass && m.compared < 8)) {
-              // After a plausible early divergence the continuations have different contexts.
-              // A short prefix cannot establish eight positions of agreement or a contradiction.
-              output = 'unavailable';
-              reason = 'insufficient_comparison';
-              break;
-            }
-            if (!m.pass) { output = 'fail'; break; }
+          for (const sample of picks) {
+            if (!sample) continue;
+            let verdict = await this.compareSample(t, sample, exclude);
+            // Only compatible distributions that diverged early qualify for a reserve.
+            // It was selected at the same load before consulting any reviewer.
+            if (verdict === 'compatible_short_prefix' && sample.reserve)
+              verdict = await this.compareSample(t, sample.reserve, exclude);
+            if (verdict === 'pass') continue;
+            output = verdict === 'fail' ? 'fail' : 'unavailable';
+            if (verdict === 'compatible_short_prefix' || verdict === 'insufficient_comparison') reason = 'insufficient_comparison';
+            if (verdict === 'unconfirmed_peer_mismatch') reason = verdict;
+            break;
           }
           if (output === 'unavailable') conclusive = false;
           if (output === 'fail') { proven = 0; reason = 'output_mismatch'; }

@@ -84,6 +84,8 @@ advertised slots. A level **passes** only if:
 
 The climb stops at the first failed level. The gateway samples the highest passed level and a second distinct stream when available. A passing sample needs at least eight comparable positions with close top-five token distributions.
 
+When the referee and miner have compatible token probabilities but their text diverges before eight comparable positions, the gateway can check one other stream from the same concurrency level. It selects that stream before seeing any verdict. A failed or disputed comparison cannot use a replacement. A pass still requires a full comparison. The public lookup identifies historical mismatches awaiting a corroborated re-test.
+
 The gateway uses the Kitani reference endpoint when configured, then an attested miner, then an independent open-tier peer. If an open peer disagrees, another independent reviewer must corroborate the result before the test can record **proven = 0**. Both reviewers need recent passing SSH hardware checks. At least one must match the candidate’s GPU class, and the reviewers must agree with each other for at least eight positions. An unavailable or divided panel produces an inconclusive attempt and leaves the previous conclusive result in place. A new miner earns proven units once it obtains a conclusive pass.
 
 **Proven concurrency** is the highest level that passed the checks.

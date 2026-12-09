@@ -197,7 +197,7 @@ export async function rosterCandidatesV2(sql: SQL, live: readonly Live[], now: n
       const provenSlots = !current ? 0 : now - current.testedAt <= LOAD.freshMs ? current.proven : Math.min(current.proven, peak);
       out.push({hotkey: miner.hotkey, owner: miner.owner, person: o.persons?.get(miner.owner), model, gpus, zdr,
         provenSlots, ceilingUnits: current ? Math.min(current.ceiling, ceiling) : ceiling, loadTestedAt: current ? new Date(current.testedAt).toISOString() : null,
-        loadTestReason: test && !current ? 'Hardware changed since the last load test.' : current?.reason ?? null,
+        loadTestReason: test && !current ? 'Hardware changed since the last load test.' : current?.legacyMismatch ? 'Previous output mismatch awaits a corroborated re-test.' : current?.reason ?? null,
         observedSlots: peak, requests: Number(e?.requests ?? 0), success: Number(e?.success ?? 0), p95Seconds: Number(e?.p95 ?? 0),
         uptime7d: Math.min(1, Number(row.up) / expected), sshPassRate: Number(row.ssh ?? 0), gpuWorkRate: Number(work ?? 0),
         ttftP95Ms: us ? Number(e.us_p95) : all ? Number(e.all_p95) : null, ttftMedianMs: us ? Number(e.us_p50) : all ? Number(e.all_p50) : null,
