@@ -214,6 +214,27 @@ test('a short compatible prefix needs a re-test and does not supersede a proven 
   }
 });
 
+test('a compatible short prefix can use one distinct same-level reserve and still needs a full comparison', async () => {
+  const fleet = new Fleet();
+  fleet.add('a', {capacity: 8});
+  for (const outcome of ['full', 'short', 'disputed', 'wrong']) {
+    const samples: string[] = [];
+    const referee: Referee = async (model, body) => {
+      samples.push(JSON.stringify(body.messages));
+      if (outcome === 'disputed' && samples.length === 2) return 'unconfirmed_peer_mismatch';
+      const chunks = await honestReferee(model, body);
+      if (samples.length === 1 || outcome === 'short') chunks[3].choices[0].logprobs.content[0].token = 'alt';
+      if (outcome === 'wrong' && samples.length === 2) chunks[0].choices[0].logprobs.content[0].top_logprobs = [{token:'other',logprob:0}];
+      return chunks;
+    };
+    const [r] = await tester(fleet, ['rtx5090'], referee).runGroup([target('a', 1, 2)]);
+    expect(new Set(samples).size).toBe(samples.length);
+    expect(samples.length).toBe(outcome === 'full' ? 3 : 2);
+    expect(r.conclusive).toBe(outcome === 'full' || outcome === 'wrong');
+    expect(r.output_check).toBe(outcome === 'full' ? 'pass' : outcome === 'wrong' ? 'fail' : 'unavailable');
+  }
+});
+
 test('a disputed open-peer verdict records an inconclusive attempt and leaves previous proof intact', async () => {
   const fleet = new Fleet();
   fleet.add('a', {capacity: 8});
