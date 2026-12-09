@@ -45,7 +45,7 @@ services:
       KITANI_SUBNET_SPOT_RATE: ${SPOT_RATE:-0.03}
       KITANI_SUBNET_REFERENCE_URL: ${REFERENCE_URL:-}
     secrets: [database_url, postgres_ca, kitani_subnet_internal_key, kitani_subnet_epoch_key, kitani_subnet_metrics_token, kitani_subnet_reference_key]
-    volumes: [./secrets/capacity-review:/run/kitani-capacity:ro, capacity_reviews:/var/lib/kitani-capacity, ./fingerprints:/app/fingerprints:ro, ./tokenizers:/app/tokenizers:ro]
+    volumes: [./secrets/free-moderation:/run/kitani-free-moderation:ro, ./secrets/capacity-review:/run/kitani-capacity:ro, capacity_reviews:/var/lib/kitani-capacity, ./fingerprints:/app/fingerprints:ro, ./tokenizers:/app/tokenizers:ro]
     extra_hosts: ["host.docker.internal:host-gateway", "kitani-postgres:host-gateway"]   # Postgres via the kitani-db-tunnel service on docker0
     stop_grace_period: 90s                               # SIGTERM drains in-flight streams (60s) first
     depends_on: [attest, registry]

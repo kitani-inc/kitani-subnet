@@ -1,3 +1,4 @@
+import {moderateFreeBatch} from './free-moderation';
 import { CLASS_UNITS, DECODE_FLOORS, LOAD, LoadTester, comparableWitness, corroboratePeer, hardwareKey, parseTable, type Referee } from './load-test';
 import { PaidRosters } from './paid-roster';
 import { PaidRostersV2, classKey, personMap } from './roster-v2';
@@ -39,6 +40,9 @@ import { Metrics } from './metrics';
 import { sseEvents } from './lib/sse';
 
 const config = loadConfig();
+const moderationFile = Bun.file('/run/kitani-free-moderation/openai-key');
+const moderationKey = await moderationFile.exists() ? (await moderationFile.text()).trim() : '';
+
 // TLS to Postgres: verify against the pinned CA, never skip verification.
 const dbUrl = new URL(config.databaseUrl);
 const verifyFull = dbUrl.searchParams.get('sslmode') === 'verify-full';
@@ -377,7 +381,7 @@ if (loadTable?.ok && process.env.KITANI_LOAD_TESTS !== 'off') {
   console.info(JSON.stringify({event:'load_tests',ceilings,floors,max_groups:LOAD.maxGroups,max_streams:LOAD.maxStreams}));
 }
 
-const deps = { freeEligible:(hotkey:string,model:string)=>loadTester?.freeEligible(hotkey,model), paidRosters, rostersV2, hardware, minerUids, zdrPolicy, context, hub, epochs, spot, tokenizers, metrics, metricsToken: config.metricsToken, draining: false, trustProxy: config.trustProxy, defaultTier: config.defaultTier,
+const deps = { moderateFreeBatch: moderationKey ? (input:string[],signal:AbortSignal)=>moderateFreeBatch(input,signal,moderationKey) : undefined, freeEligible:(hotkey:string,model:string)=>loadTester?.freeEligible(hotkey,model), paidRosters, rostersV2, hardware, minerUids, zdrPolicy, context, hub, epochs, spot, tokenizers, metrics, metricsToken: config.metricsToken, draining: false, trustProxy: config.trustProxy, defaultTier: config.defaultTier,
   limits: { handshakes: new RateLimiter(30, 30) }, supportToken:process.env.KITANI_SUPPORT_GATEWAY_TOKEN, internalKey: config.internalKey };
 await startMinerBanRefresh(sql, () => hub.enforceBans());
 const server = serve(deps, config.port);

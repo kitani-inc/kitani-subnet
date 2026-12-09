@@ -1167,3 +1167,17 @@ test('a paid request cancels an in-flight free request on a saturated miner',asy
   const rows=await sql`SELECT job_id FROM subnet_served WHERE job_id IN ('free-held','paid-priority')`;
   expect(rows).toHaveLength(1); expect(rows[0]?.job_id).toBe('paid-priority');
 });
+
+test('moderation is internal, bounded and returns only a decision for each supplied text',async()=>{
+  let calls=0;
+  deps.moderateFreeBatch=async input=>{calls++;return input.map(()=>false);};
+  const send=(input:unknown,token=INTERNAL)=>fetch(base+'/internal/v1/free/moderations',{method:'POST',
+    headers:{authorization:'Bearer '+token,'content-type':'application/json'},body:JSON.stringify({input})});
+  try{
+    expect((await send(['hello'],'wrong')).status).toBe(401);
+    expect((await send(Array(9).fill('hello'))).status).toBe(422);
+    expect((await send(['x'.repeat(6001)])).status).toBe(422);
+    const ok=await send(['hello']);
+    expect(ok.status).toBe(200);expect(await ok.json()).toEqual({blocked:[false]});expect(calls).toBe(1);
+  }finally{deps.moderateFreeBatch=undefined;}
+});
