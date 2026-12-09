@@ -3,11 +3,15 @@ import { isBlockedMiner } from './miner-bans';
 import {
   V2, V2_POLICY, MODEL_SPECS, TIERS, beatingNow, cleanStreak, compareCandidates, epochsFor, rankKey, concurrencyStats, groupKey, planRosterV2, publicRosterV2,
   qualification, readyChallenges, sizeTargets, updateChallenges, validateV2,
-  type Demand, type Tier, type V2Candidate, type V2Roster,
+  type Demand, type Tier, type V2Candidate, type V2Roster, unitsFor,
 } from './emissions-v2';
+import { CLASS_UNITS, LOAD, ceilingUnits, hardwareKey, provenAt, type Proven } from './load-test';
 
 const DAY_MS = 86_400_000, WEEK_MS = 7 * DAY_MS;
 type Live = {hotkey: string; owner: string; models: readonly string[]};
+/** Public load-test evidence: proven concurrency, units, GPU-class ceiling and the last test time. The next test time is never shown. */
+const loadTestOf = (c: V2Candidate) => ({model: c.model, proven_concurrency: c.provenSlots, units: unitsFor(c.model, c.provenSlots, c.ceilingUnits),
+  ceiling_units: c.ceilingUnits, last_test_at: c.loadTestedAt ?? null, note: c.loadTestReason ?? null});
 const exists = async (sql: SQL, table: string) => !!(await sql`SELECT to_regclass(${table}) IS NOT NULL AS ok`)[0]?.ok;
 
 export async function readRosterV2(sql: SQL, epoch: number, epochMs: number): Promise<V2Roster | undefined> {
@@ -74,12 +78,13 @@ export async function tierDemand(sql: SQL, now: number, wallets: string[]): Prom
  * Open positions need no identity verification. ZDR positions need production Sumsub and a signed agreement.
  */
 export async function rosterCandidatesV2(sql: SQL, live: readonly Live[], now: number, progress: Map<string, string>,
-  o: {livenessSeconds: number; persons?: ReadonlyMap<string, string>; wallets?: string[]}): Promise<V2Candidate[]> {
+  o: {livenessSeconds: number; persons?: ReadonlyMap<string, string>; wallets?: string[]; ceilings?: Readonly<Record<string, number>>}): Promise<V2Candidate[]> {
   const miners = live.filter(m => !isBlockedMiner(m.hotkey, m.owner));
   if (!miners.length) return [];
   const wallets = o.wallets ?? await minerWallets(sql, live, now);
   const rounds = await exists(sql, 'subnet_capacity_rounds');
   const hasEnrollments = await exists(sql, 'provider_sumsub_enrollments');
+  const proven: Map<string, Proven> = await exists(sql, 'subnet_load_tests') ? await provenAt(sql, now + 1) : new Map();
   const expected = Math.max(1, Math.floor(WEEK_MS / (o.livenessSeconds * 1000)));
   const out: V2Candidate[] = [];
   for (const miner of miners) {
@@ -104,6 +109,8 @@ export async function rosterCandidatesV2(sql: SQL, live: readonly Live[], now: n
     const [claims] = await sql`SELECT count(*)::int AS n FROM subnet_gpu_claims WHERE hotkey=${miner.hotkey}
       AND uuid IN(SELECT jsonb_array_elements_text(${JSON.stringify(gpus)}::text::jsonb)) AND last_seen>=${new Date(now - DAY_MS)}`;
     if (claims.n !== gpus.length) { progress.set(miner.hotkey, 'Refresh your GPU claims and run the SSH check again.'); continue; }
+    const hwKey = hardwareKey(row.registered_at, gpus);
+    const ceiling = ceilingUnits((row.gpus as any[]).map(g => g?.class ?? null), o.ceilings ?? CLASS_UNITS);
     // ZDR tier: a current production Sumsub verification plus the signed operator agreement.
     const [identity] = hasEnrollments ? await sql`SELECT 1 AS ok FROM subnet_zdr_coldkeys c WHERE c.coldkey=${miner.owner} AND c.status='verified'
       AND c.verified_at<=${new Date(now)} AND NOT public.kitani_coldkey_blocked(c.coldkey)
@@ -136,8 +143,14 @@ export async function rosterCandidatesV2(sql: SQL, live: readonly Live[], now: n
       if (!MODEL_SPECS.some(t => t.model === model)) continue;
       const e = evidence.find((r: any) => r.model === model);
       const us = Number(e?.us_n ?? 0) >= V2.minTimedSamples, all = Number(e?.all_n ?? 0) >= V2.minTimedSamples;
+      // Load-test evidence for the current hardware only. A test older than 72 hours counts only up to what customers confirmed.
+      const test = proven.get(`${miner.hotkey}|${model}`), peak = Number(e?.peak ?? 0);
+      const current = test && test.hardware === hwKey ? test : undefined;
+      const provenSlots = !current ? 0 : now - current.testedAt <= LOAD.freshMs ? current.proven : Math.min(current.proven, peak);
       out.push({hotkey: miner.hotkey, owner: miner.owner, person: o.persons?.get(miner.owner), model, gpus, zdr,
-        observedSlots: Number(e?.peak ?? 0), requests: Number(e?.requests ?? 0), success: Number(e?.success ?? 0), p95Seconds: Number(e?.p95 ?? 0),
+        provenSlots, ceilingUnits: current ? Math.min(current.ceiling, ceiling) : ceiling, loadTestedAt: current ? new Date(current.testedAt).toISOString() : null,
+        loadTestReason: test && !current ? 'Hardware changed since the last load test.' : current?.reason ?? null,
+        observedSlots: peak, requests: Number(e?.requests ?? 0), success: Number(e?.success ?? 0), p95Seconds: Number(e?.p95 ?? 0),
         uptime7d: Math.min(1, Number(row.up) / expected), sshPassRate: Number(row.ssh ?? 0), gpuWorkRate: Number(work ?? 0),
         ttftP95Ms: us ? Number(e.us_p95) : all ? Number(e.all_p95) : null, ttftMedianMs: us ? Number(e.us_p50) : all ? Number(e.all_p50) : null,
         latencyBasis: us ? 'us' : all ? 'all' : 'none', kyc, agreement: !!row.agreement, sshHistoryDays: Number(row.ssh_days ?? 0)});
@@ -159,7 +172,7 @@ export class PaidRostersV2 {
   private picks = new Map<string, number>(); private rotations = new Map<string, number>();
   readonly term: number;
   constructor(private sql: SQL, readonly from: number, private epochMs: number, private live: () => Live[],
-    private o: {livenessSeconds: number; barMs: number}, private now = Date.now) {
+    private o: {livenessSeconds: number; barMs: number; ceilings?: Readonly<Record<string, number>>}, private now = Date.now) {
     if (!Number.isSafeInteger(from) || from <= 0) throw Error('invalid_paid_roster_cutover');
     this.term = Math.ceil(DAY_MS / epochMs);
   }
@@ -180,7 +193,7 @@ export class PaidRostersV2 {
       const {candidates, demand} = await this.sql.begin(async tx => {
         await tx`SET LOCAL statement_timeout='20s'`;
         const live = this.live(), wallets = await minerWallets(tx as unknown as SQL, live, now);
-        return {candidates: await rosterCandidatesV2(tx as unknown as SQL, live, now, progress, {livenessSeconds: this.o.livenessSeconds, persons, wallets}),
+        return {candidates: await rosterCandidatesV2(tx as unknown as SQL, live, now, progress, {livenessSeconds: this.o.livenessSeconds, persons, wallets, ceilings: this.o.ceilings}),
           demand: await tierDemand(tx as unknown as SQL, now, wallets)};
       });
       for (const c of candidates) {
@@ -296,9 +309,8 @@ export class PaidRostersV2 {
         return {tier, rank: rank < 0 ? null : rank + 1, of: this.ranked(c.model, tier).length,
           challenge: since ? {since: new Date(since).toISOString(), ready_at: new Date(since + V2.challengeMs).toISOString()} : null};
       });
-      const spec = MODEL_SPECS.find(s => s.model === c.model)!;
-      const units = member?.units ?? (fail ? 0 : Math.min(spec.gpuUnits, c.gpus.length) * Math.min(spec.slots, c.observedSlots) / spec.slots);
-      return {model: c.model, assigned: member ? {tier: member.tier, role: member.role, rank: member.rank, units: member.units, incumbent: member.incumbent} : null,
+      const units = member?.units ?? (fail ? 0 : unitsFor(c.model, c.provenSlots, c.ceilingUnits));
+      return {model: c.model, load_test: loadTestOf(c), assigned: member ? {tier: member.tier, role: member.role, rank: member.rank, units: member.units, incumbent: member.incumbent} : null,
         tiers, qualification: fail ?? 'Qualified for selection', qualified: !fail,
         progress: {requests: c.requests, required_requests: V2.minRequests, success: c.success, p95_completion_seconds: c.p95Seconds, observed_slots: c.observedSlots},
         uptime_7d: c.uptime7d, ssh_pass_rate_7d: c.sshPassRate, gpu_work_rate_7d: c.gpuWorkRate,
@@ -329,11 +341,10 @@ export class PaidRostersV2 {
       gap = i < 0 ? 'tied on ranking criteria' : `${names[i]} ${Math.abs(theirs[i] - mine[i]) / steps[i]}% ${mine[i] < theirs[i] ? 'lower' : 'higher'}`;
     }
     const since = this.challenges.get(`${groupKey(c.model, tier)}|${hotkey}`);
-    const spec = MODEL_SPECS.find(x => x.model === c.model)!;
-    const units = member?.units ?? Math.min(spec.gpuUnits, c.gpus.length) * Math.min(spec.slots, c.observedSlots) / spec.slots;
+    const units = member?.units ?? unitsFor(c.model, c.provenSlots, c.ceilingUnits);
     const p = this.projection(units, hotkey, this.preview);
     return {tier, kyc: c.kyc ?? 'none', agreement: !!c.agreement, uptime_7d: c.uptime7d, ssh_history_days: c.sshHistoryDays ?? 0,
-      vesting: {hours: hours(Math.min(this.streaks.get(hotkey) ?? 0, vest)), of: hours(vest)},
+      load_test: loadTestOf(c), vesting: {hours: hours(Math.min(this.streaks.get(hotkey) ?? 0, vest)), of: hours(vest)},
       position: member ? {model: member.model, role: member.role, units: member.units, slots: member.slots} : null,
       rank: at >= 0 ? {model: c.model, rank: at + 1, positions: target ? target.primary + target.reserve : 0, weakest_holder_gap: gap} : null,
       challenge: since ? {model: c.model, since: new Date(since).toISOString(), hours: Math.floor((this.now() - since) / 3_600_000), of: V2.challengeMs / 3_600_000} : null,

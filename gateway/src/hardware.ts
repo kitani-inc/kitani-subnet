@@ -150,6 +150,7 @@ export function expectedEntry(nonce: string, row: number, col: number, n = MATMU
 interface GpuClass { name: string; match: RegExp; memoryGiB: number[] }
 /** Marketed memory sizes per class. The reported total must be within 8% of one of them. */
 export const GPU_CLASSES: GpuClass[] = [
+  { name: 'b300', match: /\bb300\b/, memoryGiB: [268, 288] },
   { name: 'b200', match: /\bb200\b/, memoryGiB: [180, 192] },
   { name: 'h200', match: /\bh200\b/, memoryGiB: [141] },
   { name: 'h100', match: /\bh100\b/, memoryGiB: [80, 94, 96] },

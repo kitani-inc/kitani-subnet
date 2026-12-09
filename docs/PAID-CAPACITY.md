@@ -42,15 +42,93 @@ The pay unit is the model's GPU need, not the card type.
 | Qwen3.8 27B Uncensored | 4 | 1 |
 | GLM 5.3 Flash Uncensored | 8 | 4 |
 
-A member's credited units are:
+A unit is one reference Qwen position: 4 concurrent streams. A full GLM position is 4 units at 8 streams.
+Credit follows **proven concurrency**, the highest level the gateway's own load test has passed on the miner's
+current hardware. It is never what the miner advertises, and never what customers happened to send.
 
 ```
-units = min(gpuUnits, verified GPUs claimed) × min(slots, observed concurrency) / slots
+units = min(ceiling, gpuUnits × proven / slots)                    (in 1/8-unit steps)
+ceiling = Σ over the SSH-verified GPUs of the class ceiling below
 ```
 
-Observed concurrency is the peak number of the member's own completed, funded, non-miner-linked jobs
-running at once over the last 7 days. A Qwen position earns at most 1 unit and a GLM position at most 4.
-Claiming more GPUs than the model needs cannot raise a position's allowance.
+| GPU class (from the SSH check) | Ceiling per GPU (units) | Qwen streams that can count | Why |
+|---|---:|---:|---|
+| B300, B200 | 4 | 16 | ~4.5× the 5090's memory bandwidth and far more KV room |
+| H200, GH200 | 3 | 12 | ~2.7× bandwidth |
+| H100, RTX PRO 6000 | 2 | 8 | ~1.9× bandwidth; the PRO 6000 has the 5090's bandwidth with 3× its memory |
+| RTX 5090, A100, RTX 6000 Ada, L40S | 1 | 4 | the reference card |
+| A6000, RTX 4090, RTX 3090 | 0.5 | 2 | |
+| L4, A10 | 0.25 | 1 | |
+| any other class | 0 | 0 | add it to the table first |
+
+The ceilings scale with decode throughput (memory bandwidth) and KV-cache room against an RTX 5090, rounded
+down. They are upper bounds only: the load test decides the credited level. Operators can change them without
+a code change through `KITANI_LOAD_TEST_CEILINGS` (for example `b300:5`). Examples:
+
+- An RTX 5090 that proves 4 Qwen streams earns **1** unit. Proving 16 still earns 1, because 1 is its ceiling.
+- An RTX PRO 6000 that proves 8 Qwen streams earns **2**. One that proves 6 earns 1.5.
+- A single B300 that proves 8 GLM streams earns the full **4** units of a GLM position, though it is one GPU.
+- Four 5090s serving GLM have a ceiling of 4 but earn only what they prove. At 4 GLM streams that is 2 units.
+
+### Proven concurrency: gateway load tests
+
+The gateway sends N simultaneous synthetic requests to the miner. Each request is a randomized story prompt
+with the model's pinned request shape, 96 tokens, temperature 0 and logprobs. N climbs the ladder 1, 2, 4,
+6, 8, 12, 16, 24, 32, 48, 64. The last rung is the smaller of the class ceiling's concurrency and the miner's
+advertised slots. A level **passes** only if:
+
+1. every one of the N requests completes (finish reason `stop` or `length`, at least 24 tokens);
+2. p95 TTFT at that level is within the v2 latency bar (`KITANI_V2_P95_TTFT_MS`, default 6,000 ms); and
+3. the 10th-percentile stream decodes at or above the model's floor: 20 tokens/s for the three Qwen4 models,
+   12 for Qwen3.8 27B and GLM 5.3 Flash (`KITANI_LOAD_TEST_FLOORS` overrides).
+
+The climb stops at the first failed level. Then two outputs are re-run on an independent referee, and both
+must match token for token with a close top-5 spread. One is taken from the highest passed level and one at
+random. The referee is the Kitani reference endpoint if one is configured. Otherwise it is an attested miner,
+and failing that an idle miner of another owner. A mismatch means the miner answered with something other
+than the pinned model, so **proven = 0** for that test. **Proven concurrency** is the highest level passed.
+A failure that happens later, under the group's combined load, lowers an earlier pass.
+
+**When tests run.**
+
+- The first test runs as soon as the hotkey is serving with a passing SSH check. A new test runs after any
+  hardware re-registration.
+- After that, tests come at a **random, unannounced** time 12 to 24 hours after the last conclusive one, so
+  at least daily.
+- Results are kept insert-only in `subnet_load_tests`.
+- Each epoch's credit is capped by the latest conclusive test that finished before the epoch closed. A
+  failed spot re-test therefore drops pay to the level it actually passed, from that epoch on. A later,
+  higher test never raises units already published for a term. Higher units apply from the next published
+  term.
+- Planning uses a test up to 72 hours old as is. An older test, up to 7 days old, counts only up to the
+  customer concurrency observed in the last 7 days. Customers can confirm a level but never raise one.
+
+**Safeguards against cheating and overload.**
+
+- Hotkeys that share an IP address, a coldkey or a person are **tested together**. Start order is
+  round-robin, and members that have stopped keep their proven load running while the others climb, so one
+  GPU cannot answer for two hotkeys. Two hotkeys behind one GPU that handles 4 streams prove 2 each, not 4 each.
+- Every claimed GPU must still belong to the hotkey (SSH UUIDs, one GPU per hotkey).
+- A miner is tested only when idle. The gateway holds it, routing no new customers to it, and the test
+  stops if any customer request starts. An interrupted test, or one with no referee available, is
+  **inconclusive** and changes nothing; it retries after 30 minutes.
+- A busy miner is skipped until it has been due for 6 hours. Then the gateway drains it, waiting up to 90 s
+  for in-flight requests.
+- The gateway never takes the last free miner of a model away from customers unless that test has been
+  overdue for 6 hours. A test takes about a minute.
+- Bounds: at most 2 test groups and 128 synthetic streams at once gateway-wide, at most 8 hotkeys per group
+  and 64 streams per hotkey.
+- Synthetic requests are not customer jobs. They create no job row, no revenue, no traffic credit and
+  nothing on the transparency page. The miner sees the normal request shape, not marked as a probe.
+
+### Positions are filled by units
+
+A group's target is `(primary + reserve) × gpuUnits` units. Members are taken in rank order (below), and each
+is credited `min(its units, what the group still needs, group target − gpuUnits)`. The last term of that
+minimum leaves at least one reference position for a second holder, so every group has redundancy. A member's role is
+**primary** if its units start inside the first `primary × gpuUnits` units of the group, and otherwise
+**reserve**. A big card can therefore fill several reference positions: a B300 proving 16 Qwen streams fills
+3 of a 4-unit group, and the next-ranked miner fills the fourth.
 
 ## Two tiers
 
@@ -123,7 +201,7 @@ A candidate must pass all of these checks. None of them is a ranking.
    - at least 100 requests;
    - at least 99% of settled requests completed;
    - p95 completion time of 180 s or less;
-   - an observed concurrency of 1 or more;
+   - a passing gateway load test on the current hardware (proven concurrency of 1 or more and a known GPU class);
    - gateway dispatch failures at or below 1% when there are 20 or more attempts.
 6. **Latency bar.** The p95 of normalized TTFT must be at or below `KITANI_V2_P95_TTFT_MS` (default
    6,000 ms). Normalized TTFT is `(time from dispatch to first token) / (1 + max(0, prompt tokens − 1000) /
@@ -150,7 +228,7 @@ Valid candidates for a model and tier are ordered by:
 Ties on all three are broken by:
 
 4. operator diversity (fewer positions already held in this group by the same person);
-5. higher observed concurrency (capped at `slots`);
+5. more proven units;
 6. lower normalized service time (TTFT plus the time to decode 32 tokens);
 7. hotkey order.
 
@@ -168,7 +246,7 @@ Selection is not first-come-first-served, and there is no race at publication ti
 - Challenge clocks are stored in `subnet_roster_challenges`, so they survive gateway restarts. They are
   public in the capacity view.
 
-Within a group, the members ranked 1 to `primary` are primary and the rest are paid reserves.
+Within a group, units are filled in rank order (see [Positions are filled by units](#positions-are-filled-by-units)). Members whose units start inside the primary share are primary and the rest are paid reserves.
 
 ## Capacity pay (75%)
 
@@ -176,7 +254,8 @@ For epoch `E` with pool `P` (µ$):
 
 ```
 capacity_budget = floor(P × 75 / 100)
-score_h         = floor(units_h × 10^6 × uptime_h)     (0 if gated, re-owned or absent)
+score_h         = floor(min(units_h, units proven by the latest test before E closes) × 10^6 × uptime_h)
+                                                       (0 if gated, re-owned or absent)
 credit_h        = floor(capacity_budget × score_h / (U × 10^6))
 ```
 
@@ -269,7 +348,7 @@ which is 8 Qwen units plus 8 GLM units, so **16 ZDR units**. **U = 66.**
 **Budgets per epoch.** `capacity_budget = 123,500,000 × 75 / 100 = 92,625,000 µ$` and `traffic_budget =
 30,875,000 µ$`. Per day, that is $1,852.50 for capacity and $617.50 for traffic.
 
-**A vested RTX 5090 on an open Qwen4 primary position**, at 4 observed concurrent requests and 100% uptime:
+**A vested RTX 5090 on an open Qwen4 primary position**, load-tested at 4 concurrent streams (1 unit) and 100% uptime:
 `score = 1,000,000` and `credit = floor(92,625,000 × 10^6 / 66 × 10^6) = 1,403,409 µ$` per epoch, which is
 **$28.07 per day**. It also served customers paying $30 per day, none of it its own and no customer over the
 cap. That gives `usage = 0.7 × 30` = **$21.00 per day**, inside the traffic budget.
@@ -278,8 +357,17 @@ cap. That gives `usage = 0.7 × 30` = **$21.00 per day**, inside the traffic bud
 Unused capacity is `26 × 28.07 = $729.77` and unused traffic is `617.50 − 200 = $417.50`. That makes $1,147.27
 per day of leftover, split by score over 40 units, so **$28.68 per unit per day**.
 
-**Total.** The 5090 earns `28.07 + 21.00 + 28.68 =` **$77.75 per day**. A fully demonstrated 4-GPU GLM position
-earns `4 × (28.07 + 28.68) = $227.00 per day` plus its traffic. If the miner ran outdated software for half of
+**Total.** The 5090 earns `28.07 + 21.00 + 28.68 =` **$77.75 per day**. A GLM member that proves 8 streams,
+whether one B300 or four 5090s, earns `4 × (28.07 + 28.68) = $227.00 per day` plus its traffic.
+
+**Bigger cards.** An RTX PRO 6000 that proves 8 Qwen streams holds 2 units and earns `2 × (28.07 + 28.68) =
+$113.50` per day before traffic. A B300 proving 16 Qwen streams in the 10-unit open Qwen4 group holds 4 units,
+$227.00. One that advertises 64 slots but slows below 20 tokens/s per stream beyond 4 proves 4 and holds 1 unit,
+the same as a 5090.
+
+**A failed spot re-test.** If the PRO 6000's unannounced re-test on Thursday only passes 4 streams, its credit
+from the next epoch on is 1 unit ($56.75 per day) until a later term publishes it at its new level. The unpaid
+unit becomes leftover for the rest of the roster. If the miner ran outdated software for half of
 an epoch's samples, 25% of that epoch's credit and traffic would burn instead.
 
 **Vesting.** A newly assigned 1-unit miner with no 72-hour history accrues `1,403,409 µ$` pending per epoch.
@@ -331,8 +419,9 @@ Everything below is public and contains no coldkeys, GPU ids, emails, IPs or pro
   The response also carries a `v2` object for the miner pages: `tier`, `kyc` (`verified`, `pending` or
   `none`), `agreement`, `uptime_7d`, `ssh_history_days`, `vesting` (`{hours, of: 72}`), `position`
   (`{model, role, units, slots}` or null), `rank` (`{model, rank, positions, weakest_holder_gap}` or null),
-  `challenge` (`{model, since, hours, of: 24}` or null) and `projected_usd_per_day` (`{capacity, traffic,
-  leftover, basis}`). The capacity view also lists `models[].tiers` (`{zdr|open: {positions, filled}}`).
+  `challenge` (`{model, since, hours, of: 24}` or null), `load_test` and `projected_usd_per_day` (`{capacity, traffic,
+  leftover, basis}`). `load_test` is `{model, proven_concurrency, units, ceiling_units, last_test_at, note}`, and
+  each evidence row carries one too. The next test time is never published. The capacity view also lists `models[].tiers` (`{zdr|open: {positions, filled}}`).
 - `GET /v1/subnet/economics` (cached 60 s) returns pool economics from the latest pinned quote:
   `miner_pool_usd_per_day`, `tao_usd`, `miner_tao_per_day`, the shares (`miner_share` 0.41, `capacity_share`
   0.75, `usage_share` 0.25, `usage_cash_multiplier` 0.7, `customer_cap` 0.25), `capacity_units` (U of the
@@ -346,7 +435,8 @@ Everything below is public and contains no coldkeys, GPU ids, emails, IPs or pro
 
 v2 epochs are signed with `scoring='capacity_v3'` and `allocation_basis='emissions_v2'`. The summary fields
 are `v2_from_epoch`, `paid_roster_policy`, `paid_roster_epoch` (the published plan used, which can be an
-earlier carried-forward term), `paid_positions`, `paid_units` and `target_units`. The money fields are
+earlier carried-forward term), `paid_positions`, `paid_units`, `load_tested_units` (the units actually credited after re-test caps) and
+`target_units`. The money fields are
 `capacity_credit_micro_usd`, `capacity_vested_micro_usd`, `capacity_released_micro_usd`,
 `capacity_pending_micro_usd`, `capacity_forfeited_micro_usd`, `leftover_to_roster_micro_usd`,
 `leftover_recipients`, `usage_micro_usd`, `version_withheld_micro_usd`, `identity_withheld_micro_usd`,

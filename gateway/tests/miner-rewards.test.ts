@@ -1,3 +1,4 @@
+import { hardwareKey } from '../src/load-test';
 import { capacityIdentitySamples } from '../src/reward-identity';
 import { countVersionSamples } from '../src/version-weights';
 import {planRoster,ROSTER_TARGETS} from '../src/paid-roster';
@@ -518,10 +519,13 @@ test('v2 settlement: self-traffic earns $0, one customer counts at most 25%, pen
   const epoch = 990001, ms = 4320000, QWEN = 'qwen/qwen4-35b-a3b';
   const A = '5' + 'c'.repeat(47), B = '5' + 'd'.repeat(47);
   const targets = sizeTargets([], undefined, epoch, ms).map(t => t.model === QWEN && t.tier === 'open' ? {...t, primary: 2, reserve: 0} : {...t, primary: 0, reserve: 0});
-  const cand = (hotkey: string, owner: string) => ({hotkey, owner, model: QWEN, gpus: ['gpu-' + hotkey], zdr: false, observedSlots: 4, requests: 200, success: 1,
+  const cand = (hotkey: string, owner: string) => ({hotkey, owner, model: QWEN, gpus: ['gpu-' + hotkey], zdr: false, observedSlots: 4, provenSlots: 4, ceilingUnits: 1, requests: 200, success: 1,
     p95Seconds: 10, uptime7d: 1, sshPassRate: 1, gpuWorkRate: 1, ttftP95Ms: 1000, ttftMedianMs: 500, latencyBasis: 'us' as const});
   const plan = planRosterV2(epoch, targets, [cand('m1', A), cand('m2', B)], {now: epoch * ms - 2 * 86400000});
   await sql`INSERT INTO subnet_paid_rosters(epoch,published_at,plan) VALUES(${epoch},${new Date(epoch * ms - 86400000)},${JSON.stringify(plan)}::text::jsonb)`;
+  // Both members proved 4 concurrent streams (1 unit) in a load test before the epoch.
+  for (const h of ['m1', 'm2']) await sql`INSERT INTO subnet_load_tests(hotkey,model,tested_at,conclusive,proven,units,ceiling_units,advertised,hardware,output_check,levels,group_hotkeys)
+    VALUES(${h},${QWEN},${new Date(epoch * ms - 3600000)},true,4,1,1,4,'hw','pass','[]'::jsonb,'[]'::jsonb)`;
   for (const n of [epoch, epoch + 1]) await sql`INSERT INTO subnet_reward_quotes VALUES(${n},100000000,${new Date(n * ms - 1000)},100,20)`;
   // m2 was offline in the previous signed epoch, so its credit this epoch is pending.
   await sql`INSERT INTO subnet_epochs(epoch,payload,signature) VALUES(${epoch - 1},${JSON.stringify({stats: {m1: {uptime: 1, gated: false}}})},'x')`;
@@ -582,7 +586,10 @@ test('v2 roster service: tiers from real evidence, US latency bar, publication 2
   for (const [hotkey, owner, gpu, ttft] of [[keyA, A, 'a', 900], [keyB, B, 'b', 1200], [keyC, C, 'c', 9000]] as const) {
     const uuid = 'GPU-' + gpu.repeat(8) + '-0000-0000-0000-000000000000';
     await sql`INSERT INTO subnet_hardware_hosts(hotkey,host,port,login,signed_at,signature,registered_at) VALUES(${hotkey},'h',22,'kitani',${new Date(now - 3 * 86400000)},'s',${new Date(now - 3 * 86400000)})`;
-    await sql`INSERT INTO subnet_hardware_results(hotkey,mode,ok,gpus,trigger,checked_at) VALUES(${hotkey},'active',true,${JSON.stringify([{uuid}])}::text::jsonb,'schedule',${new Date(now - 3600000)})`;
+    await sql`INSERT INTO subnet_hardware_results(hotkey,mode,ok,gpus,trigger,checked_at) VALUES(${hotkey},'active',true,${JSON.stringify([{uuid, class: 'rtx5090'}])}::text::jsonb,'schedule',${new Date(now - 3600000)})`;
+    // A passing gateway load test on this hardware: 4 concurrent streams, one unit (RTX 5090 ceiling).
+    await sql`INSERT INTO subnet_load_tests(hotkey,model,tested_at,conclusive,proven,units,ceiling_units,advertised,hardware,output_check,levels,group_hotkeys)
+      VALUES(${hotkey},${QWEN},${new Date(now - 7200000)},true,4,1,1,4,${hardwareKey(new Date(now - 3 * 86400000), [uuid])},'pass','[]'::jsonb,'[]'::jsonb)`;
     await sql`INSERT INTO subnet_gpu_claims(uuid,hotkey,last_seen) VALUES(${uuid},${hotkey},${new Date(now)})`;
     await sql`INSERT INTO subnet_checks(hotkey,epoch,kind,ok,detail,created_at) SELECT ${hotkey},1,'liveness',true,${'miner_version=0.2.5;readiness_v1=' + owner + ',100'},
       ${new Date(now)}::timestamptz - make_interval(secs => g*300) FROM generate_series(0,1999) g`;
@@ -626,6 +633,9 @@ test('v2 roster service: tiers from real evidence, US latency bar, publication 2
   expect(r.lookup(keyA).v2).toMatchObject({tier: 'zdr', kyc: 'verified', agreement: true, ssh_history_days: 0, vesting: {hours: 0, of: 72},
     position: {model: QWEN, role: 'primary', units: expect.any(Number), slots: expect.any(Number)}, rank: {model: QWEN, rank: 1, positions: 2}, challenge: null});
   expect(r.lookup(keyB).v2).toMatchObject({tier: 'open', kyc: 'none', agreement: false});
+  // Load-test evidence is public: proven concurrency, units, class ceiling and the last test time.
+  expect((r.lookup(keyA).v2 as any).load_test).toMatchObject({model: QWEN, proven_concurrency: 4, units: 1, ceiling_units: 1, last_test_at: expect.any(String)});
+  expect((r.lookup(keyA).evidence[0] as any).load_test.proven_concurrency).toBe(4);
   expect(r.lookup(keyC).v2).toMatchObject({kyc: 'verified', agreement: false, rank: null, position: null});
   expect(r.lookup(keyA).v2!.projected_usd_per_day!.capacity).toBeGreaterThan(0);
   expect(view.models.find((m: any) => m.model === QWEN).tiers).toEqual({zdr: {positions: 2, filled: 1}, open: {positions: 2, filled: 1}});

@@ -1,3 +1,4 @@
+import { CLASS_UNITS, DECODE_FLOORS, LOAD, LoadTester, hardwareKey, parseTable, type Referee } from './load-test';
 import { PaidRosters } from './paid-roster';
 import { PaidRostersV2, personMap } from './roster-v2';
 import { V2 } from './emissions-v2';
@@ -105,6 +106,7 @@ if (rollover) {
 }
 // SN132 v2 emissions (docs/PAID-CAPACITY.md, docs/V2-ACTIVATION.md). Unset keeps the current policy.
 const v2Setting = process.env.KITANI_V2_FROM_EPOCH;
+const loadCeilings = parseTable(process.env.KITANI_LOAD_TEST_CEILINGS, CLASS_UNITS, 'KITANI_LOAD_TEST_CEILINGS');
 const v2Bar = Number(process.env.KITANI_V2_P95_TTFT_MS ?? V2.ttftBarMs);
 if (!(Number.isSafeInteger(v2Bar) && v2Bar >= 500 && v2Bar <= 60_000)) throw Error('KITANI_V2_P95_TTFT_MS must be an integer from 500 to 60000');
 const [servedDetail] = await sql`SELECT count(*)::int n FROM information_schema.columns
@@ -305,13 +307,46 @@ if(rewards?.v2From) {
   // v1 publishes no term from v2 activation on; v2 takes over routing preference, qualification traffic and the views.
   if(paidRosters)paidRosters.until=rewards.v2From;
   const live=()=>hub.miners().filter(m=>!m.draining&&m.version&&Bun.semver.satisfies(m.version,'>=0.2.5')).map(m=>({hotkey:m.hotkey,owner:hub.sessionOwner(m.hotkey)??'',models:m.models})).filter(m=>m.owner);
-  rostersV2=new PaidRostersV2(sql,rewards.v2From,epochMs,live,{livenessSeconds:config.livenessSeconds,barMs:v2Bar});
+  rostersV2=new PaidRostersV2(sql,rewards.v2From,epochMs,live,{livenessSeconds:config.livenessSeconds,barMs:v2Bar,ceilings:loadCeilings});
   rostersV2.quality=(h,m)=>hub.qualificationQuality(h,m);
   rostersV2.persons=()=>personMap(sql);
   const refreshV2=()=>rostersV2!.refresh().catch(e=>console.error('v2_roster_refresh_failed',e.message));
   await refreshV2();setInterval(()=>void refreshV2(),30_000).unref();
   console.info(JSON.stringify({event:'emissions_v2',from_epoch:rewards.v2From,activation:new Date(rewards.v2From*epochMs).toISOString(),publish_by:rostersV2.publishBy,p95_ttft_bar_ms:v2Bar}));
 }
+// v2 proven concurrency (docs/PAID-CAPACITY.md): gateway-run load tests. They start as soon as migration 109 exists,
+// independent of KITANI_V2_FROM_EPOCH, so every miner has a proven level before the first roster is published.
+const [loadTable] = await sql`SELECT to_regclass('subnet_load_tests') IS NOT NULL AS ok`;
+if (rewards?.v2From && !loadTable?.ok) throw Error('Apply gateway/schema/109-load-tests.sql before setting KITANI_V2_FROM_EPOCH');
+let loadTester: LoadTester | undefined;
+if (loadTable?.ok && process.env.KITANI_LOAD_TESTS !== 'off') {
+  const ceilings = loadCeilings;
+  const floors = parseTable(process.env.KITANI_LOAD_TEST_FLOORS, DECODE_FLOORS, 'KITANI_LOAD_TEST_FLOORS');
+  let persons: ReadonlyMap<string, string> = new Map();
+  const refreshPersons = () => personMap(sql).then(p => { persons = p; }).catch(() => {});
+  await refreshPersons(); setInterval(() => void refreshPersons(), 600_000).unref();
+  // Referee for sampled outputs: the Kitani reference endpoint, else an attested miner, else an unrelated idle peer.
+  const referee: Referee = async (model, body, exclude) => {
+    if (reference) return reference(body);
+    const owners = new Set([...exclude].map(h => hub.ownerOf(h)));
+    const free = hub.miners().filter(m => !exclude.has(m.hotkey) && !owners.has(hub.ownerOf(m.hotkey)) && !m.draining && m.models.includes(model) &&
+      m.slots[model] && m.slots[model].max - m.slots[model].active >= 2);
+    const pick = free.find(m => hub.teeVerified(m.hotkey)) ?? free[Math.floor(Math.random() * free.length)];
+    return pick ? hub.collect(pick.hotkey, body, 12) : null;
+  };
+  const hardware = async (hotkey: string) => {
+    const [r] = await sql`SELECT h.registered_at,x.gpus FROM subnet_hardware_hosts h JOIN LATERAL (SELECT gpus FROM subnet_hardware_results
+      WHERE hotkey=h.hotkey AND mode='active' AND ok AND checked_at>=greatest(h.registered_at,now()-interval '24 hours') ORDER BY checked_at DESC LIMIT 1) x ON true
+      WHERE h.hotkey=${hotkey}`;
+    const gpus = Array.isArray(r?.gpus) ? r.gpus as {uuid: string; class: string | null}[] : [];
+    return gpus.length ? {key: hardwareKey(r.registered_at, gpus.map(g => String(g.uuid))), classes: gpus.map(g => g.class ?? null)} : undefined;
+  };
+  loadTester = new LoadTester(sql, hub, referee, hardware, {ceilings, floors, persons: () => persons});
+  loadTester.barMs = v2Bar;
+  loadTester.start();
+  console.info(JSON.stringify({event:'load_tests',ceilings,floors,max_groups:LOAD.maxGroups,max_streams:LOAD.maxStreams}));
+}
+
 const deps = { paidRosters, rostersV2, hardware, minerUids, zdrPolicy, context, hub, epochs, spot, tokenizers, metrics, metricsToken: config.metricsToken, draining: false, trustProxy: config.trustProxy, defaultTier: config.defaultTier,
   limits: { handshakes: new RateLimiter(30, 30) }, supportToken:process.env.KITANI_SUPPORT_GATEWAY_TOKEN, internalKey: config.internalKey };
 await startMinerBanRefresh(sql, () => hub.enforceBans());

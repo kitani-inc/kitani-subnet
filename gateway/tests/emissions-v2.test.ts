@@ -15,7 +15,7 @@ const QWEN = 'qwen/qwen4-35b-a3b', GLM = 'z-ai/glm-5.3-flash-uncensored';
 let n = 0;
 function cand(patch: Partial<V2Candidate> = {}): V2Candidate {
   const i = n++;
-  return {hotkey: `hk-${i}`, owner: `owner-${i}`, model: QWEN, gpus: [`gpu-${i}`], zdr: false, observedSlots: 4, requests: 500, success: 1, p95Seconds: 20,
+  return {hotkey: `hk-${i}`, owner: `owner-${i}`, model: QWEN, gpus: [`gpu-${i}`], zdr: false, observedSlots: 4, provenSlots: 4, ceilingUnits: 1, requests: 500, success: 1, p95Seconds: 20,
     uptime7d: .99, sshPassRate: 1, gpuWorkRate: .9, ttftP95Ms: 1500, ttftMedianMs: 800, latencyBasis: 'us', ...patch};
 }
 /** One target group, everything else empty, so a test controls exactly one model and tier. */
@@ -78,8 +78,9 @@ test('selection: pass/fail latency bar, then 7-day uptime, SSH history, verified
   // Diversity is per person: two coldkeys of one Sumsub identity are one operator.
   const alias = [cand({owner: 'ck1', person: 'sumsub:x'}), cand({owner: 'ck2', person: 'sumsub:x'}), cand({owner: 'ck3', person: 'sumsub:y'})];
   expect(planRosterV2(epoch, only(QWEN, 'open', 2, 0), alias).members.map(m => m.person).sort()).toEqual(['sumsub:x', 'sumsub:y']);
-  // Pay unit is the model's GPU need: a full GLM position is 4 units, half-demonstrated concurrency is half.
-  const glm = planRosterV2(epoch, only(GLM, 'open', 2, 0), [cand({model: GLM, gpus: ['g1', 'g2', 'g3', 'g4'], observedSlots: 8}), cand({model: GLM, gpus: ['g5', 'g6', 'g7', 'g8'], observedSlots: 4})]);
+  // Units follow load-tested concurrency, not GPU count: one B300 that proved a full GLM position (8 streams) earns 4 units,
+  // a box that proved 4 GLM streams earns 2.
+  const glm = planRosterV2(epoch, only(GLM, 'open', 2, 0), [cand({model: GLM, gpus: ['g1'], provenSlots: 8, ceilingUnits: 4}), cand({model: GLM, gpus: ['g5', 'g6', 'g7', 'g8'], provenSlots: 4, ceilingUnits: 4})]);
   expect(glm.members.map(m => m.units)).toEqual([4, 2]);
   expect(validateV2(glm)).toBe(glm);
   expect(publicRosterV2(glm).members.every(m => !('gpus' in m) && !('owner' in m) && !('person' in m))).toBe(true);

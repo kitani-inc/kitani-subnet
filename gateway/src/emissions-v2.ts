@@ -120,7 +120,10 @@ export type V2Candidate = {
   person?: string;
   /** Current production Sumsub verification and a signed operator agreement. */
   zdr: boolean;
+  /** Peak customer concurrency over 7 days (display, and confirmation of an older load test). */
   observedSlots: number; requests: number; success: number; p95Seconds: number;
+  /** Highest concurrency the gateway's own load test proved on the current hardware, and the GPU-class unit ceiling. */
+  provenSlots: number; ceilingUnits: number; loadTestedAt?: string | null; loadTestReason?: string | null;
   serviceMs?: number | null; unhealthy?: boolean;
   uptime7d: number; sshPassRate: number; gpuWorkRate: number;
   ttftP95Ms: number | null; ttftMedianMs: number | null; latencyBasis: 'us' | 'all' | 'none';
@@ -134,7 +137,8 @@ export function qualification(c: V2Candidate, barMs: number = V2.ttftBarMs): str
   if (!(c.requests >= V2.minRequests)) return `Accumulating eligible requests (${c.requests}/${V2.minRequests}).`;
   if (!(Number.isFinite(c.success) && c.success >= .99 && c.success <= 1)) return 'Completion below 99%.';
   if (!(Number.isFinite(c.p95Seconds) && c.p95Seconds > 0 && c.p95Seconds <= 180)) return 'p95 completion time above 180 s.';
-  if (!(Number.isSafeInteger(c.observedSlots) && c.observedSlots >= 1)) return 'Awaiting concurrency evidence.';
+  if (!(Number.isSafeInteger(c.provenSlots) && c.provenSlots >= 1)) return 'Awaiting a passing gateway load test.';
+  if (!(unitsOf(c) > 0)) return 'No unit ceiling for the verified GPU class.';
   if (c.ttftP95Ms === null) return `Awaiting ${V2.minTimedSamples} timed responses for the latency bar.`;
   if (!(c.ttftP95Ms <= barMs)) return `p95 normalized TTFT ${Math.round(c.ttftP95Ms)} ms is above the ${barMs} ms bar.`;
   return undefined;
@@ -150,18 +154,32 @@ export function beats(a: V2Candidate, b: V2Candidate) {
   return false;
 }
 /** Negative when `a` ranks ahead. Ties lean toward operator diversity, then the v1 tiebreaks. */
-export function compareCandidates(a: V2Candidate, b: V2Candidate, slots: number, held: ReadonlyMap<string, number> = new Map()) {
+export function compareCandidates(a: V2Candidate, b: V2Candidate, _slots?: number, held: ReadonlyMap<string, number> = new Map()) {
   const x = rankKey(a), y = rankKey(b);
   for (let i = 0; i < x.length; i++) if (x[i] !== y[i]) return y[i] - x[i];
   const pa = held.get(personOf(a)) ?? 0, pb = held.get(personOf(b)) ?? 0;
-  return pa - pb || Math.min(slots, b.observedSlots) - Math.min(slots, a.observedSlots) ||
+  return pa - pb || unitsOf(b) - unitsOf(a) ||
     (a.serviceMs ?? Infinity) - (b.serviceMs ?? Infinity) || (a.hotkey < b.hotkey ? -1 : a.hotkey > b.hotkey ? 1 : 0);
 }
 export const personOf = (c: {person?: string; owner: string}) => c.person || c.owner;
+const step8 = (x: number) => Math.floor(x * 8 + 1e-9) / 8;
+/** Credited units for proven concurrency: gpuUnits x proven / reference concurrency, at most the GPU-class ceiling, in 1/8 steps. */
+export function unitsFor(model: string, provenSlots: number, ceilingUnits: number) {
+  const spec = MODEL_SPECS.find(s => s.model === model);
+  if (!spec || !(provenSlots > 0) || !(ceilingUnits > 0)) return 0;
+  return step8(Math.min(ceilingUnits, spec.gpuUnits * provenSlots / spec.slots));
+}
+export const unitsOf = (c: V2Candidate) => unitsFor(c.model, c.provenSlots, c.ceilingUnits);
+/** One member may hold all of a group's units except one reference position, so every group keeps a second holder. */
+/** Credited concurrency for `units` of a group (rounded down to whole streams, at least 1). */
+export const slotsFor = (t: {slots: number; gpuUnits: number}, units: number) => Math.max(1, Math.floor(units * t.slots / t.gpuUnits + 1e-9));
+export const memberCap = (t: TierTarget) => Math.max(t.gpuUnits, (t.primary + t.reserve - 1) * t.gpuUnits);
 export const groupKey = (model: string, tier: Tier) => `${model}|${tier}`;
 const eligibleFor = (c: V2Candidate, tier: Tier) => tier === 'open' || c.zdr;
 
-export type V2Member = {hotkey: string; owner: string; person: string; model: string; tier: Tier; role: 'primary' | 'reserve'; rank: number; slots: number; units: number; gpus: string[]; incumbent: boolean};
+/** `slots` is the credited concurrency (units x reference concurrency / gpuUnits); `proven` and `ceiling` are the load-test evidence it came from. */
+export type V2Member = {hotkey: string; owner: string; person: string; model: string; tier: Tier; role: 'primary' | 'reserve'; rank: number; slots: number; units: number;
+  proven: number; ceiling: number; gpus: string[]; incumbent: boolean};
 export type V2Roster = {policy: typeof V2_POLICY; epoch: number; preparedAt: string; targets: TierTarget[]; totalUnits: number; filledUnits: number; members: V2Member[]};
 
 /**
@@ -181,33 +199,42 @@ export function planRosterV2(epoch: number, targets: readonly TierTarget[], cand
     valid.filter(c => c.model === a.model && eligibleFor(c, a.tier)).length - valid.filter(c => c.model === b.model && eligibleFor(c, b.tier)).length ||
     a.model.localeCompare(b.model));
   for (const t of order) {
-    const size = t.primary + t.reserve;
+    const targetU = (t.primary + t.reserve) * t.gpuUnits, primaryU = t.primary * t.gpuUnits, cap = memberCap(t);
     const pool = valid.filter(c => c.model === t.model && eligibleFor(c, t.tier) && free(c));
     const was = new Set(opts.previous?.members.filter(m => m.model === t.model && m.tier === t.tier).map(m => m.hotkey));
     const held = new Map<string, number>();
     const take = (c: V2Candidate) => held.set(personOf(c), (held.get(personOf(c)) ?? 0) + 1);
     const byRank = (list: V2Candidate[]) => list.sort((a, b) => compareCandidates(a, b, t.slots));
-    const chosen = byRank(pool.filter(c => was.has(c.hotkey))).slice(0, size);
-    chosen.forEach(take);
-    for (const challenger of byRank(pool.filter(c => !was.has(c.hotkey) && opts.ready?.has(groupKey(t.model, t.tier) + '|' + c.hotkey)))) {
-      if (chosen.length < size) break; // vacancies are filled below in rank order
-      const weakest = chosen[chosen.length - 1];
-      if (!beats(challenger, weakest)) continue;
-      chosen[chosen.length - 1] = challenger;
-      held.set(personOf(weakest), held.get(personOf(weakest))! - 1); take(challenger);
-      byRank(chosen);
+    // Units each chosen member is credited, in rank order: proven units, at most the member cap and what the group still needs.
+    const fill = (list: V2Candidate[]) => {
+      let cum = 0;
+      return byRank(list).map(c => { const u = Math.min(unitsOf(c), cap, Math.max(0, targetU - cum)); const at = cum; cum += u; return {c, u, at}; });
+    };
+    const filled = (list: V2Candidate[]) => fill(list).reduce((n, x) => n + x.u, 0);
+    const chosen: V2Candidate[] = [];
+    for (const c of byRank(pool.filter(c => was.has(c.hotkey)))) {
+      if (filled(chosen) >= targetU) break;
+      chosen.push(c); take(c);
     }
-    while (chosen.length < size) {
+    for (const challenger of byRank(pool.filter(c => !was.has(c.hotkey) && opts.ready?.has(groupKey(t.model, t.tier) + '|' + c.hotkey)))) {
+      if (filled(chosen) < targetU) break; // vacancies are filled below in rank order
+      const weakest = byRank(chosen)[chosen.length - 1];
+      if (!beats(challenger, weakest)) continue;
+      chosen[chosen.indexOf(weakest)] = challenger;
+      held.set(personOf(weakest), held.get(personOf(weakest))! - 1); take(challenger);
+    }
+    while (filled(chosen) < targetU) {
       const next = pool.filter(c => !chosen.includes(c)).sort((a, b) => compareCandidates(a, b, t.slots, held))[0];
       if (!next) break;
       chosen.push(next); take(next);
     }
-    byRank(chosen).forEach((c, i) => {
-      const slots = Math.min(t.slots, c.observedSlots);
-      members.push({hotkey: c.hotkey, owner: c.owner, person: personOf(c), model: t.model, tier: t.tier, role: i < t.primary ? 'primary' : 'reserve',
-        rank: i + 1, slots, units: Math.min(t.gpuUnits, c.gpus.length) * slots / t.slots, gpus: c.gpus, incumbent: was.has(c.hotkey)});
+    let rank = 0;
+    for (const {c, u, at} of fill(chosen)) {
+      if (!(u > 0)) continue;
+      members.push({hotkey: c.hotkey, owner: c.owner, person: personOf(c), model: t.model, tier: t.tier, role: at < primaryU ? 'primary' : 'reserve',
+        rank: ++rank, slots: slotsFor(t, u), units: u, proven: c.provenSlots, ceiling: c.ceilingUnits, gpus: c.gpus, incumbent: was.has(c.hotkey)});
       usedKeys.add(c.hotkey); c.gpus.forEach(g => usedGpus.add(g));
-    });
+    }
   }
   return {policy: V2_POLICY, epoch, preparedAt: new Date(opts.now ?? Date.now()).toISOString(), targets: [...targets],
     totalUnits: targetUnits(targets), filledUnits: members.reduce((n, m) => n + m.units, 0), members};
@@ -221,7 +248,7 @@ export function beatingNow(previous: V2Roster | undefined, candidates: readonly 
   for (const t of previous.targets) {
     const was = new Set(previous.members.filter(m => m.model === t.model && m.tier === t.tier).map(m => m.hotkey));
     const incumbents = valid.filter(c => c.model === t.model && was.has(c.hotkey)).sort((a, b) => compareCandidates(a, b, t.slots));
-    if (incumbents.length < t.primary + t.reserve) continue; // a vacancy needs no challenge
+    if (incumbents.reduce((n, c) => n + Math.min(unitsOf(c), memberCap(t)), 0) < (t.primary + t.reserve) * t.gpuUnits) continue; // a vacancy needs no challenge
     const weakest = incumbents[incumbents.length - 1];
     const assigned = new Set(previous.members.map(m => m.hotkey));
     for (const c of valid) if (c.model === t.model && eligibleFor(c, t.tier) && !assigned.has(c.hotkey) && beats(c, weakest)) out.add(groupKey(t.model, t.tier) + '|' + c.hotkey);
@@ -244,25 +271,28 @@ export function validateV2(plan: V2Roster) {
   for (const m of plan.members) {
     const t = plan.targets.find(t => t.model === m.model && t.tier === m.tier);
     if (!t || !m.hotkey || !m.owner || !['primary', 'reserve'].includes(m.role) || !m.gpus.length || new Set(m.gpus).size !== m.gpus.length ||
-      keys.has(m.hotkey) || m.gpus.some(g => !g || gpus.has(g)) || !Number.isSafeInteger(m.slots) || m.slots < 1 || m.slots > t.slots ||
-      m.units !== Math.min(t.gpuUnits, m.gpus.length) * m.slots / t.slots) throw Error('invalid_paid_roster_member');
+      keys.has(m.hotkey) || m.gpus.some(g => !g || gpus.has(g)) || !(m.units > 0) || m.units !== step8(m.units) ||
+      m.units > Math.min(unitsFor(m.model, m.proven, m.ceiling), memberCap(t)) || m.slots !== slotsFor(t, m.units)) throw Error('invalid_paid_roster_member');
     keys.add(m.hotkey); m.gpus.forEach(g => gpus.add(g)); filled += m.units;
   }
   for (const t of plan.targets) {
     const group = plan.members.filter(m => m.model === t.model && m.tier === t.tier);
-    if (group.filter(m => m.role === 'primary').length > t.primary || group.filter(m => m.role === 'reserve').length > t.reserve) throw Error('roster_over_target');
+    if (group.reduce((n, m) => n + m.units, 0) > (t.primary + t.reserve) * t.gpuUnits) throw Error('roster_over_target');
   }
   if (filled > plan.totalUnits || filled !== plan.filledUnits) throw Error('roster_over_budget');
   return plan;
 }
 
 /** Capacity score per member: credited units x epoch uptime, in millionths of a unit. Gated or re-owned hotkeys score 0. */
-export function rosterScoresV2(plan: V2Roster, stats: Record<string, {uptime: number; gated: boolean}>, owners: ReadonlyMap<string, string>) {
+export function rosterScoresV2(plan: V2Roster, stats: Record<string, {uptime: number; gated: boolean}>, owners: ReadonlyMap<string, string>,
+  proven?: ReadonlyMap<string, {units: number}>) {
   validateV2(plan);
   const scores = new Map<string, number>();
   for (const m of plan.members) {
     const s = stats[m.hotkey];
-    if (s && !s.gated && owners.get(m.hotkey) === m.owner && s.uptime > 0 && s.uptime <= 1) scores.set(m.hotkey, Math.floor(m.units * 1e6 * s.uptime));
+    // A later load test (an unannounced re-test) can lower the credited units for the epoch, never raise them.
+    const units = proven ? Math.min(m.units, proven.get(`${m.hotkey}|${m.model}`)?.units ?? 0) : m.units;
+    if (s && !s.gated && owners.get(m.hotkey) === m.owner && s.uptime > 0 && s.uptime <= 1 && units > 0) scores.set(m.hotkey, Math.floor(units * 1e6 * s.uptime));
   }
   return {scores, scale: plan.totalUnits * 1e6};
 }

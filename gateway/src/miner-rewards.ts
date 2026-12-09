@@ -8,6 +8,7 @@ import type { CapacityWindow } from './reward-capacity';
 import { readinessShares } from './reward-readiness';
 import { fullWindowRates, transitionCapacity, type RewardWindowRow } from './reward-transition';
 import { allocateV2, cleanStreak, epochsFor, rosterScoresV2, V2, V2_POLICY } from './emissions-v2';
+import { provenAt } from './load-test';
 import { rosterForEpoch } from './roster-v2';
 import { customerLimit } from './customer-cap';
 
@@ -435,7 +436,11 @@ async function settleV2(sql: SQL, epoch: number, epochMs: number, owner: string,
   const plan = await rosterForEpoch(sql, epoch, epochMs, v2From);
   if (!plan) throw Error('paid_roster_unavailable');
   const {owners} = readinessShares(transition.checks, stats, owner, transition.persons);
-  const {scores, scale} = rosterScoresV2(plan, stats, owners);
+  // Credited units are capped by the latest conclusive load test that finished before the epoch closed.
+  const [tested] = await sql`SELECT to_regclass('subnet_load_tests') IS NOT NULL AS ok`;
+  const proven = tested?.ok ? await provenAt(sql, end.getTime()) : undefined;
+  const {scores, scale} = rosterScoresV2(plan, stats, owners, proven);
+  const credited = [...scores.keys()].reduce((n, h) => n + Math.min(plan.members.find(m => m.hotkey === h)!.units, proven?.get(`${h}|${plan.members.find(m => m.hotkey === h)!.model}`)?.units ?? Infinity), 0);
   // ZDR positions keep only the share of samples with explicit identity and agreement evidence.
   const approved = capacityIdentitySamples(transition.checks, true);
   const identity = new Map<string, {eligible: number; total: number}>();
@@ -512,6 +517,7 @@ async function settleV2(sql: SQL, epoch: number, epochMs: number, owner: string,
       paid_roster_epoch: plan.epoch,
       paid_positions: plan.members.length,
       paid_units: plan.filledUnits,
+      load_tested_units: credited,
       target_units: plan.totalUnits,
       capacity_credit_micro_usd: n(result.credit),
       capacity_vested_micro_usd: n(result.vested),

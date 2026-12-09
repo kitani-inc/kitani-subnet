@@ -764,12 +764,27 @@ export class Hub {
     return this.run(session, body, signal, undefined, true);
   }
 
-  private async *run(s: Session, body: Frame, signal?: AbortSignal, timing?: DispatchTiming, capacityProbe = false): AsyncGenerator<unknown> {
+  /** v2 load test (load-test.ts): a synthetic request on a held miner. Any tier, every advertised slot, never marked as a probe
+   *  to the miner, and never counted as ordinary or customer work. */
+  serveLoadTest(hotkey: string, body: Frame, signal: AbortSignal) {
+    const session = this.byHotkey.get(hotkey);
+    if (session?.state !== 'serving' || session.draining || !session.models.get(body.model)?.verified || signal.aborted) throw new Error('miner_unavailable');
+    return this.run(session, body, signal, undefined, 'load');
+  }
+
+  /** Serving miners for the load-test scheduler: address, coldkey, slots, and whether other gateway work is using them. */
+  loadTestView() {
+    return [...this.byHotkey.values()].filter(s => s.state === 'serving' && !s.draining && s.hello).map(s => ({
+      hotkey: s.hello!.hotkey, ip: s.ip, owner: s.owner, busy: !!s.essayAudit,
+      models: [...s.models].map(([id, m]) => ({id, max: m.max, active: m.active, holding: !!m.holding, verified: m.verified}))}));
+  }
+
+  private async *run(s: Session, body: Frame, signal?: AbortSignal, timing?: DispatchTiming, capacityProbe: boolean | 'load' = false): AsyncGenerator<unknown> {
     if (signal?.aborted) throw new Error('cancelled');
     if (s.draining) throw new Error('miner_draining');
     const slot = s.models.get(body.model);
     if (!slot) throw new Error('model_not_offered');
-    if (slot.active >= slot.max - (capacityProbe ? 1 : 0)) throw new Error('miner_busy');
+    if (slot.active >= slot.max - (capacityProbe === true ? 1 : 0)) throw new Error('miner_busy');
     // A customer already selected before the hold, or a scheduled integrity check, gets priority.
     if (!capacityProbe) s.essayAudit?.controller.abort('ordinary_work_started');
     let taps: {tap:StreamTap; signal:AbortSignal}[] | undefined;
@@ -804,7 +819,7 @@ export class Hub {
     };
     let dispatched = false;
     try {
-      const mark = capacityProbe && s.hello?.serving_probe_v1 ? {capacity_probe:true} : {};
+      const mark = capacityProbe === true && s.hello?.serving_probe_v1 ? {capacity_probe:true} : {};
       s.socket.send(JSON.stringify({ type: 'serve', id, body, ...mark }));
       dispatched = true;
       while (true) {
