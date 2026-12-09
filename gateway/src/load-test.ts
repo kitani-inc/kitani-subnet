@@ -222,13 +222,13 @@ export type LoadTestRecord = {hotkey: string; model: string; conclusive: boolean
 export class LoadTester {
   private running = new Set<string>();
   private streams = 0;
-  private hardwareSeen = new Map<string, {key: string; at: number}>();
+  private hardwareSeen = new Map<string, {key: string; models: string[]; at: number}>();
   freeEligible(hotkey: string, model: string): boolean | undefined {
     if (this.now() >= Date.parse('2026-12-10T16:48:00Z')) return true;
     if (this.running.has(hotkey) || !this.result(hotkey, model)) return false;
     const hw = this.hardwareSeen.get(hotkey);
     if (!hw || this.now() - hw.at > 300_000) return undefined;
-    return !this.due(hotkey, model, hw.key);
+    return hw.models.includes(model) && hw.models.every(id=>!this.due(hotkey,id,hw.key));
   }
   private dueSince = new Map<string, number>();
   private next = new Map<string, number>();
@@ -286,7 +286,7 @@ export class LoadTester {
       if (this.running.has(m.hotkey)) continue;
       const hw = await this.hardware(m.hotkey);
       if (!hw) { this.hardwareSeen.delete(m.hotkey); continue; }
-      this.hardwareSeen.set(m.hotkey, {key:hw.key, at:this.now()});
+      this.hardwareSeen.set(m.hotkey, {key:hw.key, models:m.models.filter(s=>s.verified && specOf(s.id)).map(s=>s.id), at:this.now()});
       const ceiling = ceilingUnits(hw.classes, this.o.ceilings);
       for (const slot of m.models) {
         if (!slot.verified || !specOf(slot.id) || !this.due(m.hotkey, slot.id, hw.key)) continue;
