@@ -36,6 +36,7 @@ export interface AppDeps {
   limits?: { handshakes: RateLimiter };
   /** Shared secret api2 presents on /internal/*; unset = no traffic is accepted. */
   internalKey?: string;
+  moderateFreeBatch?: (input: string[], signal: AbortSignal) => Promise<boolean[]>;
   metrics?: Metrics;
   /** Bearer token for GET /metrics; unset = metrics not served. */
   metricsToken?: string;
@@ -508,6 +509,16 @@ export function serve(deps: AppDeps, port: number) {
         if (url.pathname === '/v1/subnet/leaderboard' && request.method === 'GET')
           return Response.json(await leaderboard(deps), { headers: { 'cache-control': 'public, max-age=30' } });
         // Customers use api.kitani.ai; only api2 calls this, with the internal key.
+        if (url.pathname === '/internal/v1/free/moderations' && request.method === 'POST') {
+          const token = request.headers.get('authorization')?.match(/^Bearer\s+(\S+)$/i)?.[1];
+          if (!deps.internalKey || !token || !sameKey(token, deps.internalKey)) throw new ApiError(401, 'Unauthorized.');
+          const {input} = await request.json() as {input?: unknown};
+          if (!Array.isArray(input) || !input.length || input.length > 8 ||
+              input.some(text => typeof text !== 'string' || text.length > 6000)) throw new ApiError(422, 'Invalid moderation batch.');
+          if (!deps.moderateFreeBatch) throw new ApiError(503, 'Moderation unavailable.');
+          const blocked = await deps.moderateFreeBatch(input, request.signal);
+          return Response.json({blocked}, {headers:{'cache-control':'no-store'}});
+        }
         if (url.pathname === '/internal/v1/free/chat/completions' && request.method === 'POST') return await chat(deps, request, false, true);
         if (url.pathname === '/internal/v1/free/zdr/chat/completions' && request.method === 'POST') return await chat(deps, request, true, true);
         if (url.pathname === '/internal/v1/zdr/chat/completions' && request.method === 'POST') return await chat(deps, request, true);
