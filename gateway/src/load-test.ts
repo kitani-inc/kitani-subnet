@@ -115,7 +115,7 @@ export type Proven = {hotkey: string; model: string; proven: number; units: numb
 /** Latest conclusive test per hotkey and model before `at` (and no older than LOAD.maxAgeMs). Settlement and planning both read this. */
 export async function provenAt(sql: SQL, at: number): Promise<Map<string, Proven>> {
   const rows = await sql`SELECT DISTINCT ON (hotkey,model) hotkey,model,proven,units::float8 units,ceiling_units::float8 ceiling,tested_at,hardware,reason,
-    (reason='output_mismatch' AND (levels->0->>'comparison_version') IS DISTINCT FROM '3') AS legacy_mismatch
+    (reason='output_mismatch' AND (levels->0->>'comparison_version') IS DISTINCT FROM '4') AS legacy_mismatch
     FROM subnet_load_tests WHERE conclusive AND tested_at<${new Date(at)} AND tested_at>=${new Date(at - LOAD.maxAgeMs)}
     ORDER BY hotkey,model,tested_at DESC`;
   return new Map(rows.map((r: any) => [`${r.hotkey}|${r.model}`, {hotkey: r.hotkey, model: r.model, proven: Number(r.proven), units: Number(r.units),
@@ -141,15 +141,28 @@ export type Referee = (model: string, body: Record<string, unknown>, exclude: Re
 export function comparableWitness(candidate: string | null | undefined, first: string | null | undefined, second: string | null | undefined) {
   return !!(candidate && first && second && (candidate === first || candidate === second));
 }
+// Classify only positions generated from the same preceding context. Full response
+// length alone says nothing about how many comparable positions a pair supplied.
+function comparisonEvidence(referee: Position[], observed: Position[]) {
+  const metrics = agreement(referee, observed, seededThresholds(DEFAULT_THRESHOLDS));
+  const verdict = referee.length < 8 || observed.length < 8 ? 'insufficient_comparison'
+    : metrics.compared >= 8 ? (metrics.pass ? 'pass' : 'fail')
+    : metrics.pass ? 'compatible_short_prefix'
+    : metrics.outside > 0 ? 'early_outside_top5' : 'insufficient_comparison';
+  return {metrics, verdict} as const;
+}
+
 /** Confirm a negative open-peer verdict independently. A split panel supplies no conclusive result. */
 export async function corroboratePeer(first: unknown[], observed: Position[], next: () => Promise<unknown[] | null>) {
   const thresholds = seededThresholds(DEFAULT_THRESHOLDS);
   const primary = positionsFromChunks(first).slice(0, 12);
-  if (primary.length < 8 || agreement(primary, observed, thresholds).pass) return first;
+  const a = comparisonEvidence(primary, observed).verdict;
+  if (a !== 'fail' && a !== 'early_outside_top5') return first;
   const second = await next();
   if (!second) return 'unconfirmed_peer_mismatch' as const;
   const other = positionsFromChunks(second).slice(0, 12);
-  if (other.length < 8 || agreement(other, observed, thresholds).pass) return 'unconfirmed_peer_mismatch' as const;
+  const b = comparisonEvidence(other, observed).verdict;
+  if (b !== 'fail' && !(a === 'early_outside_top5' && b === a)) return 'unconfirmed_peer_mismatch' as const;
   // Both referees must reproduce each other's distributions on enough shared context.
   // Two unrelated continuations that each disagree with the candidate prove nothing.
   const forward = agreement(primary, other, thresholds);
@@ -166,9 +179,15 @@ const TOPICS = ['a lighthouse keeper', 'a deep-sea survey', 'a mountain rail lin
   'a river delta town', 'a glacier research camp', 'a night market', 'a cargo airship', 'a coral reef census'];
 function syntheticBody(model: string) {
   const tag = randomBytes(6).toString('hex');
-  return minerRequest({model, temperature: 0, top_p: 1, seed: 0, messages: [{role: 'user', content:
-    `Write a detailed, original short story about ${TOPICS[randomInt(TOPICS.length)]} (reference ${tag}). Use at least 300 words and vivid detail.`}]},
-  LOAD.maxTokens);
+  let content: string;
+  if (model.startsWith('qwen/')) {
+    const start = randomInt(10, 200);
+    const deltas = Array.from({length: 16}, () => randomInt(-12, 15));
+    content = `An inventory ledger (reference ${tag}) opens with ${start} items. The signed changes in order are ${deltas.join(', ')}. Return a JSON array of the sixteen balances, one integer after each change, in chronological order. Then explain how you checked the final balance. Begin directly with the array.`;
+  } else {
+    content = `Write a detailed, original short story about ${TOPICS[randomInt(TOPICS.length)]} (reference ${tag}). Use at least 300 words and vivid detail.`;
+  }
+  return minerRequest({model, temperature: 0, top_p: 1, seed: 0, messages: [{role: 'user', content}]}, LOAD.maxTokens);
 }
 
 async function runStream(hub: LoadTestHub, hotkey: string, body: Record<string, unknown>, signal: AbortSignal): Promise<StreamResult & {positions: Position[]}> {
@@ -230,13 +249,11 @@ export class LoadTester {
     if (chunks === 'unconfirmed_peer_mismatch') return chunks;
     if (!chunks) return 'unavailable';
     const trusted = positionsFromChunks(chunks).slice(0, 12);
-    const m = agreement(trusted, sample.positions, seededThresholds(DEFAULT_THRESHOLDS));
+    const {metrics: m, verdict} = comparisonEvidence(trusted, sample.positions);
     this.log({event: 'load_test_comparison', hotkey: target.hotkey, model: target.model, sample: (sample.body.messages as {content: string}[])[0].content.match(/reference ([a-f0-9]+)/)?.[1], compared: m.compared,
       candidate_tokens: sample.positions.slice(0, 12).map(x => x.token.slice(0, 80)), referee_tokens: trusted.map(x => x.token.slice(0, 80)),
       referee_positions: trusted.length, overlap: m.overlap, distance: m.distance, outside: m.outside, reason: m.reason});
-    if (trusted.length < 8) return 'insufficient_comparison';
-    if (!m.pass) return 'fail';
-    return m.compared < 8 ? 'compatible_short_prefix' : 'pass';
+    return verdict;
   }
 
   /** Latest conclusive result per `hotkey|model`, for the public lookup. */
@@ -376,6 +393,7 @@ export class LoadTester {
           const others = rest.filter(sample => sample !== first);
           const picks = [first, others.length ? others[randomInt(others.length)] : undefined];
           output = 'pass';
+          let earlyContradiction = false;
           for (const sample of picks) {
             if (!sample) continue;
             let verdict = await this.compareSample(t, sample, exclude);
@@ -384,6 +402,15 @@ export class LoadTester {
             if (verdict === 'compatible_short_prefix' && sample.reserve)
               verdict = await this.compareSample(t, sample.reserve, exclude);
             if (verdict === 'pass') continue;
+            if (verdict === 'early_outside_top5') {
+              // Two distinct sampled inputs must reproduce an early out-of-distribution
+              // token. A second comparison on the same input cannot supply this evidence.
+              if (earlyContradiction) { output = 'fail'; break; }
+              earlyContradiction = true;
+              output = 'unavailable';
+              reason = 'insufficient_comparison';
+              continue;
+            }
             output = verdict === 'fail' ? 'fail' : 'unavailable';
             if (verdict === 'compatible_short_prefix' || verdict === 'insufficient_comparison') reason = 'insufficient_comparison';
             if (verdict === 'unconfirmed_peer_mismatch') reason = verdict;
@@ -400,7 +427,7 @@ export class LoadTester {
         records.push(rec);
         await this.sql`INSERT INTO subnet_load_tests(hotkey,model,tested_at,conclusive,proven,units,ceiling_units,advertised,hardware,reason,output_check,levels,group_hotkeys)
           VALUES(${t.hotkey},${t.model},${new Date(this.now())},${conclusive},${proven},${units},${t.ceiling},${t.advertised},${t.hardware},${rec.reason},${output},
-          ${JSON.stringify(s.levels.map((level, i) => i === 0 && output === 'fail' ? {...level, comparison_version: 3} : level))}::text::jsonb,${JSON.stringify(keys)}::text::jsonb)`;
+          ${JSON.stringify(s.levels.map((level, i) => i === 0 && output === 'fail' ? {...level, comparison_version: 4} : level))}::text::jsonb,${JSON.stringify(keys)}::text::jsonb)`;
         const k = `${t.hotkey}|${t.model}`;
         this.next.set(k, conclusive ? this.now() + LOAD.retestMinMs + randomInt(LOAD.retestMaxMs - LOAD.retestMinMs) : this.now() + LOAD.inconclusiveRetryMs);
         if (conclusive) this.dueSince.delete(t.hotkey);

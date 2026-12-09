@@ -72,8 +72,8 @@ a code change through `KITANI_LOAD_TEST_CEILINGS` (for example `b300:5`). Exampl
 
 ### Proven concurrency: gateway load tests
 
-The gateway sends N simultaneous synthetic requests to the miner. Each request is a randomized story prompt
-with the model's pinned request shape, 96 tokens, temperature 0 and logprobs. N climbs the ladder 1, 2, 4,
+The gateway sends N simultaneous synthetic requests to the miner. Qwen receives randomized inventory-ledger tasks and GLM receives randomized story prompts,
+each with the model's pinned request shape, 96 tokens, temperature 0 and logprobs. N climbs the ladder 1, 2, 4,
 6, 8, 12, 16, 24, 32, 48, 64. The last rung is the smaller of the class ceiling's concurrency and the miner's
 advertised slots. A level **passes** only if:
 
@@ -83,6 +83,8 @@ advertised slots. A level **passes** only if:
    12 for Qwen3.8 27B and GLM 5.3 Flash (`KITANI_LOAD_TEST_FLOORS` overrides).
 
 The climb stops at the first failed level. The gateway samples the highest passed level and a second distinct stream when available. A passing sample needs at least eight comparable positions with close top-five token distributions.
+
+Qwen load tests use randomized inventory-ledger tasks so that two runs can be compared on calculated values. A conclusive distribution mismatch requires at least eight positions with the same preceding context. If outputs diverge earlier, an out-of-top-five token must recur on two independently sampled requests to establish a failure. One short comparison cannot assign zero. Historical mismatches from earlier checkers are queued for re-testing.
 
 When the referee and miner have compatible token probabilities but their text diverges before eight comparable positions, the gateway can check one other stream from the same concurrency level. It selects that stream before seeing any verdict. A failed or disputed comparison cannot use a replacement. A pass still requires a full comparison. The public lookup identifies historical mismatches awaiting a corroborated re-test.
 
