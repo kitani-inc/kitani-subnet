@@ -219,6 +219,12 @@ export async function chat(deps: AppDeps, request: Request, zdr=false, free=fals
   const inputTokens = band ? Math.ceil((band.floor + band.ceiling) / 2) : estimatePrompt(body);
   const reservedHeader = Number(request.headers.get('x-kitani-input-reserved'));
   const reservedInput = Number.isSafeInteger(reservedHeader) && reservedHeader > 0 ? reservedHeader : estimatePrompt(body);
+  // api2 sets this flag only when the byte bound exceeds the free account's input limit.
+  // Require the locally pinned tokenizer before admitting such a request.
+  if (free && request.headers.get('x-kitani-check-prompt-limit') === '1' &&
+      (!band || !Number.isSafeInteger(reservedHeader) || band.ceiling > reservedHeader)) {
+    throw unavailable('Free input token limit could not be satisfied.');
+  }
   try { maxOutput = await deps.context.checkContext(body.model, inputTokens, maxOutput, explicit); }
   catch { throw unavailable('Request does not fit the subnet context window.'); }
   if (zdr && deps.supportWindow) deps.supportWindow.zdrPicks++;

@@ -1138,6 +1138,11 @@ test('free route skips due miners, preserves eligible paid capacity, and never c
   expect((await free()).status).toBe(429);
   expect(m.events.filter(f=>f.type==='serve')).toHaveLength(before);
   deps.freeEligible=()=>true;
+  const oversized=await fetch(base+'/internal/v1/free/chat/completions',{method:'POST',
+    headers:{authorization:'Bearer '+INTERNAL,'content-type':'application/json','x-kitani-job-id':'free-over',
+      'x-kitani-input-reserved':'1','x-kitani-check-prompt-limit':'1'},body:JSON.stringify(body)});
+  expect(oversized.status).toBe(429);
+  expect(m.events.filter(f=>f.type==='serve')).toHaveLength(before);
   expect((await free()).status).toBe(200);
   expect(await sql`SELECT job_id FROM subnet_served WHERE job_id='free-test'`).toHaveLength(0);
   expect((await chat(body,INTERNAL,undefined,'paid-test')).status).toBe(200);
