@@ -111,14 +111,15 @@ export function provenLevel(levels: readonly LevelResult[]) {
 
 // ---------- Stored results ----------
 
-export type Proven = {hotkey: string; model: string; proven: number; units: number; ceiling: number; testedAt: number; hardware: string; reason: string | null};
+export type Proven = {hotkey: string; model: string; proven: number; units: number; ceiling: number; testedAt: number; hardware: string; reason: string | null; legacyMismatch?: boolean};
 /** Latest conclusive test per hotkey and model before `at` (and no older than LOAD.maxAgeMs). Settlement and planning both read this. */
 export async function provenAt(sql: SQL, at: number): Promise<Map<string, Proven>> {
-  const rows = await sql`SELECT DISTINCT ON (hotkey,model) hotkey,model,proven,units::float8 units,ceiling_units::float8 ceiling,tested_at,hardware,reason
+  const rows = await sql`SELECT DISTINCT ON (hotkey,model) hotkey,model,proven,units::float8 units,ceiling_units::float8 ceiling,tested_at,hardware,reason,
+    (reason='output_mismatch' AND (levels->0->>'comparison_version') IS NULL) AS legacy_mismatch
     FROM subnet_load_tests WHERE conclusive AND tested_at<${new Date(at)} AND tested_at>=${new Date(at - LOAD.maxAgeMs)}
     ORDER BY hotkey,model,tested_at DESC`;
   return new Map(rows.map((r: any) => [`${r.hotkey}|${r.model}`, {hotkey: r.hotkey, model: r.model, proven: Number(r.proven), units: Number(r.units),
-    ceiling: Number(r.ceiling), testedAt: new Date(r.tested_at).getTime(), hardware: r.hardware, reason: r.reason}]));
+    ceiling: Number(r.ceiling), testedAt: new Date(r.tested_at).getTime(), hardware: r.hardware, reason: r.reason, legacyMismatch: r.legacy_mismatch === true}]));
 }
 export const hardwareKey = (registeredAt: string | number | Date | null | undefined, uuids: readonly string[]) =>
   `${registeredAt ? new Date(registeredAt).toISOString() : '-'}|${[...uuids].sort().join(',')}`;
@@ -144,7 +145,7 @@ const TOPICS = ['a lighthouse keeper', 'a deep-sea survey', 'a mountain rail lin
   'a river delta town', 'a glacier research camp', 'a night market', 'a cargo airship', 'a coral reef census'];
 function syntheticBody(model: string) {
   const tag = randomBytes(6).toString('hex');
-  return minerRequest({model, temperature: 0, messages: [{role: 'user', content:
+  return minerRequest({model, temperature: 0, top_p: 1, seed: 0, messages: [{role: 'user', content:
     `Write a detailed, original short story about ${TOPICS[randomInt(TOPICS.length)]} (reference ${tag}). Use at least 300 words and vivid detail.`}]},
   LOAD.maxTokens);
 }
@@ -209,7 +210,7 @@ export class LoadTester {
   /** Due when untested on the current hardware, or past its randomized re-test time. Inconclusive attempts retry after 30 minutes. */
   due(hotkey: string, model: string, hardware: string) {
     const k = `${hotkey}|${model}`, last = this.latest.get(k), now = this.now();
-    const at = this.next.get(k) ?? (last ? last.testedAt + LOAD.retestMinMs + randomInt(LOAD.retestMaxMs - LOAD.retestMinMs) : 0);
+    const at = this.next.get(k) ?? (last && !last.legacyMismatch ? last.testedAt + LOAD.retestMinMs + randomInt(LOAD.retestMaxMs - LOAD.retestMinMs) : 0);
     this.next.set(k, at);
     return !last || last.hardware !== hardware || now >= at;
   }
@@ -329,13 +330,26 @@ export class LoadTester {
         if (conclusive && proven > 0) {
           // Two sampled outputs: one from the highest passed level, one at random. Both must agree with the referee.
           const top = s.samples.filter(x => x.level === proven), rest = s.samples.filter(x => x.level <= proven);
-          const picks = [top[randomInt(Math.max(1, top.length))] ?? rest.at(-1), rest[randomInt(Math.max(1, rest.length))]].filter(Boolean) as Sample[];
+          const first = top[randomInt(Math.max(1, top.length))] ?? rest.at(-1);
+          const others = rest.filter(sample => sample !== first);
+          const picks = [first, others.length ? others[randomInt(others.length)] : undefined].filter(Boolean) as Sample[];
           output = 'pass';
           for (const p of picks) {
-            const chunks = await this.referee(t.model, {...p.body, max_tokens: 12}, exclude).catch(() => null);
+            const chunks = await this.referee(t.model, p.body, exclude).catch(() => null);
             if (!chunks) { output = 'unavailable'; break; }
-            const m = agreement(positionsFromChunks(chunks), p.positions, seededThresholds(DEFAULT_THRESHOLDS));
-            if (!(m.pass && m.compared >= 8)) { output = 'fail'; break; }
+            const trusted = positionsFromChunks(chunks).slice(0, 12);
+            const m = agreement(trusted, p.positions, seededThresholds(DEFAULT_THRESHOLDS));
+            this.log({event: 'load_test_comparison', hotkey: t.hotkey, model: t.model, sample: (p.body.messages as {content: string}[])[0].content.match(/reference ([a-f0-9]+)/)?.[1], compared: m.compared,
+              candidate_tokens: p.positions.slice(0, 12).map(x => x.token.slice(0, 80)), referee_tokens: trusted.map(x => x.token.slice(0, 80)),
+              referee_positions: trusted.length, overlap: m.overlap, distance: m.distance, outside: m.outside, reason: m.reason});
+            if (trusted.length < 8 || (m.pass && m.compared < 8)) {
+              // After a plausible early divergence the continuations have different contexts.
+              // A short prefix cannot establish eight positions of agreement or a contradiction.
+              output = 'unavailable';
+              reason = 'insufficient_comparison';
+              break;
+            }
+            if (!m.pass) { output = 'fail'; break; }
           }
           if (output === 'unavailable') conclusive = false;
           if (output === 'fail') { proven = 0; reason = 'output_mismatch'; }
@@ -348,7 +362,7 @@ export class LoadTester {
         records.push(rec);
         await this.sql`INSERT INTO subnet_load_tests(hotkey,model,tested_at,conclusive,proven,units,ceiling_units,advertised,hardware,reason,output_check,levels,group_hotkeys)
           VALUES(${t.hotkey},${t.model},${new Date(this.now())},${conclusive},${proven},${units},${t.ceiling},${t.advertised},${t.hardware},${rec.reason},${output},
-          ${JSON.stringify(s.levels)}::text::jsonb,${JSON.stringify(keys)}::text::jsonb)`;
+          ${JSON.stringify(s.levels.map((level, i) => i === 0 && output === 'fail' ? {...level, comparison_version: 2} : level))}::text::jsonb,${JSON.stringify(keys)}::text::jsonb)`;
         const k = `${t.hotkey}|${t.model}`;
         this.next.set(k, conclusive ? this.now() + LOAD.retestMinMs + randomInt(LOAD.retestMaxMs - LOAD.retestMinMs) : this.now() + LOAD.inconclusiveRetryMs);
         if (conclusive) this.dueSince.delete(t.hotkey);

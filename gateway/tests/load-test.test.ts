@@ -179,6 +179,41 @@ test('no referee or customer work mid-test is missing evidence: inconclusive, th
   expect((await provenAt(sql, Date.now() + 1000)).size).toBe(0);
 });
 
+test('only legacy mismatch results are due for an immediate re-test on upgrade', async () => {
+  const fleet = new Fleet();
+  fleet.add('a', {capacity: 8});
+  const [row] = await tester(fleet, ['rtx5090'], async () => []).runGroup([target('a', 1)]);
+  await sql`UPDATE subnet_load_tests SET conclusive=true,reason='output_mismatch',levels='[{"level":1}]'::jsonb`;
+  const upgraded = tester(fleet, ['rtx5090']);
+  await upgraded.refresh();
+  expect(upgraded.due('a', QWEN, row.hardware)).toBe(true);
+  await sql`UPDATE subnet_load_tests SET levels='[{"level":1,"comparison_version":2}]'::jsonb`;
+  const restarted = tester(fleet, ['rtx5090']);
+  await restarted.refresh();
+  expect(restarted.due('a', QWEN, row.hardware)).toBe(false);
+});
+
+test('a short compatible prefix needs a re-test and does not supersede a proven result', async () => {
+  const fleet = new Fleet();
+  fleet.add('a', {capacity: 8});
+  await tester(fleet, ['rtx5090']).runGroup([target('a', 1)]);
+  for (const shortReferee of [true, false]) {
+    const referee: Referee = async (model, body) => {
+      expect(body.max_tokens).toBe(LOAD.maxTokens);
+      expect(body).toMatchObject({temperature: 0, top_p: 1, seed: 0});
+      const chunks = await honestReferee(model, body);
+      if (shortReferee) return chunks.slice(0, 4);
+      // Same top-five distribution, different selected token after three shared tokens.
+      chunks[3].choices[0].logprobs.content[0].token = 'alt';
+      return chunks;
+    };
+    const [row] = await tester(fleet, ['rtx5090'], referee).runGroup([target('a', 1)]);
+    expect(row).toMatchObject({conclusive: false, output_check: 'unavailable', reason: 'insufficient_comparison'});
+    const stored = await provenAt(sql, Date.now() + 1000);
+    expect(stored.get('a|' + QWEN)?.proven).toBe(4);
+  }
+});
+
 test('two hotkeys sharing one GPU are tested together and split its capacity instead of each claiming all of it', async () => {
   const fleet = new Fleet();
   fleet.add('twin1', {machine: 'gpu', capacity: 4, ip: '10.0.0.1'}); fleet.add('twin2', {machine: 'gpu', capacity: 4, ip: '10.0.0.1'});

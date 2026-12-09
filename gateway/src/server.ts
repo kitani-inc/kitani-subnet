@@ -327,11 +327,17 @@ if (loadTable?.ok && process.env.KITANI_LOAD_TESTS !== 'off') {
   await refreshPersons(); setInterval(() => void refreshPersons(), 600_000).unref();
   // Referee for sampled outputs: the Kitani reference endpoint, else an attested miner, else an unrelated idle peer.
   const referee: Referee = async (model, body, exclude) => {
-    if (reference) return reference(body);
+    const sample = (body.messages as {content: string}[])[0].content.match(/reference ([a-f0-9]+)/)?.[1];
+    if (reference) {
+      console.info(JSON.stringify({event: 'load_test_referee', model, sample, source: 'reference_url'}));
+      return reference(body);
+    }
     const owners = new Set([...exclude].map(h => hub.ownerOf(h)));
     const free = hub.miners().filter(m => !exclude.has(m.hotkey) && !owners.has(hub.ownerOf(m.hotkey)) && !m.draining && m.models.includes(model) &&
       m.slots[model] && m.slots[model].max - m.slots[model].active >= 2);
     const pick = free.find(m => hub.teeVerified(m.hotkey)) ?? free[Math.floor(Math.random() * free.length)];
+    console.info(JSON.stringify({event: 'load_test_referee', model, sample, source: pick ?
+      (hub.teeVerified(pick.hotkey) ? 'attested_miner' : 'peer_owner') : 'unavailable', hotkey: pick?.hotkey}));
     return pick ? hub.collect(pick.hotkey, body, 12) : null;
   };
   const hardware = async (hotkey: string) => {
