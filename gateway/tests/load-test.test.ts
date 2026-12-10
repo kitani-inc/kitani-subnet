@@ -1,0 +1,333 @@
+import { afterAll, beforeAll, beforeEach, expect, test } from 'bun:test';
+import {
+  CLASS_UNITS, LOAD, LoadTester, comparableWitness, corroboratePeer, ceilingUnits, evaluateLevel, hardwareKey, ladder, parseTable, provenAt, provenLevel, provenUnits,
+  type LoadTestHub, type LoadTestMiner, type Referee, type StreamResult,
+} from '../src/load-test';
+import { memberCap, planRosterV2, rosterScoresV2, sizeTargets, unitsFor, validateV2, type TierTarget, type V2Candidate } from '../src/emissions-v2';
+import { initializeTestDatabase, testDatabase } from './db';
+
+const QWEN = 'qwen/qwen4-35b-a3b', GLM = 'z-ai/glm-5.3-flash-uncensored';
+const epoch = 460_000, ms = 4_320_000;
+
+test('GPU-class ceilings: 5090 = 1 unit, PRO 6000 = 2, B200/B300 = 4; unknown classes add nothing', () => {
+  expect(ceilingUnits(['rtx5090'])).toBe(1);
+  expect(ceilingUnits(['rtxpro6000'])).toBe(2);
+  expect(ceilingUnits(['rtxpro5000'])).toBe(1);
+  expect(ceilingUnits(['b300'])).toBe(4);
+  expect(ceilingUnits(['b200', 'b200'])).toBe(8);
+  expect(ceilingUnits(['rtx5090', 'rtx5090', 'rtx5090', 'rtx5090'])).toBe(4);
+  expect(ceilingUnits([null, 'mystery'])).toBe(0);
+  expect(parseTable('rtx5090:1.5,b300:6', CLASS_UNITS, 'x')).toMatchObject({rtx5090: 1.5, b300: 6, b200: 4});
+  expect(() => parseTable('b300:-1', CLASS_UNITS, 'x')).toThrow();
+});
+
+test('units = gpuUnits x proven / reference concurrency, at most the class ceiling', () => {
+  expect(provenUnits(QWEN, 4, 1)).toBe(1);        // 5090 proving 4 Qwen streams: one unit
+  expect(provenUnits(QWEN, 16, 1)).toBe(1);       // more streams than the 5090 ceiling earn nothing extra
+  expect(provenUnits(QWEN, 8, 2)).toBe(2);        // PRO 6000 proving 8
+  expect(provenUnits(QWEN, 6, 2)).toBe(1.5);
+  expect(provenUnits(QWEN, 3, 1)).toBe(0.75);
+  expect(provenUnits(GLM, 8, 4)).toBe(4);         // one B300 serving a full GLM position earns all 4 units
+  expect(provenUnits(GLM, 4, 4)).toBe(2);
+  expect(provenUnits(QWEN, 0, 4)).toBe(0);
+  expect(unitsFor(GLM, 8, 4)).toBe(4);
+});
+
+test('ladder climbs to min(class ceiling, advertised slots), never past what the hardware class could earn', () => {
+  expect(ladder(QWEN, 1, 64)).toEqual([1, 2, 4]);                 // 5090 that advertises 64 is tested only to 4
+  expect(ladder(QWEN, 2, 64)).toEqual([1, 2, 4, 6, 8]);
+  expect(ladder(QWEN, 4, 64)).toEqual([1, 2, 4, 6, 8, 12, 16]);
+  expect(ladder(QWEN, 4, 10)).toEqual([1, 2, 4, 6, 8, 10]);
+  expect(ladder(GLM, 4, 64)).toEqual([1, 2, 4, 6, 8]);
+  expect(ladder(QWEN, 0, 64)).toEqual([]);
+});
+
+test('a level passes only if every stream completes, p95 TTFT is within the bar and the p10 stream meets the decode floor', () => {
+  const ok = (ttftMs = 500, decodeTps = 40): StreamResult => ({ok: true, ttftMs, tokens: 96, decodeTps});
+  expect(evaluateLevel(4, [ok(), ok(), ok(), ok()], 6000, 20).pass).toBe(true);
+  expect(evaluateLevel(4, [ok(), ok(), ok(), {ok: false, ttftMs: Infinity, tokens: 0, decodeTps: 0, reason: 'stream_error'}], 6000, 20))
+    .toMatchObject({pass: false, reason: 'stream_error', completed: 3});
+  expect(evaluateLevel(2, [ok(7000), ok()], 6000, 20)).toMatchObject({pass: false, reason: 'ttft_above_bar'});
+  expect(evaluateLevel(4, [ok(), ok(), ok(), ok(500, 5)], 6000, 20)).toMatchObject({pass: false, reason: 'decode_below_floor'});
+  expect(evaluateLevel(4, [ok(), ok()], 6000, 20).pass).toBe(false);
+  // A later failure under the group's combined load lowers an earlier pass.
+  const r = (level: number, pass: boolean) => ({level, pass, completed: level, p95_ttft_ms: 1, p10_decode_tps: 1});
+  expect(provenLevel([r(1, true), r(2, true), r(4, true), r(6, false)])).toBe(4);
+  expect(provenLevel([r(1, true), r(2, true), r(4, true), r(4, false)])).toBe(2);
+  expect(provenLevel([r(1, false)])).toBe(0);
+});
+
+let n = 0;
+const cand = (patch: Partial<V2Candidate> = {}): V2Candidate => {
+  const i = n++;
+  return {hotkey: `hk-${i}`, owner: `owner-${i}`, model: QWEN, gpus: [`gpu-${i}`], zdr: false, observedSlots: 0, provenSlots: 4, ceilingUnits: 1,
+    requests: 500, success: 1, p95Seconds: 20, uptime7d: .99, sshPassRate: 1, gpuWorkRate: .9, ttftP95Ms: 1500, ttftMedianMs: 800, latencyBasis: 'us', ...patch};
+};
+const only = (model: string, primary: number, reserve: number): TierTarget[] =>
+  sizeTargets([], undefined, epoch, ms).map(t => t.model === model && t.tier === 'open' ? {...t, primary, reserve} : {...t, primary: 0, reserve: 0});
+
+test('roster fills a group by proven units; a big card fills several positions but a second holder always remains', () => {
+  const b300 = cand({provenSlots: 16, ceilingUnits: 4, uptime7d: 1}), p6000 = cand({provenSlots: 8, ceilingUnits: 2}), r5090 = cand({provenSlots: 4, ceilingUnits: 1});
+  const t = only(QWEN, 3, 1);                                   // 4 units of Qwen
+  const plan = planRosterV2(epoch, t, [r5090, p6000, b300]);
+  expect(memberCap(t.find(x => x.model === QWEN && x.tier === 'open')!)).toBe(3);
+  expect(plan.members.map(m => [m.hotkey, m.units, m.role, m.slots])).toEqual([[b300.hotkey, 3, 'primary', 12], [p6000.hotkey, 1, 'reserve', 4]]);
+  expect(plan.filledUnits).toBe(4);
+  expect(validateV2(plan)).toBe(plan);
+  // Unproven concurrency never qualifies, whatever the miner advertises or customers once sent.
+  expect(planRosterV2(epoch, t, [cand({provenSlots: 0, observedSlots: 64})]).members).toEqual([]);
+  // Inflating a member's units past its load-tested level is rejected.
+  const forged = structuredClone(plan); forged.members[1].units = 2; forged.members[1].slots = 8; forged.filledUnits = 5;
+  expect(() => validateV2(forged)).toThrow();
+});
+
+test('a failed unannounced re-test lowers the epoch credit to the level it actually passed; it never raises it', () => {
+  const a = cand({provenSlots: 8, ceilingUnits: 2}), b = cand();
+  const plan = planRosterV2(epoch, only(QWEN, 2, 1), [a, b]);
+  const stats = {[a.hotkey]: {uptime: 1, gated: false}, [b.hotkey]: {uptime: 1, gated: false}};
+  const owners = new Map([[a.hotkey, a.owner], [b.hotkey, b.owner]]);
+  expect(rosterScoresV2(plan, stats, owners).scores.get(a.hotkey)).toBe(2e6);
+  const retest = new Map([[`${a.hotkey}|${QWEN}`, {units: 0.5}], [`${b.hotkey}|${QWEN}`, {units: 4}]]);
+  const s = rosterScoresV2(plan, stats, owners, retest).scores;
+  expect(s.get(a.hotkey)).toBe(5e5);
+  expect(s.get(b.hotkey)).toBe(1e6);                            // a higher later test does not raise published units
+  expect(rosterScoresV2(plan, stats, owners, new Map()).scores.size).toBe(0);
+});
+
+// ---------- The tester against a simulated fleet ----------
+
+const sql = testDatabase();
+beforeAll(async () => { await initializeTestDatabase(sql); });
+beforeEach(async () => { await sql`TRUNCATE subnet_load_tests`; });
+afterAll(async () => { await sql.end(); });
+
+/** A fake fleet. Each "machine" serves `capacity` concurrent streams at full speed; extra streams decode slowly. */
+class Fleet implements LoadTestHub {
+  view: LoadTestMiner[] = [];
+  machine = new Map<string, string>(); capacity = new Map<string, number>(); active = new Map<string, number>();
+  cheap = new Set<string>(); interrupt?: string; holds: string[] = [];
+  add(hotkey: string, o: {machine?: string; capacity: number; advertised?: number; ip?: string; owner?: string; busy?: boolean; model?: string}) {
+    const m = o.machine ?? hotkey;
+    this.machine.set(hotkey, m); this.capacity.set(m, o.capacity);
+    this.view.push({hotkey, ip: o.ip ?? hotkey, owner: o.owner ?? hotkey, busy: false,
+      models: [{id: o.model ?? QWEN, max: o.advertised ?? 64, active: o.busy ? 1 : 0, holding: false, verified: true}]});
+  }
+  loadTestView() { return this.view; }
+  async holdForCheck(hotkey: string) { this.holds.push(hotkey); const busy = this.view.find(m => m.hotkey === hotkey)!.models.some(s => s.active > 0); return {idle: !busy, release() {}}; }
+  capacityObservation(hotkey: string) { return {uninterrupted: () => this.interrupt !== hotkey}; }
+  async *serveLoadTest(hotkey: string, body: Record<string, unknown>, signal: AbortSignal) {
+    const m = this.machine.get(hotkey)!;
+    const now = (this.active.get(m) ?? 0) + 1; this.active.set(m, now);
+    const slow = now > this.capacity.get(m)!;
+    try {
+      const tag = String((body.messages as any)[0].content).length;
+      for (let i = 0; i < 30; i++) {
+        if (signal.aborted) throw Error('cancelled');
+        await Bun.sleep(slow ? 12 : 1);
+        const token = this.cheap.has(hotkey) ? `cheap${i}` : `t${tag}_${i}`;
+        yield {choices: [{delta: {content: token}, logprobs: {content: [{token, logprob: -0.1, top_logprobs: [{token, logprob: -0.1}, {token: 'alt', logprob: -3}]}]}}]};
+      }
+      yield {choices: [{delta: {}, finish_reason: 'length'}]};
+    } finally { this.active.set(m, this.active.get(m)! - 1); }
+  }
+}
+const honestReferee = async (_model: string, body: Record<string, unknown>) => {
+  const tag = String((body.messages as any)[0].content).length;
+  return Array.from({length: 12}, (_, i) => ({choices: [{logprobs: {content: [{token: `t${tag}_${i}`, logprob: -0.1,
+    top_logprobs: [{token: `t${tag}_${i}`, logprob: -0.1}, {token: 'alt', logprob: -3}]}]}}]}));
+};
+const hw = (classes: string[]) => async (hotkey: string) => ({key: hardwareKey('2026-12-01T00:00:00Z', [hotkey + '-gpu']), classes});
+// Fast streams decode at ~1000 tok/s and slow ones at ~80; a 200 tok/s floor separates them.
+const tester = (fleet: Fleet, classes: string[], referee: Referee = honestReferee) =>
+  new LoadTester(sql, fleet, referee, hw(classes), {floors: {[QWEN]: 200, [GLM]: 200}, log: () => {}});
+const target = (hotkey: string, ceiling: number, advertised = 64, model = QWEN) =>
+  ({hotkey, model, advertised, ceiling, hardware: hardwareKey('2026-12-01T00:00:00Z', [hotkey + '-gpu'])});
+
+test('a miner advertising 64 concurrent streams that really handles 4 proves 4, not 64', async () => {
+  const fleet = new Fleet();
+  fleet.add('larp', {capacity: 4, advertised: 64});
+  const [r] = await tester(fleet, ['b300']).runGroup([target('larp', 4)]);
+  expect(r).toMatchObject({conclusive: true, proven: 4, units: 1, output_check: 'pass'});
+  expect(r.levels.map(l => l.level)).toEqual([1, 2, 4, 6]);
+  expect(r.levels.at(-1)).toMatchObject({pass: false, reason: 'decode_below_floor'});
+  const stored = await provenAt(sql, Date.now() + 1000);
+  expect(stored.get(`larp|${QWEN}`)).toMatchObject({proven: 4, units: 1, ceiling: 4});
+});
+
+test('an honest B300 proves its full ceiling; a 5090 is capped at one unit however fast it is', async () => {
+  const fleet = new Fleet();
+  fleet.add('big', {capacity: 64}); fleet.add('small', {capacity: 64});
+  const t = tester(fleet, ['b300']);
+  expect((await t.runGroup([target('big', 4)]))[0]).toMatchObject({proven: 16, units: 4});
+  expect((await t.runGroup([target('small', 1)]))[0]).toMatchObject({proven: 4, units: 1});
+});
+
+test('outputs from a cheaper model fail the referee check: proven 0', async () => {
+  const fleet = new Fleet();
+  fleet.add('swap', {capacity: 64}); fleet.cheap.add('swap');
+  const [r] = await tester(fleet, ['rtx5090']).runGroup([target('swap', 1)]);
+  expect(r).toMatchObject({conclusive: true, proven: 0, units: 0, reason: 'output_mismatch', output_check: 'fail'});
+});
+
+test('no referee or customer work mid-test is missing evidence: inconclusive, the last proven level stands', async () => {
+  const fleet = new Fleet();
+  fleet.add('a', {capacity: 8});
+  const none = tester(fleet, ['rtx5090'], async () => null);
+  expect((await none.runGroup([target('a', 1)]))[0]).toMatchObject({conclusive: false, output_check: 'unavailable'});
+  fleet.interrupt = 'a';
+  expect((await tester(fleet, ['rtx5090']).runGroup([target('a', 1)]))[0]).toMatchObject({conclusive: false, reason: 'interrupted'});
+  expect((await provenAt(sql, Date.now() + 1000)).size).toBe(0);
+});
+
+test('only legacy mismatch results are due for an immediate re-test on upgrade', async () => {
+  const fleet = new Fleet();
+  fleet.add('a', {capacity: 8});
+  const [row] = await tester(fleet, ['rtx5090'], async () => []).runGroup([target('a', 1)]);
+  await sql`UPDATE subnet_load_tests SET conclusive=true,reason='output_mismatch',levels='[{"level":1}]'::jsonb`;
+  const upgraded = tester(fleet, ['rtx5090']);
+  await upgraded.refresh();
+  expect(upgraded.due('a', QWEN, row.hardware)).toBe(true);
+  await sql`UPDATE subnet_load_tests SET levels='[{"level":1,"comparison_version":4}]'::jsonb`;
+  const restarted = tester(fleet, ['rtx5090']);
+  await restarted.refresh();
+  expect(restarted.due('a', QWEN, row.hardware)).toBe(false);
+});
+
+test('a short compatible prefix needs a re-test and does not supersede a proven result', async () => {
+  const fleet = new Fleet();
+  fleet.add('a', {capacity: 8});
+  await tester(fleet, ['rtx5090']).runGroup([target('a', 1)]);
+  for (const shortReferee of [true, false]) {
+    const referee: Referee = async (model, body) => {
+      expect(body.max_tokens).toBe(LOAD.maxTokens);
+      expect(body).toMatchObject({temperature: 0, top_p: 1, seed: 0});
+      const chunks = await honestReferee(model, body);
+      if (shortReferee) return chunks.slice(0, 4);
+      // Same top-five distribution, different selected token after three shared tokens.
+      chunks[3].choices[0].logprobs.content[0].token = 'alt';
+      return chunks;
+    };
+    const [row] = await tester(fleet, ['rtx5090'], referee).runGroup([target('a', 1)]);
+    expect(row).toMatchObject({conclusive: false, output_check: 'unavailable', reason: 'insufficient_comparison'});
+    const stored = await provenAt(sql, Date.now() + 1000);
+    expect(stored.get('a|' + QWEN)?.proven).toBe(4);
+  }
+});
+
+test('a compatible short prefix can use one distinct same-level reserve and still needs a full comparison', async () => {
+  const fleet = new Fleet();
+  fleet.add('a', {capacity: 8});
+  for (const outcome of ['full', 'short', 'disputed', 'wrong']) {
+    const samples: string[] = [];
+    const referee: Referee = async (model, body) => {
+      samples.push(JSON.stringify(body.messages));
+      if (outcome === 'disputed' && samples.length === 2) return 'unconfirmed_peer_mismatch';
+      const chunks = await honestReferee(model, body);
+      if (samples.length === 1 || outcome === 'short') chunks[3].choices[0].logprobs.content[0].token = 'alt';
+      if (outcome === 'wrong' && samples.length === 2) chunks[0].choices[0].logprobs.content[0].top_logprobs = [{token:'other',logprob:0}];
+      return chunks;
+    };
+    const [r] = await tester(fleet, ['rtx5090'], referee).runGroup([target('a', 1, 2)]);
+    expect(new Set(samples).size).toBe(samples.length);
+    expect(samples.length).toBe(outcome === 'full' ? 3 : 2);
+    expect(r.conclusive).toBe(outcome === 'full' || outcome === 'wrong');
+    expect(r.output_check).toBe(outcome === 'full' ? 'pass' : outcome === 'wrong' ? 'fail' : 'unavailable');
+  }
+});
+
+test('a three-position spread mismatch or one early outside token cannot zero a miner', async () => {
+  const fleet = new Fleet();
+  fleet.add('a', {capacity: 8});
+  for (const fault of ['spread', 'outside', 'long-spread']) {
+    let calls = 0;
+    const referee: Referee = async (model, body) => {
+      const chunks = await honestReferee(model, body);
+      if (++calls === 1) {
+        for (const chunk of chunks) chunk.choices[0].logprobs.content[0].top_logprobs[1].logprob = -12;
+        if (fault !== 'long-spread') {
+          const entry = chunks[2].choices[0].logprobs.content[0];
+          entry.token = 'alt';
+          if (fault === 'outside') entry.top_logprobs = [{token:'alt',logprob:0}];
+        }
+      }
+      return chunks;
+    };
+    const [r] = await tester(fleet, ['rtx5090'], referee).runGroup([target('a', 1, 2)]);
+    expect(r.conclusive).toBe(fault === 'long-spread');
+    expect(r.reason).toBe(fault === 'long-spread' ? 'output_mismatch' : 'insufficient_comparison');
+  }
+});
+
+test('a disputed open-peer verdict records an inconclusive attempt and leaves previous proof intact', async () => {
+  const fleet = new Fleet();
+  fleet.add('a', {capacity: 8});
+  await tester(fleet, ['rtx5090']).runGroup([target('a', 1)]);
+  const panel: Referee = async () => 'unconfirmed_peer_mismatch';
+  const [row] = await tester(fleet, ['rtx5090'], panel).runGroup([target('a', 1)]);
+  expect(row).toMatchObject({conclusive:false, output_check:'unavailable', reason:'unconfirmed_peer_mismatch'});
+  expect((await provenAt(sql, Date.now()+1000)).get('a|'+QWEN)?.proven).toBe(4);
+});
+
+test('an unchecked or entirely different hardware panel cannot corroborate a negative verdict', () => {
+  expect(comparableWitness('rtxpro6000', null, 'rtxpro6000')).toBe(false);
+  expect(comparableWitness('rtxpro6000', 'rtx5090', 'rtxpro5000')).toBe(false);
+  expect(comparableWitness('rtxpro6000', 'rtx5090', 'rtxpro6000')).toBe(true);
+});
+
+test('an open peer alone or a split pair cannot zero a miner; matching independent witnesses can', async () => {
+  const body = {messages: [{content: 'synthetic test'}]};
+  const good = await honestReferee(QWEN, body);
+  const wrong = structuredClone(good);
+  for (const chunk of wrong) {
+    const entry = chunk.choices[0].logprobs.content[0];
+    entry.token = 'wrong';
+    entry.top_logprobs = [{token: 'wrong', logprob: -0.1}];
+  }
+  const {positionsFromChunks} = await import('../src/verify');
+  const seen = positionsFromChunks(good);
+  expect(await corroboratePeer(wrong, seen, async () => null)).toBe('unconfirmed_peer_mismatch');
+  expect(await corroboratePeer(wrong, seen, async () => good)).toBe('unconfirmed_peer_mismatch');
+  expect(await corroboratePeer(wrong, seen, async () => wrong.slice(0,3))).toBe('unconfirmed_peer_mismatch');
+  expect(await corroboratePeer(wrong, seen, async () => wrong)).toBe(wrong);
+  expect(await corroboratePeer(good, seen, async () => { throw Error('unexpected second request'); })).toBe(good);
+});
+
+test('two referees agreeing with each other cannot turn a three-position spread difference into a zero', async () => {
+  const chunks = await honestReferee(QWEN, {messages:[{content:'same context'}]});
+  const {positionsFromChunks} = await import('../src/verify');
+  const observed = positionsFromChunks(chunks);
+  observed[2].token = 'alt';
+  for (const position of observed) position.top[1].logprob = -12;
+  expect(await corroboratePeer(chunks, observed, async () => { throw Error('no decisive primary contradiction'); })).toBe(chunks);
+});
+
+test('two hotkeys sharing one GPU are tested together and split its capacity instead of each claiming all of it', async () => {
+  const fleet = new Fleet();
+  fleet.add('twin1', {machine: 'gpu', capacity: 4, ip: '10.0.0.1'}); fleet.add('twin2', {machine: 'gpu', capacity: 4, ip: '10.0.0.1'});
+  const t = tester(fleet, ['b300']);
+  const alone = await t.runGroup([target('twin1', 4)]);
+  expect(alone[0].proven).toBe(4);                               // tested alone, one hotkey shows the GPU's 4
+  const together = await t.runGroup([target('twin1', 4), target('twin2', 4)]);
+  expect(together.map(r => r.proven)).toEqual([2, 2]);         // together they prove the GPU's real 4, split
+  expect(together.every(r => r.group.length === 2)).toBe(true);
+});
+
+test('scheduler: groups co-located hotkeys, skips busy miners, and never takes the last free miner of a model', async () => {
+  const fleet = new Fleet();
+  fleet.add('solo', {capacity: 4});
+  const t = tester(fleet, ['rtx5090']);
+  await t.tick();
+  await Bun.sleep(50);
+  expect(fleet.holds).toEqual([]);                               // the only Qwen miner stays with customers
+  const overdue = new LoadTester(sql, fleet, honestReferee, hw(['rtx5090']), {floors: {[QWEN]: 200}, log: () => {}, now: () => Date.now() + LOAD.drainAfterMs});
+  (overdue as any).dueSince.set('solo', Date.now() - 1);
+  expect(overdue.due('solo', QWEN, 'x')).toBe(true);
+  fleet.add('x1', {capacity: 4, ip: '10.0.0.9'}); fleet.add('x2', {capacity: 4, ip: '10.0.0.9'}); fleet.add('busy', {capacity: 4, busy: true});
+  await t.tick();
+  for (let i = 0; i < 100 && (await sql`SELECT count(*)::int n FROM subnet_load_tests`)[0].n < 3; i++) await Bun.sleep(50);
+  const rows = await sql`SELECT hotkey,group_hotkeys FROM subnet_load_tests ORDER BY hotkey`;
+  expect(rows.map((r: any) => r.hotkey)).not.toContain('busy');
+  const x1 = rows.find((r: any) => r.hotkey === 'x1');
+  expect(x1 && [...x1.group_hotkeys].sort()).toEqual(['x1', 'x2']);
+  expect(LOAD.retestMaxMs).toBeLessThanOrEqual(86_400_000);      // re-tested at least daily
+});

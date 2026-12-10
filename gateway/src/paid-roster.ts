@@ -88,6 +88,8 @@ export async function readRoster(sql:SQL,epoch:number,epochMs:number):Promise<Pa
   const [row]=await sql`SELECT plan FROM subnet_paid_rosters WHERE epoch=${epoch} AND published_at<${new Date(epoch*epochMs)}`;
   if(!row)return undefined;
   const plan=row.plan as PaidRoster;
+  // v2 snapshots (demand-roster-v2) are read by roster-v2.ts; the v1 policy never reinterprets them.
+  if((plan as {policy?:string}).policy!==ROSTER_POLICY)return undefined;
   if(plan.epoch!==epoch)throw Error('invalid_paid_roster_epoch');
   rosterCapacity(plan,{},new Map());
   return plan;
@@ -156,6 +158,8 @@ export async function rosterCandidates(sql:SQL,live:readonly {hotkey:string;owne
 
 export class PaidRosters {
   current?:PaidRoster;preview?:PaidRoster;private running=false;private lastPreview=0;
+  /** First epoch of the v2 roster: v1 publishes no term starting at or after it. */
+  until=Infinity;
   constructor(private sql:SQL,readonly from:number,private epochMs:number,private live:()=>{hotkey:string;owner:string;models:readonly string[]}[],private now=Date.now) {
     if(!Number.isSafeInteger(from)||from<=0)throw Error('invalid_paid_roster_cutover');
   }
@@ -213,7 +217,7 @@ export class PaidRosters {
       const preview=planRoster(target,candidates,now);
       // Publish every epoch of the same daily assignment atomically. A missed
       // notice window leaves that day on the previous reward calculation.
-      if(target*this.epochMs-now<=DAY_MS+this.epochMs && !(await readRoster(this.sql,target,this.epochMs))) {
+      if(target<this.until && target*this.epochMs-now<=DAY_MS+this.epochMs && !(await readRoster(this.sql,target,this.epochMs))) {
         await this.sql`INSERT INTO subnet_paid_rosters(epoch,published_at,plan)
           SELECT e,statement_timestamp(),jsonb_set(${JSON.stringify(preview)}::text::jsonb,'{epoch}',to_jsonb(e))
           FROM generate_series(${target}::bigint,${target+termLength-1}::bigint) e
@@ -245,15 +249,21 @@ export class PaidRosters {
 }
 
 
-export function rosterPreference(free:[string,number][],plan:PaidRoster|undefined,model:string,active:(h:string)=>number,owner:(h:string)=>string|undefined):[string,number][] {
+export type RoutedMember={hotkey:string;owner:string;model:string;role:'primary'|'reserve';slots:number;tier?:'zdr'|'open'};
+export function rosterPreference(free:[string,number][],plan:{members:readonly RoutedMember[]}|undefined,model:string,active:(h:string)=>number,owner:(h:string)=>string|undefined,zdr=false):[string,number][] {
   if(!plan||!ROSTER_TARGETS.some(t=>t.model===model))return free;
   // A selected GPU is committed to one model for the epoch, including its reserve role.
   const elsewhere=new Set(plan.members.filter(m=>m.model!==model&&owner(m.hotkey)===m.owner).map(m=>m.hotkey));
   free=free.filter(([h])=>!elsewhere.has(h));
   const members=plan.members.filter(m=>m.model===model&&owner(m.hotkey)===m.owner);
   const selected=new Map(members.map(m=>[m.hotkey,m]));
-  for(const role of ['primary','reserve'] as const) {
-    const preferred=free.flatMap(([h,n])=>{const m=selected.get(h);return m?.role===role&&active(h)<m.slots?[[h,Math.min(n,m.slots-active(h))] as [string,number]]:[];});
+  // v2: ZDR requests use ZDR positions; open requests use open positions, then idle ZDR positions.
+  // v1 members carry no tier and form one group.
+  const order:[('zdr'|'open'|undefined),'primary'|'reserve'][]=members.some(m=>m.tier)
+    ? (zdr?[['zdr','primary'],['zdr','reserve']]:[['open','primary'],['open','reserve'],['zdr','primary'],['zdr','reserve']])
+    : [[undefined,'primary'],[undefined,'reserve']];
+  for(const [tier,role] of order) {
+    const preferred=free.flatMap(([h,n])=>{const m=selected.get(h);return m?.role===role&&m.tier===tier&&active(h)<m.slots?[[h,Math.min(n,m.slots-active(h))] as [string,number]]:[];});
     if(preferred.length)return preferred;
   }
   // Overflow preserves every tier, ZDR allowlist and exclusion already applied by Hub.pick.

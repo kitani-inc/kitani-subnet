@@ -150,12 +150,15 @@ export function expectedEntry(nonce: string, row: number, col: number, n = MATMU
 interface GpuClass { name: string; match: RegExp; memoryGiB: number[] }
 /** Marketed memory sizes per class. The reported total must be within 8% of one of them. */
 export const GPU_CLASSES: GpuClass[] = [
+  { name: 'b300', match: /\bb300\b/, memoryGiB: [268, 288] },
   { name: 'b200', match: /\bb200\b/, memoryGiB: [180, 192] },
   { name: 'h200', match: /\bh200\b/, memoryGiB: [141] },
   { name: 'h100', match: /\bh100\b/, memoryGiB: [80, 94, 96] },
   { name: 'gh200', match: /\bgh200\b/, memoryGiB: [96, 144] },
   { name: 'a100', match: /\ba100\b/, memoryGiB: [40, 80] },
   { name: 'rtxpro6000', match: /rtx pro 6000/, memoryGiB: [96] },
+  // RTX PRO 5000 Blackwell: 48 GB and 72 GB editions ("NVIDIA RTX PRO 5000 Blackwell", "NVIDIA RTX PRO 5000 72GB Blackwell").
+  { name: 'rtxpro5000', match: /rtx pro 5000/, memoryGiB: [48, 72] },
   { name: 'rtx6000ada', match: /rtx 6000 ada/, memoryGiB: [48] },
   { name: 'l40s', match: /\bl40s?\b/, memoryGiB: [48] },
   { name: 'a6000', match: /\ba6000\b/, memoryGiB: [48] },

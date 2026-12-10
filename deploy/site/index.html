@@ -6,7 +6,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Kitani Subnet 132</title>
 <link rel="preload" href="/fonts/inter-variable.woff2" as="font" type="font/woff2" crossorigin>
-<meta name="description" content="Kitani on Bittensor: one OpenAI-compatible API, served by a decentralized network of verified GPUs. Live miner leaderboard.">
+<meta name="description" content="Mine Bittensor subnet 132 for Kitani: how miners are paid, open paid positions per model, a hotkey checklist, setup steps and the v2 timeline.">
 <style>
   @font-face { font-family:"Kitani Inter"; src:url("/fonts/inter-variable.woff2") format("woff2"); font-weight:100 900; font-display:swap; }
   @font-face { font-family:"Kitani Sans"; src:url("/fonts/kitani-sans.woff2") format("woff2"); font-weight:600; font-display:swap; }
@@ -290,6 +290,18 @@
   @media (prefers-reduced-motion:reduce) {
     *, *::before, *::after { animation-duration:.01ms !important; animation-iteration-count:1 !important; transition-duration:.01ms !important; scroll-behavior:auto !important; }
   }
+
+  /* Miner-first intro */
+  .tldr { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:12px; margin:36px 0 0; padding:0; list-style:none; }
+  .tldr a { display:flex; flex-direction:column; gap:4px; height:100%; padding:16px 18px; text-decoration:none; transition:transform .2s var(--ease), background .2s; }
+  .tldr a:hover { transform:translateY(-2px); background:linear-gradient(180deg,#191a1d,#111214); }
+  .tldr span { color:var(--accent); font-size:12px; font-weight:550; }
+  .tldr b { font-size:15px; line-height:1.35; }
+  .tldr small { color:var(--muted); font-size:12.5px; line-height:1.5; }
+  .divider { margin:104px 0 0; padding-top:28px; border-top:1px solid var(--line); color:var(--muted); font:550 13px/1 var(--sans); letter-spacing:.06em; text-transform:uppercase; }
+  .divider + section { margin-top:40px; }
+  @media (max-width:900px) { .tldr { grid-template-columns:1fr 1fr; } }
+  @media (max-width:560px) { .tldr { grid-template-columns:1fr; } .frame { width:calc(100% - 32px); } .site-nav { overflow-x:auto; } }
 </style>
 </head>
 <body>
@@ -297,25 +309,58 @@
   <a class="brand" href="https://kitani.ai" aria-label="Kitani home"><svg viewBox="390 399 473 455" aria-hidden="true"><path d="M390 399H863V488L670 589H583L390 488Z"/><path d="M390 767 586 665H667L863 767V854H390Z"/></svg><span>kitani</span></a>
   <span class="crumb">Subnet 132</span>
   <nav class="site-nav" aria-label="Sections">
-    <a href="#demand">Demand</a>
+    <a href="#pay">Pay</a>
+    <a href="#rent">Open positions</a>
+    <a href="#stand">My miner</a>
+    <a href="#setup">Setup</a>
+    <a href="#timeline">Dates</a>
     <a href="#leaderboard">Leaderboard</a>
-    <a href="#roster">Paid roster</a>
-    <a href="#capacity">Capacity</a>
-    <a href="https://provider.kitani.ai">Providers</a>
   </nav>
 </div></header>
 <main class="frame">
   <div class="intro">
-    <h1 class="display">Kitani Subnet</h1>
-    <p class="lede">Kitani's GPU network on Bittensor. Miners serve requests made to the Kitani API, and every miner is checked to be running the exact model it claims.</p>
-    <p class="note"><strong>Miner update · December 7</strong> — Check the <a href="#roster">daily paid roster and unfilled positions</a> before renting GPUs. Enter your hotkey to see your assignment and qualification progress.</p>
-    <nav class="cells" aria-label="Subnet links">
-      <a class="card" href="https://api.kitani.ai"><b>Kitani API <span aria-hidden="true">→</span></b><small>api.kitani.ai</small></a>
-      <a class="card" href="https://github.com/kitani-inc/kitani-subnet-miner"><b>Run a miner <span aria-hidden="true">→</span></b><small>kitani-inc/kitani-subnet-miner</small></a>
-      <a class="card" href="https://github.com/kitani-inc/kitani-subnet-validator"><b>Run a validator <span aria-hidden="true">→</span></b><small>kitani-inc/kitani-subnet-validator</small></a>
-    </nav>
-    <p class="epoch-key"><span>Epochs <a href="/v1/subnet/epochs/latest"><code>/v1/subnet/epochs/latest</code></a></span><span>Epoch key <code>81dce40251c3505738716aabcf4b711e5fd47fa13630408427684d8dab794d8f</code></span></p>
+    <h1 class="display">Mine Subnet 132</h1>
+    <p class="lede">Serve real Kitani API customers from your GPU and get paid in SN132 alpha. Here is everything a miner needs, in the order you need it.</p>
+    <ol class="tldr" aria-label="SN132 v2 in one minute">
+      <li><a class="card" href="#pay"><span>1 · How you get paid</span><b>Hold a paid position, earn by load-tested units</b><small>Miners get 41% of emissions: 75% pays roster positions, 25% pays the traffic you serve.</small></a></li>
+      <li><a class="card" href="#rent"><span>2 · Before you rent</span><b>Check open positions</b><small>Positions are sized to real demand. If a model is full, don't rent for it.</small></a></li>
+      <li><a class="card" href="#stand"><span>3 · Where you stand</span><b>Paste your hotkey</b><small>A ✅/❌ checklist with the exact fix for each item.</small></a></li>
+      <li><a class="card" href="#timeline"><span>4 · Dates</span><b>v2 live <time id="tldr-launch" datetime="2026-12-11T17:00:00Z">Fri Dec 11, 12:00 PM EST</time></b><small>Be online by Wed Dec 9, 6:00 PM EST for load tests. Assignments published by Thu Dec 10, 11:48 AM EST.</small></a></li>
+    </ol>
+    <p class="epoch-key"><span>Run a miner: <a href="https://github.com/kitani-inc/kitani-subnet-miner">kitani-inc/kitani-subnet-miner</a></span><span>Validators: <a href="https://github.com/kitani-inc/kitani-subnet-validator">kitani-subnet-validator</a></span><span>Customers: <a href="https://api.kitani.ai">api.kitani.ai</a></span><span>ZDR verification: <a href="https://provider.kitani.ai/#zdr">provider.kitani.ai</a></span></p>
   </div>
+
+  <section id="pay" aria-labelledby="pay-title">
+    <div class="head"><h2 id="pay-title">How you get paid</h2><div class="meta">SN132 v2 · from Fri Dec 11, 12:00 PM EST</div></div>
+    <div data-mg="pay"></div>
+  </section>
+
+  <section id="rent" aria-labelledby="rent-title">
+    <div class="head"><h2 id="rent-title">Should I rent a GPU?</h2><div class="meta">Live paid-roster positions per model</div></div>
+    <div data-mg="rent"></div>
+  </section>
+
+  <section id="stand" aria-labelledby="stand-title">
+    <div class="head"><h2 id="stand-title">Where do I stand?</h2><div class="meta">SSH, version, liveness, KYC, qualification, latency, rank, earnings</div></div>
+    <div data-mg="stand"></div>
+  </section>
+
+  <section id="setup" aria-labelledby="setup-title">
+    <div class="head"><h2 id="setup-title">Setup in 5 steps</h2><a href="https://github.com/kitani-inc/kitani-subnet/blob/main/docs/MINING.md">Full mining guide →</a></div>
+    <div data-mg="setup"></div>
+  </section>
+
+  <section id="timeline" aria-labelledby="timeline-title">
+    <div class="head"><h2 id="timeline-title">Timeline</h2><div class="meta">The one official schedule · US Eastern</div></div>
+    <div data-mg="timeline"></div>
+  </section>
+
+  <section id="faq" aria-labelledby="faq-title">
+    <div class="head"><h2 id="faq-title">Miner FAQ</h2><a href="mailto:outreach@kitani.ai?subject=SN132%20miner%20question">Ask us →</a></div>
+    <div data-mg="faq"></div>
+  </section>
+
+  <h2 class="divider">Live network</h2>
 
   <section id="demand" aria-labelledby="demand-title">
     <div class="head"><h2 id="demand-title">Model demand</h2><div class="meta">Requests served by SN132 miners, by model</div></div>
@@ -363,22 +408,6 @@
     </div>
     <p class="note">Select a row for GPU, tier, slots, uptime and gating. Requests are for the current epoch (about 72 minutes). Rank, weight, uptime and gating are from the last closed epoch, the signed result validators set on chain. Software version is reported by the miner itself and does not verify model weights. Refreshes every 30 seconds.</p>
     <div class="tip" id="tip" role="tooltip" hidden></div>
-  </section>
-
-  <section id="verification" aria-labelledby="verification-title">
-    <div class="head"><h2 id="verification-title">Miner verification</h2><a href="https://provider.kitani.ai/#zdr">Open verification →</a></div>
-    <p class="note">Register all your hotkeys under one coldkey. Each person may verify one coldkey, and each coldkey can belong to one verified person. Confirmed cheating results in a permanent mining ban.</p>
-    <p class="note">Uptime and capacity rewards require a verified coldkey and a signed ZDR Operator Agreement. Unverified miners can earn rewards for paid requests they serve. Existing manual approvals and enabled hotkeys are preserved. Complete Sumsub verification before enabling additional hotkeys.</p>
-  </section>
-
-  <section id="roster" aria-labelledby="roster-title">
-    <div class="head"><h2 id="roster-title">Paid capacity roster</h2><a href="/v1/subnet/leaderboard?view=capacity">Roster API</a></div>
-    <p id="roster-state" role="status">Loading assignments…</p>
-    <p class="note">Primary and reserve positions earn capacity rewards while eligible. Assignments are reviewed daily. A provisional opening can change and does not reserve a place. Other eligible miners can earn usage rewards when they serve funded requests. An active roster requires coverage across all five models.</p>
-    <div id="roster-plans"></div>
-    <form class="find" id="roster-form"><label class="search">Miner hotkey <input id="roster-key" required minlength="47" maxlength="48" placeholder="Paste your public hotkey" autocomplete="off" spellcheck="false"></label><button type="submit">Check status</button></form>
-    <p id="roster-result" role="status">Look up your hotkey to see your assignments and qualification progress.</p>
-    <p class="note">For a review, email <a href="mailto:outreach@kitani.ai?subject=SN132%20roster%20review">outreach@kitani.ai</a> with your public hotkey, model and epoch. <a href="https://provider.kitani.ai/#zdr">Provider verification</a></p>
   </section>
 
   <section id="capacity" aria-labelledby="cap-title">
@@ -820,68 +849,7 @@
   load(); setInterval(load, 30000); setInterval(countdown, 1000);
 })();
 </script>
-<script>
-(() => {
-  const api='/v1/subnet/leaderboard?view=capacity';
-  const get=id=>document.getElementById(id);
-  let plans=[], selected='', serial=0;
-  const format=epoch=>new Date(epoch*4320000).toLocaleString(undefined,{dateStyle:'medium',timeStyle:'short'});
-  async function status() {
-    const sequence=++serial;
-    if(!selected)return;
-    const results=plans.map(([name,p])=>{
-      const member=p.members.find(m=>m.hotkey===selected);
-      return name+' · '+(member?member.model+' ('+member.role+')':'No position listed')+'.';
-    });
-    try {
-      const response=await fetch(api+'&hotkey='+encodeURIComponent(selected),{cache:'no-store',signal:AbortSignal.timeout(10000)});
-      if(!response.ok)throw Error();
-      const d=await response.json();
-      if(sequence!==serial)return;
-      get('roster-result').textContent=[...results,d.status,...(d.evidence||[]).map(e=>e.model+' · '+e.qualification+' ('+e.requests+' funded requests, 100 required).')].filter(Boolean).join(' ');
-    } catch {if(sequence===serial)get('roster-result').textContent='Qualification lookup unavailable. Please retry.';}
-  }
-  async function refresh(){
-    try {
-      const response=await fetch(api,{cache:'no-store',signal:AbortSignal.timeout(10000)});
-      if(!response.ok)throw Error();
-      const d=await response.json();
-      if(!d.preview&&!d.active)throw Error();
-      plans=[['Current assignment',d.active],['Published next assignment',d.upcoming],
-        [d.preview_frozen?'Published assignment':'Provisional preview',d.preview]].filter(([,p],i,all)=>p && !all.slice(0,i).some(([,q])=>q?.epoch===p.epoch));
-      get('roster-state').textContent=(d.active?'Paid roster active.':'Prior payout rules are in effect. ')+
-        ' Earliest roster start '+new Date(d.earliest_start).toLocaleString()+'. '+
-        (d.notice_hours?'Assignments cover 24 hours and are published at least 24 hours in advance.':'');
-      const container=get('roster-plans');container.replaceChildren();
-      for(const [label,p] of plans){
-        const title=document.createElement('h3');const termStart=d.from_epoch+Math.floor((p.epoch-d.from_epoch)/20)*20;
-        title.textContent=label+' · '+format(termStart)+' – '+format(termStart+20);container.append(title);
-        const summary=document.createElement('p');summary.textContent=p.ready?'Coverage requirements met.':'Coverage incomplete. This roster would keep prior payouts.';container.append(summary);
-        const list=document.createElement('ul');container.append(list);
-        for(const model of p.models){
-          const li=document.createElement('li');li.textContent=model.model+' · '+(model.primary-model.filledPrimary)+' of '+model.primary+' primary unfilled · '+(model.reserve-model.filledReserve)+' of '+model.reserve+' reserve unfilled';list.append(li);
-        }
-        if(p.members.length){
-          const details=document.createElement('details'),caption=document.createElement('summary');
-          caption.textContent='View '+p.members.length+' assigned hotkeys';details.append(caption);
-          const assigned=document.createElement('ul');details.append(assigned);
-          for(const member of p.members){
-            const li=document.createElement('li');li.style.overflowWrap='anywhere';
-            li.textContent=member.model+' · '+member.role+' · '+member.hotkey;assigned.append(li);
-          }
-          container.append(details);
-        }
-      }
-      if(selected)await status();
-    }catch{get('roster-state').textContent='Live roster unavailable. Retry shortly.';get('roster-plans').replaceChildren();plans=[];}
-  }
-  get('roster-form').addEventListener('submit',event=>{event.preventDefault();selected=get('roster-key').value.trim();void status();});
-  const publicKey=new URLSearchParams(location.search).get('hotkey');
-  if(publicKey && /^[1-9A-HJ-NP-Za-km-z]{47,48}$/.test(publicKey)){
-    selected=publicKey;get('roster-key').value=selected;
-  }
-  void refresh();setInterval(refresh,60000);
-})();
-</script>
+<script src="/miner-guide.js?v=4"></script>
+<script>KitaniMinerGuide.mount();</script>
 </body>
 </html>

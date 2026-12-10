@@ -1,0 +1,295 @@
+import { afterAll, beforeAll, expect, test } from 'bun:test';
+import {
+  V2, MODEL_SPECS, allocateV2, beats, beatingNow, cleanStreak, concurrencyStats, epochAt, epochsFor, planRosterV2, publicRosterV2,
+  readyChallenges, requiredPositions, rosterScoresV2, sizeTargets, targetUnits, updateChallenges, validateV2,
+  type Demand, type TierTarget, type V2Candidate,
+} from '../src/emissions-v2';
+import { rosterPreference } from '../src/paid-roster';
+import { readinessShares } from '../src/reward-readiness';
+import { References, referenceRetake } from '../src/references';
+import { initializeTestDatabase, testDatabase } from './db';
+import { Epochs } from '../src/scoring';
+
+const ms = 4_320_000, epoch = 460_000;
+const QWEN = 'qwen/qwen4-35b-a3b', GLM = 'z-ai/glm-5.3-flash-uncensored';
+let n = 0;
+function cand(patch: Partial<V2Candidate> = {}): V2Candidate {
+  const i = n++;
+  return {hotkey: `hk-${i}`, owner: `owner-${i}`, model: QWEN, gpus: [`gpu-${i}`], zdr: false, observedSlots: 4, provenSlots: 4, ceilingUnits: 1, requests: 500, success: 1, p95Seconds: 20,
+    uptime7d: .99, sshPassRate: 1, gpuWorkRate: .9, ttftP95Ms: 1500, ttftMedianMs: 800, latencyBasis: 'us', ...patch};
+}
+/** One target group, everything else empty, so a test controls exactly one model and tier. */
+function only(model: string, tier: 'zdr' | 'open', primary: number, reserve: number): TierTarget[] {
+  return sizeTargets([], undefined, epoch, ms).map(t => t.model === model && t.tier === tier ? {...t, primary, reserve} : {...t, primary: 0, reserve: 0});
+}
+const stats = (keys: string[], uptime = 1) => Object.fromEntries(keys.map(k => [k, {uptime, gated: false}]));
+
+test('activation epoch: Fri Dec 11 2026 12:00 PM EST falls in gateway epoch 415974 (360 blocks x 12 s)', () => {
+  expect(epochAt('2026-12-11T12:00:00-05:00', 360)).toBe(415974);
+  expect(new Date(415974 * ms).toISOString()).toBe('2026-12-11T16:48:00.000Z');
+  // Assignments for the first term are published 24 hours before it: Thu Dec 10 by 11:48 AM EST.
+  expect(new Date(415974 * ms - 86_400_000).toISOString()).toBe('2026-12-10T16:48:00.000Z');
+  expect(epochsFor(V2.vestMs, ms)).toBe(60);
+});
+
+test('time-weighted p99 and peak concurrency', () => {
+  // Two requests overlap for 10% of the window, one runs alone for 20%.
+  const s = concurrencyStats([[0, 300], [200, 300]], 0, 1000);
+  expect(s).toEqual({p99: 2, peak: 2});
+  expect(concurrencyStats([[0, 5], [995, 1000]], 0, 1000)).toEqual({p99: 0, peak: 1});
+  expect(concurrencyStats([[0, 500], [500, 1000]], 0, 1000).peak).toBe(1); // back-to-back is not concurrent
+});
+
+test('tiers: each tier is sized from its own demand; ZDR positions need Sumsub, open positions need no KYC', () => {
+  const demand: Demand[] = [{model: QWEN, tier: 'open', p99: 24, peak: 30}, {model: QWEN, tier: 'zdr', p99: 3, peak: 6}];
+  const t = sizeTargets(demand, undefined, epoch, ms);
+  expect(t.find(x => x.model === QWEN && x.tier === 'open')).toMatchObject({primary: 8, reserve: 2}); // 1.25 x 24 / 4, 1.25 x 30 / 4
+  expect(t.find(x => x.model === QWEN && x.tier === 'zdr')).toMatchObject({primary: 1, reserve: 1});
+  expect(t.find(x => x.model === GLM && x.tier === 'open')).toMatchObject({primary: 1, reserve: 1, gpuUnits: 4});
+  // GLM positions are 4 units, Qwen positions 1.
+  expect(targetUnits(t)).toBe(t.reduce((a, x) => a + (x.primary + x.reserve) * (x.model === GLM ? 4 : 1), 0));
+  const verified = cand({zdr: true, uptime7d: .9}), open = [cand(), cand(), cand()];
+  const plan = planRosterV2(epoch, only(QWEN, 'zdr', 1, 1), [...open, verified]);
+  expect(plan.members.map(m => m.hotkey)).toEqual([verified.hotkey]); // open-only miners never take a ZDR position
+  const both = planRosterV2(epoch, [...only(QWEN, 'zdr', 1, 0)].map((x, i, a) => x), [...open, verified]);
+  expect(both.members[0]).toMatchObject({hotkey: verified.hotkey, tier: 'zdr'});
+  const openPlan = planRosterV2(epoch, only(QWEN, 'open', 2, 1), open);
+  expect(openPlan.members).toHaveLength(3);
+  expect(openPlan.members.every(m => m.tier === 'open')).toBe(true);
+  // A ZDR-verified miner can still take an open position when ZDR is full.
+  const mixed = sizeTargets([], undefined, epoch, ms).map(t => t.model === QWEN ? {...t, primary: 1, reserve: 0} : {...t, primary: 0, reserve: 0});
+  const two = cand({zdr: true}), p = planRosterV2(epoch, mixed, [verified, two]);
+  expect(p.members.map(m => m.tier).sort()).toEqual(['open', 'zdr']);
+});
+
+test('selection: pass/fail latency bar, then 7-day uptime, SSH history, verified GPU work; no per-operator cap', () => {
+  const slow = cand({ttftP95Ms: V2.ttftBarMs + 1, uptime7d: 1});
+  const unmeasured = cand({ttftP95Ms: null, latencyBasis: 'none', uptime7d: 1});
+  const best = cand({uptime7d: .999}), sshBetter = cand({uptime7d: .99, sshPassRate: 1, gpuWorkRate: 0});
+  const workBetter = cand({uptime7d: .99, sshPassRate: .9, gpuWorkRate: 1}), last = cand({uptime7d: .99, sshPassRate: .9, gpuWorkRate: .5});
+  const plan = planRosterV2(epoch, only(QWEN, 'open', 3, 1), [last, workBetter, slow, unmeasured, sshBetter, best]);
+  expect(plan.members.map(m => m.hotkey)).toEqual([best.hotkey, sshBetter.hotkey, workBetter.hotkey, last.hotkey]);
+  expect(plan.members.map(m => m.role)).toEqual(['primary', 'primary', 'primary', 'reserve']);
+  // One operator with the best GPUs can hold every position; ties lean toward a second operator.
+  const a = [0, 1, 2].map(() => cand({owner: 'same', person: 'p1', uptime7d: 1}));
+  expect(planRosterV2(epoch, only(QWEN, 'open', 3, 0), [...a, cand({uptime7d: .5})]).members.every(m => m.owner === 'same')).toBe(true);
+  const tie = [cand({owner: 'same', person: 'p1'}), cand({owner: 'same', person: 'p1'}), cand({owner: 'other', person: 'p2'})];
+  expect(planRosterV2(epoch, only(QWEN, 'open', 2, 0), tie).members.map(m => m.person).sort()).toEqual(['p1', 'p2']);
+  // Diversity is per person: two coldkeys of one Sumsub identity are one operator.
+  const alias = [cand({owner: 'ck1', person: 'sumsub:x'}), cand({owner: 'ck2', person: 'sumsub:x'}), cand({owner: 'ck3', person: 'sumsub:y'})];
+  expect(planRosterV2(epoch, only(QWEN, 'open', 2, 0), alias).members.map(m => m.person).sort()).toEqual(['sumsub:x', 'sumsub:y']);
+  // Units follow load-tested concurrency, not GPU count: one B300 that proved a full GLM position (8 streams) earns 4 units,
+  // a box that proved 4 GLM streams earns 2.
+  const glm = planRosterV2(epoch, only(GLM, 'open', 2, 0), [cand({model: GLM, gpus: ['g1'], provenSlots: 8, ceilingUnits: 4}), cand({model: GLM, gpus: ['g5', 'g6', 'g7', 'g8'], provenSlots: 4, ceilingUnits: 4})]);
+  expect(glm.members.map(m => m.units)).toEqual([4, 2]);
+  expect(validateV2(glm)).toBe(glm);
+  expect(publicRosterV2(glm).members.every(m => !('gpus' in m) && !('owner' in m) && !('person' in m))).toBe(true);
+});
+
+test('incumbency: a challenger replaces the weakest incumbent only after beating it continuously for 24 hours', () => {
+  const inc = [cand({uptime7d: .99}), cand({uptime7d: .95})];
+  const t = only(QWEN, 'open', 2, 0);
+  const first = planRosterV2(epoch, t, inc);
+  const challenger = cand({uptime7d: .999});
+  // No race: a better newcomer does not displace an incumbent by itself.
+  const next = planRosterV2(epoch + 20, t, [...inc, challenger], {previous: first});
+  expect(next.members.map(m => m.hotkey).sort()).toEqual(inc.map(c => c.hotkey).sort());
+  expect(next.members.every(m => m.incumbent)).toBe(true);
+  const key = `${QWEN}|open|${challenger.hotkey}`;
+  expect(beatingNow(first, [...inc, challenger])).toEqual(new Set([key]));
+  const t0 = 1_000_000;
+  let clock = updateChallenges(new Map(), new Set([key]), t0);
+  clock = updateChallenges(clock, new Set([key]), t0 + 23 * 3_600_000);
+  expect(readyChallenges(clock, t0 + 23 * 3_600_000).size).toBe(0);
+  // A lapse restarts the clock.
+  const lapsed = updateChallenges(updateChallenges(clock, new Set(), t0 + 23.5 * 3_600_000), new Set([key]), t0 + 24 * 3_600_000);
+  expect(readyChallenges(lapsed, t0 + 25 * 3_600_000).size).toBe(0);
+  const ready = readyChallenges(clock, t0 + 24 * 3_600_000);
+  expect(ready).toEqual(new Set([key]));
+  const swapped = planRosterV2(epoch + 20, t, [...inc, challenger], {previous: first, ready});
+  expect(swapped.members.map(m => m.hotkey)).toEqual([challenger.hotkey, inc[0].hotkey]); // the weakest (.95) left
+  // Equal on the ranking criteria is not beating, whatever the tiebreaks say.
+  expect(beats(cand({uptime7d: .95, serviceMs: 1}), inc[1])).toBe(false);
+  // A departed or failing incumbent leaves a vacancy that the best candidate fills at once.
+  const failing = {...inc[1], requests: 10};
+  expect(planRosterV2(epoch + 20, t, [inc[0], failing, challenger], {previous: first}).members.map(m => m.hotkey).sort())
+    .toEqual([inc[0].hotkey, challenger.hotkey].sort());
+});
+
+test('automatic growth at 80% of roster capacity; shrinking needs 7 days of public notice', () => {
+  const notice = epochsFor(V2.shrinkNoticeMs, ms);
+  const base = sizeTargets([{model: QWEN, tier: 'open', p99: 8, peak: 12}], undefined, epoch, ms);
+  const q = (t: TierTarget[]) => t.find(x => x.model === QWEN && x.tier === 'open')!;
+  expect(q(base)).toMatchObject({primary: 3, reserve: 1}); // capacity 16 slots
+  // Peak 12.8 = 80% of 16: no growth. Peak 13 > 80%: grows at the next term.
+  expect(q(sizeTargets([{model: QWEN, tier: 'open', p99: 8, peak: 12.8}], base, epoch + 20, ms))).toMatchObject({primary: 3, reserve: 1});
+  const grown = sizeTargets([{model: QWEN, tier: 'open', p99: 8, peak: 13}], base, epoch + 20, ms);
+  expect(q(grown).primary + q(grown).reserve).toBe(5);
+  expect(requiredPositions(4, 8, 13)).toEqual({primary: 3, reserve: 2});
+  // Demand falls: the size holds and a shrink is announced in the published plan.
+  const low: Demand[] = [{model: QWEN, tier: 'open', p99: 1, peak: 2}];
+  const announced = sizeTargets(low, grown, epoch + 40, ms);
+  expect(q(announced)).toMatchObject({primary: 3, reserve: 2, shrink: {primary: 1, reserve: 1, noticedEpoch: epoch + 40, effectiveEpoch: epoch + 40 + notice}});
+  const held = sizeTargets(low, announced, epoch + 40 + notice - 1, ms);
+  expect(q(held)).toMatchObject({primary: 3, reserve: 2});
+  expect(q(held).shrink!.effectiveEpoch).toBe(epoch + 40 + notice);
+  const applied = sizeTargets(low, held, epoch + 40 + notice, ms);
+  expect(q(applied)).toMatchObject({primary: 1, reserve: 1});
+  expect(q(applied).shrink).toBeUndefined();
+  // Recovery during the notice cancels the shrink.
+  expect(q(sizeTargets([{model: QWEN, tier: 'open', p99: 9, peak: 15}], announced, epoch + 60, ms)).shrink).toBeUndefined();
+});
+
+test('uptime vesting: credit vests after 72 outage-free hours; an outage loses only that hotkey\'s pending credit', () => {
+  const vest = 60, pool = 100_000_000n, scale = 10e6; // 10 target units, two filled
+  const scores = new Map([['a', 1e6], ['b', 1e6]]);
+  const base = {pool, owner: 'burn', scale, scores, inputs: [], vestEpochs: vest};
+  // a is vested, b is new (streak 10): b's credit is pending, a gets its credit plus the leftover.
+  const r1 = allocateV2({...base, streak: h => h === 'a' ? vest : 10});
+  const credit = 75_000_000n / 10n;
+  const a1 = r1.accounts.find(x => x.hotkey === 'a')!, b1 = r1.accounts.find(x => x.hotkey === 'b')!;
+  expect(a1.vested).toBe(credit);
+  expect(b1).toMatchObject({vested: 0n, pending: credit, leftover: 0n});
+  expect(r1.burned).toBe(0n);
+  expect(a1.base).toBe(pool); // unfilled units, b's pending and the whole traffic budget go to a
+  // b reaches 72 hours: pending is released on top of this epoch's credit.
+  const r2 = allocateV2({...base, pending: new Map([['b', credit * 5n]]), streak: () => vest});
+  const b2 = r2.accounts.find(x => x.hotkey === 'b')!;
+  expect(b2).toMatchObject({vested: credit, released: credit * 5n, pending: 0n});
+  expect(r2.burned).toBe(0n);
+  // Released pending is bounded by the capacity budget; the rest stays pending, never lost.
+  const r3 = allocateV2({...base, pending: new Map([['b', 200_000_000n]]), streak: () => vest});
+  const b3 = r3.accounts.find(x => x.hotkey === 'b')!;
+  expect(b3.released + credit * 2n).toBe(75_000_000n);
+  expect(b3.pending).toBe(200_000_000n - b3.released);
+  // An outage forfeits b's pending only; a (vested) keeps everything.
+  const r4 = allocateV2({...base, pending: new Map([['b', 5_000_000n], ['c', 7n]]), streak: h => h === 'b' ? 0 : vest});
+  expect(r4.accounts.find(x => x.hotkey === 'b')).toMatchObject({forfeited: 5_000_000n, pending: credit, vested: 0n});
+  expect(r4.accounts.find(x => x.hotkey === 'a')!.vested).toBe(credit);
+  expect(r4.accounts.find(x => x.hotkey === 'c')!.released).toBe(7n);
+  // Streaks come from signed stats: newest first, a missing epoch is not an outage, a low-uptime epoch is.
+  const ok = {x: {uptime: 1, gated: false}}, down = {x: {uptime: .5, gated: false}};
+  expect(cleanStreak('x', ok, [ok, null, ok, down, ok])).toBe(4);
+  expect(cleanStreak('x', down, [ok])).toBe(0);
+  expect(cleanStreak('x', ok, [{}])).toBe(1); // offline (absent) in the previous epoch
+});
+
+test('leftover capacity and traffic go to roster capacity, not burn; only penalties burn', () => {
+  const pool = 100_000_000n, scale = 4e6, vest = 60;
+  const scores = new Map([['a', 1e6], ['b', 3e6 / 2]]); // b at half uptime on a 3-unit share is fine for the split
+  const samples = new Map([['b', {current: 1, outdated: 1, unknown: 0}]]);
+  const r = allocateV2({pool, owner: 'burn', scale, scores, vestEpochs: vest, streak: () => vest, samples,
+    inputs: [{hotkey: 'traffic', cash: 10_000_000n, debit: 0n}, {hotkey: 'a', cash: 0n, debit: 2_000_000n}]});
+  const by = (h: string) => r.accounts.find(x => x.hotkey === h)!;
+  expect(by('traffic').usage).toBe(7_000_000n);    // 70% of funded cash; a non-roster miner earns traffic only
+  expect(by('traffic').leftover).toBe(0n);
+  expect(by('b').leftover).toBe(0n);               // outdated version: no leftover share, and a 25% cut on credit
+  expect(r.withheld).toBe(28_125_000n * 25n / 100n);
+  expect(by('a').recovered).toBe(2_000_000n);
+  // Burn is exactly the version cut plus refund recovery: unfilled units and unused traffic went to a.
+  expect(r.burned).toBe(r.withheld + 2_000_000n);
+  expect(r.leftover).toBeGreaterThan(0n);
+  const paid = r.accounts.reduce((t, x) => t + x.base + x.usage - x.recovered, 0n);
+  expect(paid + r.burned).toBe(pool);
+  // Traffic over budget is scaled down, never up.
+  const heavy = allocateV2({pool, owner: 'burn', scale, scores: new Map(), vestEpochs: vest, streak: () => vest,
+    inputs: [{hotkey: 'x', cash: 100_000_000n, debit: 0n}, {hotkey: 'y', cash: 100_000_000n, debit: 0n}]});
+  expect(heavy.accounts.map(x => x.usage)).toEqual([12_500_000n, 12_500_000n]);
+  expect(heavy.burned).toBe(75_000_000n); // nobody on the roster: nothing can receive leftover
+  expect(() => allocateV2({pool, owner: 'burn', scale: 1, scores, vestEpochs: vest, streak: () => vest, inputs: []})).toThrow();
+});
+
+test('ZDR-tier credit needs identity evidence on every sample; the cut goes to the roster, not burn', () => {
+  const r = allocateV2({pool: 100_000_000n, owner: 'burn', scale: 2e6, scores: new Map([['z', 1e6], ['o', 1e6]]), inputs: [], vestEpochs: 60, streak: () => 60,
+    identity: new Map([['z', {eligible: 1, total: 2}]])});
+  expect(r.accounts.find(x => x.hotkey === 'z')!.vested).toBe(18_750_000n);
+  expect(r.accounts.find(x => x.hotkey === 'o')!.vested).toBe(37_500_000n); // open tier: no identity needed
+  expect(r.identityCut).toBe(18_750_000n);
+  expect(r.burned).toBe(0n);
+});
+
+test('capacity scores follow the frozen roster, uptime and owner binding', () => {
+  const p = planRosterV2(epoch, only(QWEN, 'open', 2, 0), [cand({owner: 'o1'}), cand({owner: 'o2', observedSlots: 2})]);
+  const [m1, m2] = p.members;
+  const owners = new Map(p.members.map(m => [m.hotkey, m.owner]));
+  const {scores, scale} = rosterScoresV2(p, {...stats([m1.hotkey], .5), [m2.hotkey]: {uptime: 1, gated: true}}, owners);
+  expect(scores).toEqual(new Map([[m1.hotkey, 500_000]]));
+  expect(scale).toBe(2e6);
+  expect(rosterScoresV2(p, stats([m1.hotkey]), new Map()).scores.size).toBe(0);
+  expect(() => validateV2({...p, members: [{...m1, units: 9}]})).toThrow();
+  expect(() => validateV2({...p, totalUnits: 99})).toThrow();
+});
+
+test('routing: ZDR requests use ZDR positions; open requests use open, then idle ZDR positions', () => {
+  const targets = sizeTargets([], undefined, epoch, ms).map(t => t.model === QWEN ? {...t, primary: 1, reserve: 0} : {...t, primary: 0, reserve: 0});
+  const z = cand({zdr: true, uptime7d: 1}), o = cand();
+  const p = planRosterV2(epoch, targets, [z, o]);
+  const owner = (h: string) => p.members.find(m => m.hotkey === h)?.owner;
+  const free: [string, number][] = [[z.hotkey, 8], [o.hotkey, 8], ['overflow', 8]];
+  expect(rosterPreference(free, p, QWEN, () => 0, owner, true)).toEqual([[z.hotkey, 4]]);
+  expect(rosterPreference(free, p, QWEN, () => 0, owner, false)).toEqual([[o.hotkey, 4]]);
+  expect(rosterPreference(free, p, QWEN, h => h === o.hotkey ? 4 : 0, owner, false)).toEqual([[z.hotkey, 4]]);
+  expect(rosterPreference(free, p, QWEN, () => 4, owner, false)).toEqual([['overflow', 8]]);
+});
+
+test('readiness counts one unit per person (Sumsub identity), not per coldkey', () => {
+  const ck = (c: string) => '5' + c.repeat(47);
+  const checks = ['h1', 'h2', 'h3'].map((h, i) => ({hotkey: h, kind: 'liveness', ok: true, detail: `miner_version=0.2.5;readiness_v1=${ck(['a', 'b', 'c'][i])},1000`}));
+  const st = stats(['h1', 'h2', 'h3']);
+  const byColdkey = readinessShares(checks, st, 'burn');
+  expect(byColdkey.groups).toBe(3);
+  const persons = new Map([[ck('a'), 'sumsub:alice'], [ck('b'), 'sumsub:alice']]);
+  const byPerson = readinessShares(checks, st, 'burn', persons);
+  expect(byPerson.groups).toBe(2);
+  expect(byPerson.shares.get('h1')! + byPerson.shares.get('h2')!).toBeCloseTo(byPerson.shares.get('h3')!);
+});
+
+const sql = testDatabase();
+beforeAll(async () => {
+  await initializeTestDatabase(sql);
+  await sql.unsafe(await Bun.file(new URL('../schema/102-subnet-references.sql', import.meta.url)).text());
+});
+afterAll(() => sql.close());
+
+test('reference re-take: MTP-on PRO 6000 rows are ignored and a fresh MTP-off host seeds a new name', async () => {
+  const env = {KITANI_REFERENCE_RETAKE: `${QWEN}:rtxpro6000,qwen/qwen4-35b-a3b-uncensored:rtxpro6000`, KITANI_REFERENCE_RETAKE_AFTER: '2026-12-09T12:00:00Z'};
+  const retake = referenceRetake(env)!;
+  expect(retake.pairs).toHaveLength(2);
+  expect(() => referenceRetake({...env, KITANI_REFERENCE_RETAKE_AFTER: 'soon'})).toThrow();
+  expect(() => referenceRetake({...env, KITANI_REFERENCE_RETAKE: `${QWEN}:rtxpro6000ref2`})).toThrow();
+  const probe = {id: 'p', messages: [{role: 'user', content: 'x'}], positions: [{token: 'a', top: [{token: 'a', logprob: -.1}]}]};
+  const fp = (hardware?: string) => ({model: QWEN, max_tokens: 1, thresholds: {top1: .9, overlap: .9, distance: .2}, probes: [probe], ...(hardware ? {hardware} : {})}) as any;
+  await sql`DELETE FROM subnet_references`;
+  await sql`INSERT INTO subnet_references(model,hardware,hotkey,fingerprint,created_at) VALUES
+    (${QWEN},'rtxpro6000','old',${JSON.stringify(fp('rtxpro6000'))}::jsonb,'2026-12-03T00:00:00Z'),
+    (${QWEN},'rtx5090','other',${JSON.stringify(fp('rtx5090'))}::jsonb,'2026-12-03T00:00:00Z')`;
+  const refs = new References(sql, retake);
+  const loaded = new Map([[QWEN, fp('primary')]]);
+  await refs.load(loaded);
+  expect(loaded.get(QWEN)!.variants!.map((v: any) => v.hardware)).toEqual(['rtx5090']);
+  // The retired row keeps its name; the re-take is stored under the next free name of the same GPU type.
+  expect(await refs.add(QWEN, 'rtxpro6000', 'new', fp('rtxpro6000'))).toBe('rtxpro6000ref2');
+  const again = new Map([[QWEN, fp('primary')]]);
+  await new References(sql, retake).load(again);
+  expect(again.get(QWEN)!.variants!.map((v: any) => v.hardware).sort()).toEqual(['rtx5090', 'rtxpro6000ref2']);
+  // Pinned hotkeys: only Kitani's own reference host may seed a re-taken type. Other types are unaffected.
+  const pinned = new References(sql, referenceRetake({...env, KITANI_REFERENCE_RETAKE_HOTKEYS: 'kitani-ref'}));
+  expect(await pinned.add('qwen/qwen4-35b-a3b-uncensored', 'rtxpro6000', 'stranger', fp())).toBe(false);
+  expect(await pinned.add('qwen/qwen4-35b-a3b-uncensored', 'rtxpro6000', 'kitani-ref', fp())).toBe('rtxpro6000');
+  expect(await new References(sql).add(QWEN, 'rtx5090', 'x', fp())).toBe(false);
+});
+
+test('model specs match the v1 planning units', () => {
+  expect(MODEL_SPECS.map(s => s.gpuUnits)).toEqual([1, 1, 1, 1, 4]);
+});
+
+test('served jobs record the ZDR flag, customer country and normalized TTFT once migration 108 is installed', async () => {
+  const e = new Epochs(sql, '42'.repeat(32), 132, 360, 'burn');
+  await e.recordServed('ev-old', 'hk', QWEN, {zdr: true, region: 'US', ttftMs: 812.4});
+  e.servedDetail = true;
+  await e.recordServed('ev-1', 'hk', QWEN, {zdr: true, region: 'US', ttftMs: 812.4});
+  await e.recordServed('ev-2', 'hk', QWEN, {zdr: false, region: 'usa', ttftMs: -1});
+  const rows = [...await sql`SELECT job_id,zdr,region,normalized_ttft_ms t FROM subnet_served WHERE job_id LIKE 'ev-%' ORDER BY job_id`];
+  expect(rows).toEqual([{job_id: 'ev-1', zdr: true, region: 'US', t: 812}, {job_id: 'ev-2', zdr: false, region: null, t: null},
+    {job_id: 'ev-old', zdr: null, region: null, t: null}]);
+});

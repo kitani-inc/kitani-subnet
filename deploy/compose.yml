@@ -20,6 +20,15 @@ services:
       KITANI_MINER_VERSION_FROM_EPOCH: ${KITANI_MINER_VERSION_FROM_EPOCH:-}
       KITANI_JOINT_CAPACITY_FROM_EPOCH: ${KITANI_JOINT_CAPACITY_FROM_EPOCH:-}
       KITANI_CAPACITY_ROLLOVER_FROM_EPOCH: ${KITANI_CAPACITY_ROLLOVER_FROM_EPOCH:-}
+      # Fri Dec 11 2026 12:00 PM EST (epoch 415974, 11:48 AM-1:00 PM ET). Set it to an empty string to deploy without v2.
+      KITANI_V2_FROM_EPOCH: ${KITANI_V2_FROM_EPOCH-415974}
+      KITANI_LOAD_TESTS: ${KITANI_LOAD_TESTS:-on}
+      KITANI_LOAD_TEST_CEILINGS: ${KITANI_LOAD_TEST_CEILINGS:-}
+      KITANI_LOAD_TEST_FLOORS: ${KITANI_LOAD_TEST_FLOORS:-}
+      KITANI_V2_P95_TTFT_MS: ${KITANI_V2_P95_TTFT_MS:-6000}
+      KITANI_REFERENCE_RETAKE: ${KITANI_REFERENCE_RETAKE:-}
+      KITANI_REFERENCE_RETAKE_AFTER: ${KITANI_REFERENCE_RETAKE_AFTER:-}
+      KITANI_REFERENCE_RETAKE_HOTKEYS: ${KITANI_REFERENCE_RETAKE_HOTKEYS:-}
       KITANI_REWARDS_TRANSITION_FROM_EPOCH: ${KITANI_REWARDS_TRANSITION_FROM_EPOCH:-}
       KITANI_REWARDS_MODE: ${KITANI_REWARDS_MODE:-off}
       KITANI_REWARDS_FROM_EPOCH: ${KITANI_REWARDS_FROM_EPOCH:-}
@@ -36,7 +45,7 @@ services:
       KITANI_SUBNET_SPOT_RATE: ${SPOT_RATE:-0.03}
       KITANI_SUBNET_REFERENCE_URL: ${REFERENCE_URL:-}
     secrets: [database_url, postgres_ca, kitani_subnet_internal_key, kitani_subnet_epoch_key, kitani_subnet_metrics_token, kitani_subnet_reference_key]
-    volumes: [./secrets/capacity-review:/run/kitani-capacity:ro, capacity_reviews:/var/lib/kitani-capacity, ./fingerprints:/app/fingerprints:ro, ./tokenizers:/app/tokenizers:ro]
+    volumes: [./secrets/free-moderation:/run/kitani-free-moderation:ro, ./secrets/capacity-review:/run/kitani-capacity:ro, capacity_reviews:/var/lib/kitani-capacity, ./fingerprints:/app/fingerprints:ro, ./tokenizers:/app/tokenizers:ro]
     extra_hosts: ["host.docker.internal:host-gateway", "kitani-postgres:host-gateway"]   # Postgres via the kitani-db-tunnel service on docker0
     stop_grace_period: 90s                               # SIGTERM drains in-flight streams (60s) first
     depends_on: [attest, registry]

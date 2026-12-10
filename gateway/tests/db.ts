@@ -12,8 +12,12 @@ export async function initializeTestDatabase(sql: ReturnType<typeof database>) {
   await sql.begin(async tx => {
     const migration=await Bun.file(join(import.meta.dir,'../schema/107-paid-rosters.sql')).text();
     await tx.unsafe(migration.replace(/^BEGIN;\n/,'').replace(/COMMIT;\s*$/,'').replace(/^(?:GRANT|REVOKE).*subnet_paid_rosters.*;$/gm,''));
+    const v2=await Bun.file(join(import.meta.dir,'../schema/108-emissions-v2.sql')).text();
+    await tx.unsafe(v2.replace(/^--.*\n/gm,'').replace(/^BEGIN;\n/m,'').replace(/COMMIT;\s*$/,'').replace(/^(?:GRANT|REVOKE).*kitani_app;$/gm,''));
+    const load=await Bun.file(join(import.meta.dir,'../schema/109-load-tests.sql')).text();
+    await tx.unsafe(load.replace(/^--.*\n/gm,'').replace(/^BEGIN;\n/m,'').replace(/COMMIT;\s*$/,'').replace(/^(?:GRANT|REVOKE).*(?:kitani_app|PUBLIC);$/gm,''));
   });
-  await sql.unsafe('TRUNCATE models, jobs, api_keys, subnet_served, subnet_checks, subnet_epochs, subnet_verifications, subnet_zdr_providers, subnet_zdr_coldkeys, subnet_zdr_legacy_migration, subnet_miner_bans, subnet_customer_wallets, subnet_hardware_hosts, subnet_gpu_claims, subnet_hardware_results, subnet_capacity_identity_policy, provider_identity_bans, provider_sumsub_enrollments, provider_sumsub_identity_claims, subnet_paid_rosters');
+  await sql.unsafe('TRUNCATE models, jobs, api_keys, subnet_served, subnet_checks, subnet_epochs, subnet_verifications, subnet_zdr_providers, subnet_zdr_coldkeys, subnet_zdr_legacy_migration, subnet_miner_bans, subnet_customer_wallets, subnet_hardware_hosts, subnet_gpu_claims, subnet_hardware_results, subnet_capacity_identity_policy, provider_identity_bans, provider_sumsub_enrollments, provider_sumsub_identity_claims, subnet_paid_rosters, subnet_roster_challenges, subnet_capacity_vesting, subnet_verified_persons, subnet_load_tests');
 }
 
 export async function enableZdr(sql: ReturnType<typeof database>, hotkey: string, coldkey: string) {

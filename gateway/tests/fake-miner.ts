@@ -50,6 +50,7 @@ export interface MinerBehaviour {
   padLogprobs?: number;              // send this many logprob entries per real token (inflating the count)
   flood?: number;                    // send this many extra chunks per request
   emptyOnTraffic?: boolean;          // end customer streams with no chunk at all
+  rejectOnTraffic?: number;          // answer customer traffic with this model-server HTTP status (vLLM 400/413/422)
   junkOnTraffic?: boolean;           // malformed tool calls, junk logprob entries and a second choice on customer traffic
   scriptOnTraffic?: (body: any) => object[];   // send exactly these chunk payloads on customer traffic, then done           // return garbage logprobs for greedy logprob requests that are not fingerprint probes
 }
@@ -95,6 +96,7 @@ export async function connectMiner(url: string, models: string[], b: MinerBehavi
         ws.send(JSON.stringify({ type: 'done', id: f.id }));
         return;
       }
+      if (b.rejectOnTraffic && !known) { ws.send(JSON.stringify({ type: 'error', id: f.id, message: `upstream_${b.rejectOnTraffic}` })); return; }
       if (b.emptyOnTraffic && !known) { ws.send(JSON.stringify({ type: 'done', id: f.id })); return; }
       if (b.junkOnTraffic && !known) {
         const tool_calls = [null, 'x', { index: 1e9, function: { name: 'huge', arguments: 'A'.repeat(1000) } }, { index: '__proto__', function: { name: 'proto' } },

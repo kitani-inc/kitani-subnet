@@ -1,4 +1,8 @@
+import {moderateFreeBatch} from './free-moderation';
+import { CLASS_UNITS, DECODE_FLOORS, LOAD, LoadTester, comparableWitness, corroboratePeer, hardwareKey, parseTable, type Referee } from './load-test';
 import { PaidRosters } from './paid-roster';
+import { PaidRostersV2, classKey, personMap } from './roster-v2';
+import { V2 } from './emissions-v2';
 import { startMinerBanRefresh } from './miner-bans';
 import { hardwareConfig, HardwareStore, HardwareVerifier, loadChecker, SshRunner } from './hardware';
 import { loadFairProfiles } from './fair-capacity';
@@ -26,8 +30,8 @@ import { Attestor } from './attestation';
 import { Hub } from './hub';
 import { Epochs } from './scoring';
 import { verifyBurnDestination, versionPolicy } from './version-weights';
-import { loadFingerprints } from './verify';
-import { References } from './references';
+import { loadFingerprints, positionsFromChunks } from './verify';
+import { References, referenceRetake } from './references';
 import { loadTokenizers } from './tokenizer';
 import { serve } from './app';
 import { SpotChecker } from './spot';
@@ -36,6 +40,9 @@ import { Metrics } from './metrics';
 import { sseEvents } from './lib/sse';
 
 const config = loadConfig();
+const moderationFile = Bun.file('/run/kitani-free-moderation/openai-key');
+const moderationKey = await moderationFile.exists() ? (await moderationFile.text()).trim() : '';
+
 // TLS to Postgres: verify against the pinned CA, never skip verification.
 const dbUrl = new URL(config.databaseUrl);
 const verifyFull = dbUrl.searchParams.get('sslmode') === 'verify-full';
@@ -81,6 +88,7 @@ if(identityRedistribute) {
   rewards.identityRedistributeFrom=Number(identityRedistribute);
 }
 let paidRosters:PaidRosters|undefined;
+let rostersV2:PaidRostersV2|undefined;
 if (rewards) {
   if (config.netuid !== 132 || !config.ownerHotkey) throw Error('Capacity rewards require SN132 and its burn hotkey');
   await sql`SELECT 1 FROM subnet_capacity_rounds, subnet_reward_quotes, subnet_reward_accounts, subnet_funding_events LIMIT 0`;
@@ -100,6 +108,30 @@ if (rollover) {
     throw Error('Capacity rollover requires an earning epoch with active capacity and version policies');
   rewards.capacityRolloverFrom = Number(rollover);
 }
+// SN132 v2 emissions (docs/PAID-CAPACITY.md, docs/V2-ACTIVATION.md). Unset keeps the current policy.
+const v2Setting = process.env.KITANI_V2_FROM_EPOCH;
+const loadCeilings = parseTable(process.env.KITANI_LOAD_TEST_CEILINGS, CLASS_UNITS, 'KITANI_LOAD_TEST_CEILINGS');
+const v2Bar = Number(process.env.KITANI_V2_P95_TTFT_MS ?? V2.ttftBarMs);
+if (!(Number.isSafeInteger(v2Bar) && v2Bar >= 500 && v2Bar <= 60_000)) throw Error('KITANI_V2_P95_TTFT_MS must be an integer from 500 to 60000');
+const [servedDetail] = await sql`SELECT count(*)::int n FROM information_schema.columns
+  WHERE table_name='subnet_served' AND column_name IN ('zdr','region','normalized_ttft_ms')`;
+// Record request evidence as soon as migration 108 is installed, so v2 sizing has history before activation.
+epochs.servedDetail = Number(servedDetail?.n) === 3;
+if (v2Setting) {
+  if (!/^[1-9]\d{0,8}$/.test(v2Setting) || !rewards?.transitionFrom || !epochs.versionPolicy ||
+      Number(v2Setting) < Math.max(rewards.transitionFrom, epochs.versionPolicy.from))
+    throw Error('KITANI_V2_FROM_EPOCH needs an earning epoch with active capacity and version policies');
+  if (!epochs.servedDetail) throw Error('Apply gateway/schema/108-emissions-v2.sql before setting KITANI_V2_FROM_EPOCH');
+  await sql`SELECT 1 FROM subnet_paid_rosters, subnet_roster_challenges, subnet_capacity_vesting, subnet_verified_persons LIMIT 0`;
+  rewards.v2From = Number(v2Setting);
+  // v2 is the only paid-roster policy once configured: an earlier v1 start (e.g. 415939, Wed Dec 9) must not
+  // pay positions before the public v2 date. v1 published snapshots stay readable for history.
+  if (rewards.paidFrom !== undefined) {
+    console.warn(JSON.stringify({event:'paid_roster_v1_disabled',v1_from_epoch:rewards.paidFrom,v2_from_epoch:rewards.v2From}));
+    delete rewards.paidFrom;
+  }
+}
+if (rewards) epochs.persons = () => personMap(sql);
 const registryDisabled = process.env.KITANI_SUBNET_REGISTRY === 'off' && !config.production;
 const registry = registryDisabled
   ? async () => true
@@ -115,7 +147,9 @@ const registry = registryDisabled
       } catch { return false; }
     };
 const fingerprints = loadFingerprints(process.env.KITANI_SUBNET_FINGERPRINTS ?? join(import.meta.dir, '../fingerprints'));
-let references: References | null = new References(sql);
+const retake = referenceRetake();
+if (retake) console.info(JSON.stringify({ event: 'reference_retake', pairs: retake.pairs, after: new Date(retake.after).toISOString(), pinned_hotkeys: retake.hotkeys?.size ?? 0 }));
+let references: References | null = new References(sql, retake);
 try { await sql.unsafe(await Bun.file(join(import.meta.dir, '../schema/102-subnet-references.sql')).text()); }
 catch (e: any) { if (e?.errno !== '42501') throw e; }
 try { await references.load(fingerprints); }
@@ -169,8 +203,8 @@ let previousServing: ServingWindow | undefined;
 let servingInProgress=false;
 const hub: Hub = new Hub({
   fairRouting:activePlan,
-  qualificationPick:(model,free)=>paidRosters?.trial(model,free),
-  paidRoster:()=>paidRosters?.active(),
+  qualificationPick:(model,free)=>rostersV2 && epochs.current() >= rostersV2.from ? rostersV2.trial(model,free) : paidRosters?.trial(model,free),
+  paidRoster:()=>rostersV2?.active() ?? paidRosters?.active(),
   gpuWorkPilot: rewards ? new RewardCapacity(window => {
     const slot=Math.floor(window.started/(epochMs/4));
     const previous=previousServing?.observedSlot===slot-1 ? previousServing : undefined;
@@ -234,6 +268,7 @@ const minerUids = registryDisabled ? undefined : async () => {
 // SSH hardware verification (docs/HARDWARE.md). Off unless KITANI_HARDWARE_MODE is shadow or active.
 const hwConfig = hardwareConfig(process.env);
 let hardware: { config: NonNullable<typeof hwConfig>; store: HardwareStore; checker: Awaited<ReturnType<typeof loadChecker>> } | undefined;
+let hardwareTick: (() => Promise<void>) | undefined;
 if (hwConfig) {
   try { await sql.unsafe(await Bun.file(join(import.meta.dir, '../schema/106-hardware.sql')).text()); }
   catch (e: any) {
@@ -255,7 +290,7 @@ if (hwConfig) {
       record: (hotkey, ok, detail) => epochs.recordCheck(hotkey, 'hardware', ok, undefined, detail),
     },
   });
-  const tick = async () => {
+  hardwareTick = async () => {
     if (deps.draining) return;
     try {
       zdrMiners = await zdrPolicy.approvedHotkeys(h => hub.sessionOwner(h)).catch(() => zdrMiners);
@@ -264,7 +299,6 @@ if (hwConfig) {
   };
   // In-flight hotkeys and the concurrency cap are guarded by the verifier; slow checks must not
   // delay a newly registered host when a slot is available.
-  setInterval(() => void tick(), 15_000).unref();
   console.info(JSON.stringify({ event: 'hardware_verification', mode: hwConfig.mode, checker_sha256: hardware.checker.sha256, required_from_epoch: hwConfig.requiredFrom ?? null }));
 }
 if(rewards?.paidFrom) {
@@ -273,10 +307,90 @@ if(rewards?.paidFrom) {
   const refresh=()=>paidRosters!.refresh().catch(e=>console.error('paid_roster_refresh_failed',e.message));
   await refresh();setInterval(()=>void refresh(),30_000).unref();
 }
-const deps = { paidRosters, hardware, minerUids, zdrPolicy, context, hub, epochs, spot, tokenizers, metrics, metricsToken: config.metricsToken, draining: false, trustProxy: config.trustProxy, defaultTier: config.defaultTier,
+if(rewards?.v2From) {
+  // v1 publishes no term from v2 activation on; v2 takes over routing preference, qualification traffic and the views.
+  if(paidRosters)paidRosters.until=rewards.v2From;
+  const live=()=>hub.miners().filter(m=>!m.draining&&m.version&&Bun.semver.satisfies(m.version,'>=0.2.5')).map(m=>({hotkey:m.hotkey,owner:hub.sessionOwner(m.hotkey)??'',models:m.models})).filter(m=>m.owner);
+  rostersV2=new PaidRostersV2(sql,rewards.v2From,epochMs,live,{livenessSeconds:config.livenessSeconds,barMs:v2Bar,ceilings:loadCeilings});
+  rostersV2.quality=(h,m)=>hub.qualificationQuality(h,m);
+  rostersV2.persons=()=>personMap(sql);
+  console.info(JSON.stringify({event:'emissions_v2',from_epoch:rewards.v2From,activation:new Date(rewards.v2From*epochMs).toISOString(),publish_by:rostersV2.publishBy,p95_ttft_bar_ms:v2Bar}));
+}
+// v2 proven concurrency (docs/PAID-CAPACITY.md): gateway-run load tests. They start as soon as migration 109 exists,
+// independent of KITANI_V2_FROM_EPOCH, so every miner has a proven level before the first roster is published.
+const [loadTable] = await sql`SELECT to_regclass('subnet_load_tests') IS NOT NULL AS ok`;
+if (rewards?.v2From && !loadTable?.ok) throw Error('Apply gateway/schema/109-load-tests.sql before setting KITANI_V2_FROM_EPOCH');
+let loadTester: LoadTester | undefined;
+if (loadTable?.ok && process.env.KITANI_LOAD_TESTS !== 'off') {
+  const ceilings = loadCeilings;
+  const floors = parseTable(process.env.KITANI_LOAD_TEST_FLOORS, DECODE_FLOORS, 'KITANI_LOAD_TEST_FLOORS');
+  let persons: ReadonlyMap<string, string> = new Map();
+  const refreshPersons = () => personMap(sql).then(p => { persons = p; }).catch(() => {});
+  await refreshPersons(); setInterval(() => void refreshPersons(), 600_000).unref();
+  // Referee for sampled outputs: the Kitani reference endpoint, else an attested miner, else an unrelated idle peer.
+  const referee: Referee = async (model, body, exclude, observed, candidate) => {
+    const sample = (body.messages as {content: string}[])[0].content.match(/reference ([a-f0-9]+)/)?.[1];
+    if (reference) {
+      console.info(JSON.stringify({event: 'load_test_referee', model, sample, source: 'reference_url'}));
+      return reference(body);
+    }
+    const sessions = hub.loadTestView();
+    const identity = (owner: string) => persons.get(owner) ?? owner;
+    const tested = sessions.filter(m => exclude.has(m.hotkey));
+    if (tested.length !== exclude.size || tested.some(m => !m.owner || !m.ip)) return null;
+    const owners = new Set(tested.map(m => identity(m.owner!)));
+    const ips = new Set(tested.map(m => m.ip));
+    const free = sessions.filter(m => !exclude.has(m.hotkey) && m.owner && m.ip && !owners.has(identity(m.owner)) && !ips.has(m.ip) &&
+      m.models.some(s => s.id === model && s.verified && !s.holding && s.max - s.active >= 2));
+    const pick = free.find(m => hub.teeVerified(m.hotkey)) ?? free[Math.floor(Math.random() * free.length)];
+    const attested = pick && hub.teeVerified(pick.hotkey);
+    console.info(JSON.stringify({event: 'load_test_referee', model, sample, source: pick ?
+      (attested ? 'attested_miner' : 'peer_owner') : 'unavailable', hotkey: pick?.hotkey}));
+    if (!pick) return null;
+    const chunks = await hub.collect(pick.hotkey, body, 12);
+    if (attested) return chunks;
+    return corroboratePeer(chunks, observed, async () => {
+      const alternatives = free.filter(m => identity(m.owner!) !== identity(pick.owner!) && m.ip !== pick.ip);
+      const keys = [candidate, pick.hotkey, ...alternatives.map(m => m.hotkey)];
+      const rows = await sql`SELECT h.hotkey, r.gpus FROM subnet_hardware_hosts h
+        JOIN LATERAL (SELECT ok,checked_at,gpus FROM subnet_hardware_results WHERE hotkey=h.hotkey AND mode='active'
+          ORDER BY checked_at DESC LIMIT 1) r ON r.ok AND r.checked_at>=greatest(h.registered_at,now()-interval '24 hours')
+        WHERE h.hotkey IN (SELECT jsonb_array_elements_text(${JSON.stringify(keys)}::text::jsonb))`;
+      const classes = new Map<string,string|null>(rows.map((r: any) => [r.hotkey, classKey(r.gpus)]));
+      const candidates = alternatives.filter(m => comparableWitness(classes.get(candidate), classes.get(pick.hotkey), classes.get(m.hotkey)));
+      const witness = candidates[Math.floor(Math.random() * candidates.length)];
+      const witnessChunks = witness ? await hub.collect(witness.hotkey, body, 12).catch(() => null) : null;
+      const text = (ps: typeof observed) => ps.slice(0, 12).map(p => p.token.slice(0, 80));
+      console.info(JSON.stringify({event: 'load_test_witness', model, sample, candidate, first: pick.hotkey, hotkey: witness?.hotkey,
+        candidate_class: classes.get(candidate), first_class: classes.get(pick.hotkey), witness_class: witness && classes.get(witness.hotkey),
+        candidate_tokens: text(observed), referee_tokens: text(positionsFromChunks(chunks)),
+        witness_tokens: witnessChunks && text(positionsFromChunks(witnessChunks))}));
+      return witnessChunks;
+    });
+  };
+  const hardware = async (hotkey: string) => {
+    const [r] = await sql`SELECT h.registered_at,x.gpus FROM subnet_hardware_hosts h JOIN LATERAL (SELECT gpus FROM subnet_hardware_results
+      WHERE hotkey=h.hotkey AND mode='active' AND ok AND checked_at>=greatest(h.registered_at,now()-interval '24 hours') ORDER BY checked_at DESC LIMIT 1) x ON true
+      WHERE h.hotkey=${hotkey}`;
+    const gpus = Array.isArray(r?.gpus) ? r.gpus as {uuid: string; class: string | null}[] : [];
+    return gpus.length ? {key: hardwareKey(r.registered_at, gpus.map(g => String(g.uuid))), classes: gpus.map(g => g.class ?? null)} : undefined;
+  };
+  loadTester = new LoadTester(sql, hub, referee, hardware, {ceilings, floors, persons: () => persons});
+  loadTester.barMs = v2Bar;
+  loadTester.start();
+  console.info(JSON.stringify({event:'load_tests',ceilings,floors,max_groups:LOAD.maxGroups,max_streams:LOAD.maxStreams}));
+}
+
+const deps = { moderateFreeBatch: moderationKey ? (input:string[],signal:AbortSignal)=>moderateFreeBatch(input,signal,moderationKey) : undefined, freeEligible:(hotkey:string,model:string)=>loadTester?.freeEligible(hotkey,model), paidRosters, rostersV2, hardware, minerUids, zdrPolicy, context, hub, epochs, spot, tokenizers, metrics, metricsToken: config.metricsToken, draining: false, trustProxy: config.trustProxy, defaultTier: config.defaultTier,
   limits: { handshakes: new RateLimiter(30, 30) }, supportToken:process.env.KITANI_SUPPORT_GATEWAY_TOKEN, internalKey: config.internalKey };
 await startMinerBanRefresh(sql, () => hub.enforceBans());
 const server = serve(deps, config.port);
+// Start periodic work after the gateway can accept miners and all callbacks can read deps.
+if (hardwareTick) setInterval(hardwareTick, 15_000).unref();
+if (rostersV2) {
+  const refresh = () => rostersV2!.refresh().catch(e => console.error('v2_roster_refresh_failed', e.message));
+  setInterval(refresh, 30_000).unref();
+}
 
 // A return to a previous coldkey must require a fresh opt-in after we observe an ownership change.
 let checkingZdrOwnership = false;

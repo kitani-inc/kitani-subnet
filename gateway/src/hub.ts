@@ -1,4 +1,4 @@
-import { rosterPreference, type PaidRoster } from './paid-roster';
+import { rosterPreference, type RoutedMember } from './paid-roster';
 import { isBlockedMiner } from './miner-bans';
 import { PassivePair, type StreamTap } from './passive-pair';
 import { CAPACITY_PILOT_VERSION, type GpuWorkPilot } from './gpu-work-pilot';
@@ -44,7 +44,7 @@ export interface HubOptions {
   /** Accept miners without a TEE ('open' tier). Their traffic is only sent to customers who opt in. */
   openTier?: boolean;
   qualificationPick?: (model:string,healthy:[string,number][])=>string|undefined;
-  paidRoster?: () => PaidRoster | undefined;
+  paidRoster?: () => {members: readonly RoutedMember[]} | undefined;
   fairRouting?: () => {perModel:ReadonlyMap<string,ReadonlyMap<string,number>>} | undefined;
   /** Tests only: allow verifiers on the same IP as the miner they check (everything is localhost). */
   allowSameIpPeers?: boolean;
@@ -55,7 +55,8 @@ export interface HubOptions {
   /** Tests only: the random source for picking among miners. */
   random?: () => number;
   /** Store a reference for a GPU class (first come). Resolves false if one already exists. */
-  seedReference?: (model: string, hardware: string, hotkey: string, fp: Fingerprint) => Promise<boolean>;
+  /** Resolves to the stored name (true: as given), or false when not stored. */
+  seedReference?: (model: string, hardware: string, hotkey: string, fp: Fingerprint) => Promise<boolean | string>;
   now?: () => number;
 }
 
@@ -65,6 +66,8 @@ const LIVENESS_PROMPTS = ['What is the capital of Portugal?', 'Write a haiku abo
 export const PRIVATE: ReadonlySet<Tier> = new Set(['private']);
 export const OPEN: ReadonlySet<Tier> = new Set(['open']);
 export const ALL: ReadonlySet<Tier> = new Set(['private', 'open']);
+export type FreeEligibility = (hotkey: string, model: string) => boolean | undefined;
+type DispatchPriority = { free: FreeEligibility } | "paid";
 interface DispatchTiming { promptTokens: number; first: () => void; draining: () => boolean; firstTokens?: (chunk: unknown) => number; delivered?: () => number; passiveTokens?: () => number | null }
 interface Stream {
   generated?: (chunk: unknown) => void;
@@ -86,13 +89,19 @@ interface Session {
   observers?: Set<{meter: PassivePair; active: () => number; stop: (reason:string)=>void; signal: AbortSignal}>;
   nextStreamHold?: number;
   hello?: Hello; attestedAt?: number; verdict?: Verdict; servingSince?: number;
-  models: Map<string, { max: number; active: number; verified: boolean; holding?: boolean; starts?: number; customerStarts?: number }>;
+  models: Map<string, { max: number; active: number; verified: boolean; freeWork?: Set<() => void>; holding?: boolean; starts?: number; customerStarts?: number }>;
 }
 
 /**
  * Miner sessions. A miner dials in, answers a challenge with an sr25519-signed hello, proves
  * its TEE, then passes a token-spread test for each model before it gets any customer traffic.
  */
+/** The model server's HTTP status when a miner rejected a request as malformed (400, 413 or 422), else undefined. */
+export function clientRejection(error: unknown): string | undefined {
+  const m = /^miner_error:upstream_(400|413|422)$/.exec(error instanceof Error ? error.message : String(error ?? ''));
+  return m?.[1];
+}
+
 export class Hub {
   private challenges = new Challenges();
   private sessions = new Map<Socket, Session>();
@@ -252,7 +261,10 @@ export class Hub {
       const name = gpu.slice(0, 40);
       const ref: Fingerprint = { model, max_tokens: fp.max_tokens, thresholds: seededThresholds(fp.thresholds), hardware: name,
         probes: fp.probes.map(p => ({ id: p.id, messages: p.messages, positions: observed.get(p.id)!.slice(0, fp.max_tokens) })) };
-      if (!awaitingFirstHost(fp) || !(await this.o.seedReference(model, name, s.hello!.hotkey, ref))) return score;
+      if (!awaitingFirstHost(fp)) return score;
+      const stored = await this.o.seedReference(model, name, s.hello!.hotkey, ref);
+      if (!stored) return score;
+      if (typeof stored === 'string') ref.hardware = stored;
       adoptPrimary(fp, ref);
       console.log(`first-host reference model=${model} hardware=${name} hotkey=${s.hello!.hotkey}`);
       return { ...scoreAny(fp, observed), observed };
@@ -269,7 +281,9 @@ export class Hub {
     const name = have ? `${gpu.slice(0, 35)}ref${have + 1}` : gpu;
     const ref: Fingerprint = { model, max_tokens: fp.max_tokens, thresholds: seededThresholds(fp.thresholds), hardware: name,
       probes: fp.probes.map(p => ({ id: p.id, messages: p.messages, positions: observed.get(p.id)! })) };
-    if (!(await this.o.seedReference(model, name, s.hello!.hotkey, ref))) return score;
+    const stored = await this.o.seedReference(model, name, s.hello!.hotkey, ref);
+    if (!stored) return score;
+    if (typeof stored === 'string') ref.hardware = stored;
     (fp.variants ??= []).push(ref);
     console.log(`reference seeded model=${model} hardware=${name} hotkey=${s.hello!.hotkey}`);
     return { ...scoreAny(fp, observed), observed };
@@ -425,14 +439,21 @@ export class Hub {
     return v && this.now() - v.at < TTFT_TTL_MS ? v.ms : undefined;
   }
 
-  pick(model: string, tiers: ReadonlySet<Tier> = PRIVATE, exclude?: ReadonlySet<string>, allowed?: ReadonlySet<string>, key?: string, fastest = false, onEligible?: (hotkey:string)=>void): string | null {
+  pick(model: string, tiers: ReadonlySet<Tier> = PRIVATE, exclude?: ReadonlySet<string>, allowed?: ReadonlySet<string>, key?: string, fastest = false, onEligible?: (hotkey:string)=>void, priority?: DispatchPriority): string | null {
     const costs = new Map<string,number>();
     const healthy: [string, number][] = [], degraded: [string, number][] = [];
     let audit: AbortController | undefined;
+    const interruptible: string[] = [];
     for (const s of this.byHotkey.values()) {
       const m = s.models.get(model);
       if (s.state !== 'serving' || s.draining || !m?.verified || m.holding || !tiers.has(s.tier) || exclude?.has(s.hello!.hotkey) || (allowed && !allowed.has(s.hello!.hotkey))) continue;
       if (isBlockedMiner(s.hello!.hotkey, s.owner)) continue;
+      if (priority && priority !== 'paid') {
+        const tested = priority.free(s.hello!.hotkey, model);
+        if (s.essayAudit || tested === false || (tested === undefined && m.max-m.active < Math.ceil(m.max/2))) continue;
+      } else if (priority === 'paid' && m.max === m.active && m.freeWork?.size && !s.essayAudit) {
+        interruptible.push(s.hello!.hotkey);
+      }
       if (m.max > m.active) {
         if (s.essayAudit?.pauseRouting) { audit = s.essayAudit.controller; continue; }
         const quality = this.routeHealth.summary(s.hello!.hotkey + '|' + model);
@@ -449,11 +470,12 @@ export class Hub {
       }
     }
     const free = rosterPreference(healthy.length ? healthy : degraded,this.o.paidRoster?.(),model,
-      h=>[...(this.byHotkey.get(h)?.models.values()??[])].reduce((n,m)=>n+m.active,0),h=>this.sessionOwner(h));
-    if (!free.length && audit) {
+      h=>[...(this.byHotkey.get(h)?.models.values()??[])].reduce((n,m)=>n+m.active,0),h=>this.sessionOwner(h),!!allowed);
+    if (!free.length && interruptible.length) return interruptible[0]!;
+    if (!free.length && audit && (!priority || priority === 'paid')) {
       // The two reserved sessions may include the last free route for this customer's tier or ZDR policy.
       audit.abort('customer_needs_route');
-      return this.pick(model, tiers, exclude, allowed, key, fastest, onEligible);
+      return this.pick(model, tiers, exclude, allowed, key, fastest, onEligible, priority);
     }
     for (const [hotkey] of free) onEligible?.(hotkey);
     if (key) {
@@ -739,11 +761,14 @@ export class Hub {
     return chunks;
   }
 
+  /** A request-shaped rejection that no other miner confirmed: count it as an ordinary dispatch failure. */
+  dispatchFault(hotkey: string, model: string) { this.routeHealth.record(hotkey + '|' + model, false, true); }
+
   /** Customer traffic: stream chunks from a specific miner. Throws if it fails before the first chunk. */
-  serve(hotkey: string, body: Frame, signal?: AbortSignal, timing?: DispatchTiming) {
+  serve(hotkey: string, body: Frame, signal?: AbortSignal, timing?: DispatchTiming, priority?: DispatchPriority) {
     const s = this.byHotkey.get(hotkey);
     if (!s || s.state !== 'serving' || !s.models.get(body.model)?.verified) throw new Error('miner_unavailable');
-    return this.run(s, body, signal, timing);
+    return this.run(s, body, signal, timing, false, priority);
   }
 
   serveCapacityProbe(hotkey: string, body: Frame, signal: AbortSignal, essayAudit?: AbortSignal) {
@@ -758,16 +783,37 @@ export class Hub {
     return this.run(session, body, signal, undefined, true);
   }
 
-  private async *run(s: Session, body: Frame, signal?: AbortSignal, timing?: DispatchTiming, capacityProbe = false): AsyncGenerator<unknown> {
+  /** v2 load test (load-test.ts): a synthetic request on a held miner. Any tier, every advertised slot, never marked as a probe
+   *  to the miner, and never counted as ordinary or customer work. */
+  serveLoadTest(hotkey: string, body: Frame, signal: AbortSignal) {
+    const session = this.byHotkey.get(hotkey);
+    if (session?.state !== 'serving' || session.draining || !session.models.get(body.model)?.verified || signal.aborted) throw new Error('miner_unavailable');
+    return this.run(session, body, signal, undefined, 'load');
+  }
+
+  /** Serving miners for the load-test scheduler: address, coldkey, slots, and whether other gateway work is using them. */
+  loadTestView() {
+    return [...this.byHotkey.values()].filter(s => s.state === 'serving' && !s.draining && s.hello).map(s => ({
+      hotkey: s.hello!.hotkey, ip: s.ip, owner: s.owner, busy: !!s.essayAudit,
+      models: [...s.models].map(([id, m]) => ({id, max: m.max, active: m.active, holding: !!m.holding, verified: m.verified}))}));
+  }
+
+  private async *run(s: Session, body: Frame, signal?: AbortSignal, timing?: DispatchTiming, capacityProbe: boolean | 'load' = false, priority?: DispatchPriority): AsyncGenerator<unknown> {
     if (signal?.aborted) throw new Error('cancelled');
     if (s.draining) throw new Error('miner_draining');
     const slot = s.models.get(body.model);
     if (!slot) throw new Error('model_not_offered');
-    if (slot.active >= slot.max - (capacityProbe ? 1 : 0)) throw new Error('miner_busy');
+    const free = priority && priority !== 'paid' ? priority.free : undefined;
+    if (free) {
+      const eligible = free(s.hello!.hotkey, body.model);
+      if (s.essayAudit || slot.holding || eligible === false || (eligible === undefined && slot.max-slot.active < Math.ceil(slot.max/2))) throw new Error('free_capacity_unavailable');
+    }
+    if (priority === 'paid' && slot.active === slot.max) slot.freeWork?.values().next().value?.();
+    if (slot.active >= slot.max - (capacityProbe === true ? 1 : 0)) throw new Error('miner_busy');
     // A customer already selected before the hold, or a scheduled integrity check, gets priority.
-    if (!capacityProbe) s.essayAudit?.controller.abort('ordinary_work_started');
+    if (!free && !capacityProbe) s.essayAudit?.controller.abort('ordinary_work_started');
     let taps: {tap:StreamTap; signal:AbortSignal}[] | undefined;
-    if (s.observers) for (const watch of s.observers) {
+    if (!free && s.observers) for (const watch of s.observers) {
       if (s.essayAudit && s.essayAudit.controller.signal!==watch.signal) { watch.meter.release(); continue; }
       const tap=watch.meter.start(s.hello!.hotkey,body.model,timing?.passiveTokens,watch.active());
       if (tap) (taps ??= []).push({tap,signal:watch.signal});
@@ -780,9 +826,17 @@ export class Hub {
     const deadline = setTimeout(() => { if (!st.done) { st.done = true; st.error = 'stream_deadline'; cancel(); st.wake?.(); } }, STREAM_DEADLINE_MS);
     this.streams.set(id, st); slot.active++; slot.starts = (slot.starts ?? 0) + 1;
     if (!capacityProbe) s.ordinaryStarts = (s.ordinaryStarts ?? 0) + 1;
-    if (timing) slot.customerStarts = (slot.customerStarts ?? 0) + 1;
+    if (!free && timing) slot.customerStarts = (slot.customerStarts ?? 0) + 1;
     const cancel = () => { try { s.socket.send(JSON.stringify({ type: 'cancel', id })); } catch {} };
     const onAbort = () => { cancel(); st.done = true; st.error ??= 'cancelled'; st.wake?.(); };
+    // Free work is interruptible. Deliver cancel before the new paid serve frame on the same socket.
+    let released = false;
+    const preempt = () => {
+      if (released) return;
+      released = true; slot.active--; slot.freeWork?.delete(preempt);
+      st.chunks.length = 0; st.sizes.length = 0; st.error = 'free_preempted'; onAbort();
+    };
+    if (free) (slot.freeWork ??= new Set()).add(preempt);
     signal?.addEventListener('abort', onAbort, { once: true });
     const timeout = this.o.requestTimeoutMs ?? 120_000;
     const sent = performance.now();
@@ -791,14 +845,14 @@ export class Hub {
       lastAt = performance.now();
       if (firstAt) return;
       firstAt = lastAt;
-      this.recordTtft(st.hotkey, body.model, firstAt - sent, timing.promptTokens);
+      if (!free) this.recordTtft(st.hotkey, body.model, firstAt - sent, timing.promptTokens);
       timing.first();
       firstTokens = timing.firstTokens?.(chunk) ?? 0;
       if (!timing.delivered) st.generated = undefined;
     };
     let dispatched = false;
     try {
-      const mark = capacityProbe && s.hello?.serving_probe_v1 ? {capacity_probe:true} : {};
+      const mark = capacityProbe === true && s.hello?.serving_probe_v1 ? {capacity_probe:true} : {};
       s.socket.send(JSON.stringify({ type: 'serve', id, body, ...mark }));
       dispatched = true;
       while (true) {
@@ -818,17 +872,21 @@ export class Hub {
       }
     } finally {
       if (taps) for (const t of taps) if (!t.signal.aborted) t.tap.end(finished && !st.error && !signal?.aborted);
-      if (timing && dispatched && st.done && !signal?.aborted && !timing.draining()) {
+      if (!free && timing && dispatched && st.done && !signal?.aborted && !timing.draining()) {
         const timeout = st.error === 'miner_timeout' || st.error === 'stream_deadline';
         const error = st.error === 'miner_disconnected' || st.error?.startsWith('miner_error:') || st.error === 'bad_chunk' || st.error === 'stream_limit';
+        // A request-shaped rejection (400/413/422) may be the customer's fault. The caller decides, and records a miner
+        // fault through dispatchFault() unless another miner returns the same status for the same request.
+        if (clientRejection(st.error) && !finished) { /* judged by the caller */ } else {
         const tps = finished && firstAt && lastAt > firstAt && timing.delivered ? decodeRate(timing.delivered() - firstTokens, lastAt-firstAt) : undefined;
         const normalized = (firstAt-sent) / (1 + Math.max(0,timing.promptTokens-1000)/4000);
         this.routeHealth.record(st.hotkey + '|' + body.model, timeout, !!error, tps, normalized);
+        }
       }
       signal?.removeEventListener('abort', onAbort);
       clearTimeout(st.idle); clearTimeout(deadline);
       if (!st.done) cancel();  // consumer stopped early
-      this.streams.delete(id); slot.active--; this.reportDrain(s);
+      this.streams.delete(id); slot.freeWork?.delete(preempt); if (!released) slot.active--; this.reportDrain(s);
     }
   }
 

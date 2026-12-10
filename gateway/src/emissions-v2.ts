@@ -1,0 +1,445 @@
+/**
+ * SN132 v2 miner emissions (docs/PAID-CAPACITY.md). Pure functions only: sizing, ranking,
+ * incumbency, vesting and the per-epoch allocation. The database wrappers live in roster-v2.ts
+ * and miner-rewards.ts. All money is integer microdollars until the final weight conversion.
+ */
+import type { VersionCounts } from './version-weights';
+
+export const V2_POLICY = 'demand-roster-v2';
+export type Tier = 'zdr' | 'open';
+export const TIERS: readonly Tier[] = ['zdr', 'open'];
+
+/** Reference concurrency per position and GPU units per position. The pay unit is the model's GPU need. */
+export const MODEL_SPECS = [
+  {model: 'qwen/qwen4-35b-a3b', slots: 4, gpuUnits: 1},
+  {model: 'qwen/qwen4-35b-a3b-uncensored', slots: 4, gpuUnits: 1},
+  {model: 'qwen/qwen4-35b-a3b-abliterated', slots: 4, gpuUnits: 1},
+  {model: 'qwen/qwen3.8-27b-uncensored', slots: 4, gpuUnits: 1},
+  {model: 'z-ai/glm-5.3-flash-uncensored', slots: 8, gpuUnits: 4},
+] as const;
+
+export const V2 = {
+  capacityPercent: 75n,
+  cashMultiplierTenths: 7n,
+  /** Capacity >= 1.25 x demand, i.e. 7-day peak <= 80% of roster capacity. */
+  headroom: 1.25,
+  shrinkNoticeMs: 7 * 86_400_000,
+  vestMs: 72 * 3_600_000,
+  challengeMs: 24 * 3_600_000,
+  /** An epoch with liveness uptime below this, a failed integrity gate, or no liveness at all is an outage. */
+  outageUptime: 0.85,
+  /** p95 normalized TTFT pass/fail bar, US customers. KITANI_V2_P95_TTFT_MS overrides. */
+  ttftBarMs: 6_000,
+  minTimedSamples: 20,
+  minRequests: 100,
+} as const;
+
+export const epochsFor = (ms: number, epochMs: number) => Math.ceil(ms / epochMs);
+/** The gateway epoch (wall clock, `epochBlocks` x 12 s) in effect at an instant. */
+export const epochAt = (at: string | number, epochBlocks: number) => {
+  const ms = typeof at === 'number' ? at : Date.parse(at);
+  if (!Number.isFinite(ms)) throw Error('invalid_time');
+  return Math.floor(ms / (epochBlocks * 12_000));
+};
+
+// ---------- Demand and sizing ----------
+
+export type Demand = {model: string; tier: Tier; p99: number; peak: number};
+export type Shrink = {primary: number; reserve: number; noticedEpoch: number; effectiveEpoch: number};
+export type TierTarget = {model: string; tier: Tier; primary: number; reserve: number; slots: number; gpuUnits: number; p99: number; peak: number; shrink?: Shrink};
+
+/** Time-weighted p99 and peak concurrent requests over [from, to). */
+export function concurrencyStats(intervals: readonly (readonly [number, number])[], from: number, to: number) {
+  if (!(to > from)) return {p99: 0, peak: 0};
+  const events: [number, number][] = [];
+  for (const [s, e] of intervals) {
+    const a = Math.max(s, from), b = Math.min(e, to);
+    if (Number.isFinite(a) && Number.isFinite(b) && b > a) events.push([a, 1], [b, -1]);
+  }
+  // Ends sort before starts at the same instant: back-to-back requests are not concurrent.
+  events.sort((x, y) => x[0] - y[0] || x[1] - y[1]);
+  const time = new Map<number, number>();
+  let level = 0, at = from, peak = 0;
+  for (const [t, d] of events) {
+    if (t > at) time.set(level, (time.get(level) ?? 0) + t - at);
+    at = t; level += d; peak = Math.max(peak, level);
+  }
+  if (to > at) time.set(level, (time.get(level) ?? 0) + to - at);
+  let covered = 0;
+  for (const l of [...time.keys()].sort((a, b) => a - b)) {
+    covered += time.get(l)!;
+    if (covered >= 0.99 * (to - from)) return {p99: l, peak};
+  }
+  return {p99: peak, peak};
+}
+
+/** Primary covers 1.25 x p99; primary + reserve covers 1.25 x peak. At least one of each per model and tier. */
+export function requiredPositions(slots: number, p99: number, peak: number) {
+  const primary = Math.max(1, Math.ceil(V2.headroom * p99 / slots - 1e-9));
+  const total = Math.max(primary + 1, Math.ceil(V2.headroom * peak / slots - 1e-9));
+  return {primary, reserve: total - primary};
+}
+
+/**
+ * Next term's positions. Growth (7-day peak above 80% of roster capacity, or p99 above 80% of
+ * primary capacity) applies at the next term. A shrink is announced in the published plan and
+ * takes effect only for terms starting at least seven days after the announcement.
+ */
+export function sizeTargets(demand: readonly Demand[], previous: readonly TierTarget[] | undefined, epoch: number, epochMs: number): TierTarget[] {
+  const notice = epochsFor(V2.shrinkNoticeMs, epochMs);
+  return TIERS.flatMap(tier => MODEL_SPECS.map(spec => {
+    const d = demand.find(x => x.model === spec.model && x.tier === tier) ?? {p99: 0, peak: 0};
+    const want = requiredPositions(spec.slots, d.p99, d.peak);
+    const base = {model: spec.model, tier, slots: spec.slots, gpuUnits: spec.gpuUnits, p99: d.p99, peak: d.peak};
+    const p = previous?.find(x => x.model === spec.model && x.tier === tier);
+    if (!p) return {...base, ...want};
+    const due = !!p.shrink && p.shrink.effectiveEpoch <= epoch;
+    const next = {primary: 0, reserve: 0};
+    for (const f of ['primary', 'reserve'] as const)
+      next[f] = want[f] >= p[f] ? want[f] : due ? Math.max(want[f], p.shrink![f]) : p[f];
+    let shrink: Shrink | undefined;
+    if (want.primary < next.primary || want.reserve < next.reserve) {
+      const keep = p.shrink && !due;
+      shrink = keep
+        ? {primary: Math.max(p.shrink!.primary, want.primary), reserve: Math.max(p.shrink!.reserve, want.reserve), noticedEpoch: p.shrink!.noticedEpoch, effectiveEpoch: p.shrink!.effectiveEpoch}
+        : {primary: want.primary, reserve: want.reserve, noticedEpoch: epoch, effectiveEpoch: epoch + notice};
+      shrink.primary = Math.min(shrink.primary, next.primary);
+      shrink.reserve = Math.min(shrink.reserve, next.reserve);
+    }
+    return {...base, ...next, ...(shrink ? {shrink} : {})};
+  }));
+}
+
+export const targetUnits = (targets: readonly TierTarget[]) => targets.reduce((n, t) => n + (t.primary + t.reserve) * t.gpuUnits, 0);
+
+// ---------- Candidates, ranking and incumbency ----------
+
+export type V2Candidate = {
+  hotkey: string; owner: string; model: string; gpus: string[];
+  /** One Sumsub identity. Defaults to the coldkey when no identity link is known. */
+  person?: string;
+  /** Current production Sumsub verification and a signed operator agreement. */
+  zdr: boolean;
+  /** Peak customer concurrency over 7 days (display, and confirmation of an older load test). */
+  observedSlots: number; requests: number; success: number; p95Seconds: number;
+  /** Highest concurrency the gateway's own load test proved on the current hardware, and the GPU-class unit ceiling. */
+  provenSlots: number; ceilingUnits: number; loadTestedAt?: string | null; loadTestReason?: string | null;
+  /** Start of the counted evidence window, and whether it reaches back before a same-class re-registration. */
+  evidenceSince?: string; evidenceCarried?: boolean;
+  serviceMs?: number | null; unhealthy?: boolean;
+  uptime7d: number; sshPassRate: number; gpuWorkRate: number;
+  ttftP95Ms: number | null; ttftMedianMs: number | null; latencyBasis: 'us' | 'all' | 'none';
+  /** Display only (miner pages): Sumsub state, agreement, and whole days since the first passing active SSH check. */
+  kyc?: 'verified' | 'pending' | 'none'; agreement?: boolean; sshHistoryDays?: number;
+};
+
+export function qualification(c: V2Candidate, barMs: number = V2.ttftBarMs): string | undefined {
+  if (!c.hotkey || !c.owner || !c.gpus.length || new Set(c.gpus).size !== c.gpus.length) return 'Register distinct verified GPUs.';
+  if (c.unhealthy) return 'Recent dispatch failures above 1%.';
+  if (!(c.requests >= V2.minRequests)) return `Accumulating eligible requests (${c.requests}/${V2.minRequests}).`;
+  if (!(Number.isFinite(c.success) && c.success >= .99 && c.success <= 1)) return 'Completion below 99%.';
+  if (!(Number.isFinite(c.p95Seconds) && c.p95Seconds > 0 && c.p95Seconds <= 180)) return 'p95 completion time above 180 s.';
+  if (!(Number.isSafeInteger(c.provenSlots) && c.provenSlots >= 1)) return 'Awaiting a passing gateway load test.';
+  if (!(unitsOf(c) > 0)) return 'No unit ceiling for the verified GPU class.';
+  if (c.ttftP95Ms === null) return `Awaiting ${V2.minTimedSamples} timed responses for the latency bar.`;
+  if (!(c.ttftP95Ms <= barMs)) return `p95 normalized TTFT ${Math.round(c.ttftP95Ms)} ms is above the ${barMs} ms bar.`;
+  return undefined;
+}
+
+const bucket = (x: number, scale: number) => Number.isFinite(x) ? Math.floor(Math.max(0, Math.min(1, x)) * scale + 1e-9) : 0;
+/** 7-day uptime (0.1% steps), then SSH pass history (1%), then verified GPU-work rate (1%). Higher is better. */
+export const rankKey = (c: V2Candidate) => [bucket(c.uptime7d, 1000), bucket(c.sshPassRate, 100), bucket(c.gpuWorkRate, 100)];
+/** Strictly better on the ranking criteria. Tiebreaks never count as beating an incumbent. */
+export function beats(a: V2Candidate, b: V2Candidate) {
+  const x = rankKey(a), y = rankKey(b);
+  for (let i = 0; i < x.length; i++) if (x[i] !== y[i]) return x[i] > y[i];
+  return false;
+}
+/** Negative when `a` ranks ahead. Ties lean toward operator diversity, then the v1 tiebreaks. */
+export function compareCandidates(a: V2Candidate, b: V2Candidate, _slots?: number, held: ReadonlyMap<string, number> = new Map()) {
+  const x = rankKey(a), y = rankKey(b);
+  for (let i = 0; i < x.length; i++) if (x[i] !== y[i]) return y[i] - x[i];
+  const pa = held.get(personOf(a)) ?? 0, pb = held.get(personOf(b)) ?? 0;
+  return pa - pb || unitsOf(b) - unitsOf(a) ||
+    (a.serviceMs ?? Infinity) - (b.serviceMs ?? Infinity) || (a.hotkey < b.hotkey ? -1 : a.hotkey > b.hotkey ? 1 : 0);
+}
+export const personOf = (c: {person?: string; owner: string}) => c.person || c.owner;
+const step8 = (x: number) => Math.floor(x * 8 + 1e-9) / 8;
+/** Credited units for proven concurrency: gpuUnits x proven / reference concurrency, at most the GPU-class ceiling, in 1/8 steps. */
+export function unitsFor(model: string, provenSlots: number, ceilingUnits: number) {
+  const spec = MODEL_SPECS.find(s => s.model === model);
+  if (!spec || !(provenSlots > 0) || !(ceilingUnits > 0)) return 0;
+  return step8(Math.min(ceilingUnits, spec.gpuUnits * provenSlots / spec.slots));
+}
+export const unitsOf = (c: V2Candidate) => unitsFor(c.model, c.provenSlots, c.ceilingUnits);
+/** One member may hold all of a group's units except one reference position, so every group keeps a second holder. */
+/** Credited concurrency for `units` of a group (rounded down to whole streams, at least 1). */
+export const slotsFor = (t: {slots: number; gpuUnits: number}, units: number) => Math.max(1, Math.floor(units * t.slots / t.gpuUnits + 1e-9));
+export const memberCap = (t: TierTarget) => Math.max(t.gpuUnits, (t.primary + t.reserve - 1) * t.gpuUnits);
+export const groupKey = (model: string, tier: Tier) => `${model}|${tier}`;
+const eligibleFor = (c: V2Candidate, tier: Tier) => tier === 'open' || c.zdr;
+
+/** `slots` is the credited concurrency (units x reference concurrency / gpuUnits); `proven` and `ceiling` are the load-test evidence it came from. */
+export type V2Member = {hotkey: string; owner: string; person: string; model: string; tier: Tier; role: 'primary' | 'reserve'; rank: number; slots: number; units: number;
+  proven: number; ceiling: number; gpus: string[]; incumbent: boolean};
+export type V2Roster = {policy: typeof V2_POLICY; epoch: number; preparedAt: string; targets: TierTarget[]; totalUnits: number; filledUnits: number; members: V2Member[]};
+
+/**
+ * Plan one term. Valid incumbents keep their positions; vacancies (new positions, departures,
+ * failed qualification) go to the best-ranked valid candidates. A challenger replaces the
+ * weakest incumbent only if `ready` says it has beaten it continuously for 24 hours.
+ * One hotkey and one GPU hold at most one position. No per-operator cap.
+ */
+export function planRosterV2(epoch: number, targets: readonly TierTarget[], candidates: readonly V2Candidate[],
+  opts: {previous?: V2Roster; ready?: ReadonlySet<string>; barMs?: number; now?: number} = {}): V2Roster {
+  if (!Number.isSafeInteger(epoch) || epoch <= 0) throw Error('invalid_roster_epoch');
+  const valid = candidates.filter(c => !qualification(c, opts.barMs));
+  const usedKeys = new Set<string>(), usedGpus = new Set<string>(), members: V2Member[] = [];
+  const free = (c: V2Candidate) => !usedKeys.has(c.hotkey) && !c.gpus.some(g => usedGpus.has(g));
+  // ZDR first (it needs verified operators), then the scarcest model.
+  const order = [...targets].sort((a, b) => (a.tier === b.tier ? 0 : a.tier === 'zdr' ? -1 : 1) ||
+    valid.filter(c => c.model === a.model && eligibleFor(c, a.tier)).length - valid.filter(c => c.model === b.model && eligibleFor(c, b.tier)).length ||
+    a.model.localeCompare(b.model));
+  for (const t of order) {
+    const targetU = (t.primary + t.reserve) * t.gpuUnits, primaryU = t.primary * t.gpuUnits, cap = memberCap(t);
+    const pool = valid.filter(c => c.model === t.model && eligibleFor(c, t.tier) && free(c));
+    const was = new Set(opts.previous?.members.filter(m => m.model === t.model && m.tier === t.tier).map(m => m.hotkey));
+    const held = new Map<string, number>();
+    const take = (c: V2Candidate) => held.set(personOf(c), (held.get(personOf(c)) ?? 0) + 1);
+    const byRank = (list: V2Candidate[]) => list.sort((a, b) => compareCandidates(a, b, t.slots));
+    // Units each chosen member is credited, in rank order: proven units, at most the member cap and what the group still needs.
+    const fill = (list: V2Candidate[]) => {
+      let cum = 0;
+      return byRank(list).map(c => { const u = Math.min(unitsOf(c), cap, Math.max(0, targetU - cum)); const at = cum; cum += u; return {c, u, at}; });
+    };
+    const filled = (list: V2Candidate[]) => fill(list).reduce((n, x) => n + x.u, 0);
+    const chosen: V2Candidate[] = [];
+    for (const c of byRank(pool.filter(c => was.has(c.hotkey)))) {
+      if (filled(chosen) >= targetU) break;
+      chosen.push(c); take(c);
+    }
+    for (const challenger of byRank(pool.filter(c => !was.has(c.hotkey) && opts.ready?.has(groupKey(t.model, t.tier) + '|' + c.hotkey)))) {
+      if (filled(chosen) < targetU) break; // vacancies are filled below in rank order
+      const weakest = byRank(chosen)[chosen.length - 1];
+      if (!beats(challenger, weakest)) continue;
+      chosen[chosen.indexOf(weakest)] = challenger;
+      held.set(personOf(weakest), held.get(personOf(weakest))! - 1); take(challenger);
+    }
+    while (filled(chosen) < targetU) {
+      const next = pool.filter(c => !chosen.includes(c)).sort((a, b) => compareCandidates(a, b, t.slots, held))[0];
+      if (!next) break;
+      chosen.push(next); take(next);
+    }
+    let rank = 0;
+    for (const {c, u, at} of fill(chosen)) {
+      if (!(u > 0)) continue;
+      members.push({hotkey: c.hotkey, owner: c.owner, person: personOf(c), model: t.model, tier: t.tier, role: at < primaryU ? 'primary' : 'reserve',
+        rank: ++rank, slots: slotsFor(t, u), units: u, proven: c.provenSlots, ceiling: c.ceilingUnits, gpus: c.gpus, incumbent: was.has(c.hotkey)});
+      usedKeys.add(c.hotkey); c.gpus.forEach(g => usedGpus.add(g));
+    }
+  }
+  return {policy: V2_POLICY, epoch, preparedAt: new Date(opts.now ?? Date.now()).toISOString(), targets: [...targets],
+    totalUnits: targetUnits(targets), filledUnits: members.reduce((n, m) => n + m.units, 0), members};
+}
+
+/** Challengers currently strictly ahead of the weakest valid incumbent of their model and tier. */
+export function beatingNow(previous: V2Roster | undefined, candidates: readonly V2Candidate[], barMs?: number) {
+  const out = new Set<string>();
+  if (!previous) return out;
+  const valid = candidates.filter(c => !qualification(c, barMs));
+  for (const t of previous.targets) {
+    const was = new Set(previous.members.filter(m => m.model === t.model && m.tier === t.tier).map(m => m.hotkey));
+    const incumbents = valid.filter(c => c.model === t.model && was.has(c.hotkey)).sort((a, b) => compareCandidates(a, b, t.slots));
+    if (incumbents.reduce((n, c) => n + Math.min(unitsOf(c), memberCap(t)), 0) < (t.primary + t.reserve) * t.gpuUnits) continue; // a vacancy needs no challenge
+    const weakest = incumbents[incumbents.length - 1];
+    const assigned = new Set(previous.members.map(m => m.hotkey));
+    for (const c of valid) if (c.model === t.model && eligibleFor(c, t.tier) && !assigned.has(c.hotkey) && beats(c, weakest)) out.add(groupKey(t.model, t.tier) + '|' + c.hotkey);
+  }
+  return out;
+}
+
+/** Keeps the first time each challenge was seen while it continues; drops any that lapsed. */
+export function updateChallenges(previous: ReadonlyMap<string, number>, beating: ReadonlySet<string>, now: number) {
+  return new Map([...beating].map(k => [k, previous.get(k) ?? now] as [string, number]));
+}
+export const readyChallenges = (since: ReadonlyMap<string, number>, now: number) =>
+  new Set([...since].filter(([, at]) => now - at >= V2.challengeMs).map(([k]) => k));
+
+export function validateV2(plan: V2Roster) {
+  if (plan.policy !== V2_POLICY || !Number.isSafeInteger(plan.epoch) || plan.epoch <= 0 || !Array.isArray(plan.targets)) throw Error('invalid_paid_roster');
+  if (plan.totalUnits !== targetUnits(plan.targets)) throw Error('invalid_paid_roster');
+  const keys = new Set<string>(), gpus = new Set<string>();
+  let filled = 0;
+  for (const m of plan.members) {
+    const t = plan.targets.find(t => t.model === m.model && t.tier === m.tier);
+    if (!t || !m.hotkey || !m.owner || !['primary', 'reserve'].includes(m.role) || !m.gpus.length || new Set(m.gpus).size !== m.gpus.length ||
+      keys.has(m.hotkey) || m.gpus.some(g => !g || gpus.has(g)) || !(m.units > 0) || m.units !== step8(m.units) ||
+      m.units > Math.min(unitsFor(m.model, m.proven, m.ceiling), memberCap(t)) || m.slots !== slotsFor(t, m.units)) throw Error('invalid_paid_roster_member');
+    keys.add(m.hotkey); m.gpus.forEach(g => gpus.add(g)); filled += m.units;
+  }
+  for (const t of plan.targets) {
+    const group = plan.members.filter(m => m.model === t.model && m.tier === t.tier);
+    if (group.reduce((n, m) => n + m.units, 0) > (t.primary + t.reserve) * t.gpuUnits) throw Error('roster_over_target');
+  }
+  if (filled > plan.totalUnits || filled !== plan.filledUnits) throw Error('roster_over_budget');
+  return plan;
+}
+
+/** Capacity score per member: credited units x epoch uptime, in millionths of a unit. Gated or re-owned hotkeys score 0. */
+export function rosterScoresV2(plan: V2Roster, stats: Record<string, {uptime: number; gated: boolean}>, owners: ReadonlyMap<string, string>,
+  proven?: ReadonlyMap<string, {units: number}>) {
+  validateV2(plan);
+  const scores = new Map<string, number>();
+  for (const m of plan.members) {
+    const s = stats[m.hotkey];
+    // A later load test (an unannounced re-test) can lower the credited units for the epoch, never raise them.
+    const units = proven ? Math.min(m.units, proven.get(`${m.hotkey}|${m.model}`)?.units ?? 0) : m.units;
+    if (s && !s.gated && owners.get(m.hotkey) === m.owner && s.uptime > 0 && s.uptime <= 1 && units > 0) scores.set(m.hotkey, Math.floor(units * 1e6 * s.uptime));
+  }
+  return {scores, scale: plan.totalUnits * 1e6};
+}
+
+export const publicRosterV2 = (plan: V2Roster) => ({...plan, members: plan.members.map(({gpus, owner, person, ...m}) => m)});
+
+// ---------- Vesting ----------
+
+export const outage = (s: {uptime: number; gated: boolean} | undefined) => !s || s.gated || !(s.uptime >= V2.outageUptime);
+/**
+ * Consecutive outage-free epochs ending at (and including) the current one. `history` is newest first:
+ * the signed stats of earlier epochs, `null` where no epoch was signed (a gateway gap is not the miner's outage).
+ */
+export function cleanStreak(hotkey: string, current: Record<string, {uptime: number; gated: boolean}>, history: readonly (Record<string, {uptime: number; gated: boolean}> | null)[]) {
+  if (outage(current[hotkey])) return 0;
+  let n = 1;
+  for (const stats of history) {
+    if (stats && outage(stats[hotkey])) break;
+    n++;
+  }
+  return n;
+}
+
+// ---------- Allocation ----------
+
+export type V2Input = {hotkey: string; cash: bigint; debit: bigint};
+export type V2Account = {hotkey: string; gross: bigint; credit: bigint; vested: bigint; released: bigint; leftover: bigint; base: bigint; usage: bigint;
+  recovered: bigint; debt: bigint; pending: bigint; forfeited: bigint};
+
+/** Largest-remainder split of `amount` by positive integer scores, hotkey order on exact ties. */
+export function splitByScore(amount: bigint, scores: ReadonlyMap<string, number | bigint>) {
+  const entries = [...scores].filter(([, s]) => BigInt(s) > 0n).map(([hotkey, s]) => ({hotkey, score: BigInt(s), award: 0n, remainder: 0n}));
+  const out = new Map<string, bigint>();
+  if (!entries.length || amount <= 0n) return out;
+  const total = entries.reduce((n, e) => n + e.score, 0n);
+  let left = amount;
+  for (const e of entries) { e.award = amount * e.score / total; e.remainder = amount * e.score % total; left -= e.award; }
+  entries.sort((a, b) => a.remainder !== b.remainder ? (a.remainder > b.remainder ? -1 : 1) : a.hotkey < b.hotkey ? -1 : a.hotkey > b.hotkey ? 1 : 0);
+  for (let i = 0; i < Number(left); i++) entries[i].award++;
+  for (const e of entries) out.set(e.hotkey, e.award);
+  return out;
+}
+
+/**
+ * One epoch of v2. Capacity budget = 75% of the pool, traffic budget = the rest.
+ *  credit_h  = capacity_budget x score_h / (total_target_units x 1e6), less the version cut
+ *  vesting   : paid now if the hotkey has `vestEpochs` outage-free epochs, else added to pending;
+ *              an outage forfeits only that hotkey's pending balance
+ *  traffic_h = min(70% x customer-capped funded cash_h, pro rata share of the traffic budget), less the version cut
+ *  leftover  = pool - paid capacity - traffic - version cut, split over roster members by capacity score
+ * Burn = version cut + refund recovery + rounding (+ leftover only if no roster member qualifies).
+ */
+export function allocateV2(a: {
+  pool: bigint; owner: string; scale: number; scores: ReadonlyMap<string, number>; inputs: readonly V2Input[];
+  samples?: ReadonlyMap<string, VersionCounts>; identity?: ReadonlyMap<string, {eligible: number; total: number}>;
+  pending?: ReadonlyMap<string, bigint>; streak: (hotkey: string) => number; vestEpochs: number;
+}) {
+  const {pool, owner} = a;
+  if (pool <= 0n || pool > BigInt(Number.MAX_SAFE_INTEGER) || !owner) throw Error('Invalid miner pool or burn destination');
+  if (!Number.isSafeInteger(a.scale) || a.scale <= 0) throw Error('Invalid capacity denominator');
+  let scoreTotal = 0;
+  for (const [k, s] of a.scores) { if (k === owner || !Number.isSafeInteger(s) || s < 0) throw Error('Invalid verified capacity score'); scoreTotal += s; }
+  if (scoreTotal > a.scale) throw Error('Invalid capacity denominator');
+  const capacityBudget = pool * V2.capacityPercent / 100n, trafficBudget = pool - capacityBudget;
+  const accounts = new Map<string, V2Account>();
+  const acct = (hotkey: string) => {
+    let x = accounts.get(hotkey);
+    if (!x) accounts.set(hotkey, x = {hotkey, gross: 0n, credit: 0n, vested: 0n, released: 0n, leftover: 0n, base: 0n, usage: 0n, recovered: 0n, debt: 0n, pending: a.pending?.get(hotkey) ?? 0n, forfeited: 0n});
+    return x;
+  };
+  const seen = new Set<string>();
+  for (const i of a.inputs) {
+    if (!i.hotkey || seen.has(i.hotkey) || i.cash < 0n || i.debit < 0n) throw Error('Invalid reward inputs');
+    seen.add(i.hotkey);
+    const x = acct(i.hotkey); x.gross = i.hotkey === owner ? 0n : i.cash; x.debt = i.debit;
+  }
+  for (const [k, p] of a.pending ?? []) if (p < 0n || k === owner) throw Error('Invalid pending capacity'); else acct(k);
+  const versionCut = (amount: bigint, hotkey: string) => {
+    const c = a.samples?.get(hotkey);
+    return c?.outdated ? amount * BigInt(c.outdated) / (2n * BigInt(c.outdated + c.current + c.unknown)) : 0n;
+  };
+  let withheld = 0n, identityCut = 0n;
+  // 1. Capacity credit for this epoch.
+  for (const [hotkey, score] of a.scores) {
+    const x = acct(hotkey);
+    let credit = capacityBudget * BigInt(score) / BigInt(a.scale);
+    // Only ZDR-tier members are passed here: their credit needs explicit identity evidence on every sample.
+    const id = a.identity?.get(hotkey);
+    if (id) {
+      const kept = id.total > 0 ? credit * BigInt(Math.min(id.eligible, id.total)) / BigInt(id.total) : 0n;
+      identityCut += credit - kept; credit = kept;
+    }
+    const cut = versionCut(credit, hotkey);
+    withheld += cut; x.credit = credit - cut;
+  }
+  // 2. Vesting. Releases of older pending credit are bounded by the unspent capacity budget.
+  const releases = new Map<string, bigint>();
+  let spent = withheld;
+  for (const x of accounts.values()) {
+    if (x.hotkey === owner) continue;
+    const streak = a.streak(x.hotkey);
+    if (streak === 0) { x.forfeited = x.pending; x.pending = x.credit; continue; }
+    if (streak < a.vestEpochs) { x.pending += x.credit; continue; }
+    x.vested = x.credit; spent += x.credit;
+    if (x.pending > 0n) releases.set(x.hotkey, x.pending);
+  }
+  const wanted = [...releases.values()].reduce((n, v) => n + v, 0n), room = capacityBudget > spent ? capacityBudget - spent : 0n;
+  const released = wanted <= room ? releases : splitByScore(room, releases);
+  for (const [hotkey, amount] of released) { const x = acct(hotkey); const r = amount > x.pending ? x.pending : amount; x.released = r; x.pending -= r; }
+  // 3. Traffic: 70% of capped funded cash, scaled down to the traffic budget, never up.
+  const due = new Map<string, bigint>();
+  let dueTotal = 0n;
+  for (const x of accounts.values()) { const d = x.gross * V2.cashMultiplierTenths / 10n; due.set(x.hotkey, d); dueTotal += d; }
+  for (const x of accounts.values()) {
+    let usage = dueTotal > trafficBudget ? due.get(x.hotkey)! * trafficBudget / dueTotal : due.get(x.hotkey)!;
+    const cut = versionCut(usage, x.hotkey);
+    withheld += cut; x.usage = usage - cut;
+  }
+  // 4. Leftover to roster capacity: vested, current-version members first; all scored members if none is vested.
+  let allocated = withheld;
+  for (const x of accounts.values()) allocated += x.vested + x.released + x.usage;
+  const leftover = pool > allocated ? pool - allocated : 0n;
+  const current = (h: string) => { const c = a.samples?.get(h); return !c || (!c.outdated); };
+  const pick = (vestedOnly: boolean) => new Map([...a.scores].filter(([h, s]) => s > 0 && current(h) && (!vestedOnly || a.streak(h) >= a.vestEpochs)));
+  let recipients = pick(true);
+  if (!recipients.size) recipients = pick(false);
+  for (const [hotkey, amount] of splitByScore(leftover, recipients)) acct(hotkey).leftover = amount;
+  // 5. Refund recovery comes off each hotkey's total and burns.
+  let burned = pool;
+  const weights: {hotkey: string; weight: number}[] = [];
+  for (const x of accounts.values()) {
+    x.base = x.vested + x.released + x.leftover;
+    const total = x.base + x.usage;
+    x.recovered = x.debt < total ? x.debt : total;
+    x.debt -= x.recovered;
+    const paid = total - x.recovered;
+    if (paid > 0n) weights.push({hotkey: x.hotkey, weight: Number(paid) / Number(pool)});
+    burned -= paid;
+  }
+  if (burned < 0n) throw Error('v2_overallocated');
+  if (burned) weights.push({hotkey: owner, weight: Number(burned) / Number(pool)});
+  weights.sort((p, q) => p.hotkey.localeCompare(q.hotkey));
+  const list = [...accounts.values()].sort((p, q) => p.hotkey.localeCompare(q.hotkey));
+  const sum = (f: (x: V2Account) => bigint) => list.reduce((n, x) => n + f(x), 0n);
+  return {weights, accounts: list, burned, withheld, identityCut, leftover: sum(x => x.leftover), leftoverRecipients: recipients.size,
+    credit: sum(x => x.credit), vested: sum(x => x.vested), released: sum(x => x.released), pending: sum(x => x.pending),
+    forfeited: sum(x => x.forfeited), usage: sum(x => x.usage), recovered: sum(x => x.recovered)};
+}

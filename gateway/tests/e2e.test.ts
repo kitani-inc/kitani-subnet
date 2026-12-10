@@ -34,12 +34,13 @@ const attestor = new Attestor('http://attest', (async (_: string, init: any) => 
   const ok = b.tdx_quote.includes(b.expected_report_data);
   return Response.json(ok ? { ok: true, gpus: 1, gpu_uuids: [TEE_GPU] } : { ok: false, reason: 'report_data_mismatch' });
 }) as any);
+const FREE_MODEL = 'qwen/qwen4-35b-a3b';
 const registered = new Set<string>();
 const seeded = new Map<string, string>();
 const FIRST_HOST = 'amazon/first-host-test';
 const unseeded = makeFingerprint(FIRST_HOST, 'unused', 8);
 unseeded.probes = unseeded.probes.map(p => ({ ...p, positions: [] }));
-const hub = new Hub({ attestor, fingerprints: new Map([[MODEL, makeFingerprint(MODEL, 'qwen-real', 8)], [FIRST_HOST, unseeded]]),
+const hub = new Hub({ attestor, fingerprints: new Map([[MODEL, makeFingerprint(MODEL, 'qwen-real', 8)], [FIRST_HOST, unseeded], [FREE_MODEL, makeFingerprint(FREE_MODEL,'qwen-real',8)]]),
   isRegistered: h => registered.size === 0 || registered.has(h),
   events: { check: (h, k, ok, m, d) => epochs.recordCheck(h, k, ok, m, d) }, attestationTtlMs: 3_600_000, requestTimeoutMs: 1500, openTier: true,
   seedReference: async (m, h, k) => { const key = m + '|' + h; if (seeded.has(key)) return false; seeded.set(key, k); return true; } });
@@ -62,7 +63,7 @@ beforeEach(async () => {
   await initializeTestDatabase(sql);
   await sql`INSERT INTO models(id,context_length) VALUES(${MODEL},32768)`;
   deps.internalKey = INTERNAL; deps.defaultTier = undefined; context['context' as never] && (context as any).context.clear();
-  deps.zdrPolicy = undefined; deps.spot = undefined; deps.limits = undefined; deps.metrics = undefined; deps.metricsToken = undefined; deps.draining = false;
+  deps.freeEligible = undefined; deps.zdrPolicy = undefined; deps.spot = undefined; deps.limits = undefined; deps.metrics = undefined; deps.metricsToken = undefined; deps.draining = false;
   (hub as any).o.allowSameIpPeers = false; (hub as any).o.onAttested = undefined;
 });
 const join_ = async (b: any, models = [MODEL]) => { const m = await connectMiner(wsUrl, models, b); miners.push(m); return { m, verdict: await m.admitted }; };
@@ -1067,4 +1068,110 @@ test('public paid-capacity endpoint is uncached and exposes coverage without pri
     expect(body.preview.members[0].hotkey).toBe('public-hotkey');
     expect(text).not.toContain('private-owner');expect(text).not.toContain('private-gpu');
   } finally {deps.paidRosters=undefined;}
+});
+
+test('out-of-range sampling parameters are refused with a 400 before any miner sees them', async () => {
+  const {m} = await join_(honest);
+  const before = m.events.filter((f: any) => f.type === 'serve').length;
+  for (const bad of [{top_p: 0}, {top_p: 1.5}, {repetition_penalty: 0}, {repetition_penalty: -1}, {temperature: -0.1}, {presence_penalty: 3},
+    {frequency_penalty: -2.5}, {top_k: 1.5}, {top_k: -2}, {min_p: 2}, {top_p: 'high'}]) {
+    const r = await chat({...msg, ...bad});
+    expect(r.status).toBe(400);
+    expect((await r.json()).error.message).toContain(Object.keys(bad)[0]);
+  }
+  expect(m.events.filter((f: any) => f.type === 'serve').length).toBe(before);
+  expect(hub.supportState(m.hotkey)?.models[0].recent_dispatch).toMatchObject({attempts: 0, errors: 0});
+  // Valid edges and nulls still go through.
+  expect((await chat({...msg, top_p: 1, repetition_penalty: 1.1, temperature: 0, top_k: -1, min_p: 0, presence_penalty: -2, frequency_penalty: null})).status).toBe(200);
+});
+
+test('a 400 that a second miner confirms goes back to the customer and counts against no miner', async () => {
+  const a = await join_({...honest, rejectOnTraffic: 400}), b = await join_({...honest, rejectOnTraffic: 400}), c = await join_({...honest, rejectOnTraffic: 400});
+  const r = await chat(msg);
+  expect(r.status).toBe(400);
+  expect((await r.json()).error.message).toContain('rejected the request parameters');
+  const states = [a, b, c].map(x => hub.supportState(x.m.hotkey)?.models[0].recent_dispatch);
+  expect(states.reduce((n, s: any) => n + s.errors, 0)).toBe(0);
+  expect(states.reduce((n, s: any) => n + s.attempts, 0)).toBe(0);
+  // Retried on exactly one other miner, not all three.
+  const served = [a, b, c].map(x => x.m.events.filter((f: any) => f.type === 'serve' && f.body.messages.at(-1).content === 'hello there').length);
+  expect(served.reduce((n, k) => n + k, 0)).toBe(2);
+});
+
+test('a 400 that another miner serves counts as a dispatch failure for the miner that refused', async () => {
+  const bad = await join_({...honest, rejectOnTraffic: 400}), down = await join_({...honest, rejectOnTraffic: 500}), good = await join_(honest);
+  // Route the next request to this miner first; later picks are the hub's own.
+  const first = (hotkey: string) => { const spy = spyOn(hub, 'pick'); spy.mockImplementation((() => { spy.mockRestore(); return hotkey; }) as any); };
+  first(bad.m.hotkey);
+  expect((await chat(msg)).status).toBe(200);          // served by another miner
+  expect(hub.supportState(bad.m.hotkey)?.models[0].recent_dispatch).toMatchObject({attempts: 1, errors: 1});
+  // A real fault (5xx) is still counted as before.
+  // The first request may already have retried the 500 miner before reaching the healthy one.
+  const prior=hub.supportState(down.m.hotkey)!.models[0]!.recent_dispatch;
+  first(down.m.hotkey);
+  expect((await chat(msg)).status).toBe(200);
+  expect(hub.supportState(down.m.hotkey)?.models[0].recent_dispatch).toMatchObject({attempts: prior.attempts+1, errors: prior.errors+1});
+  expect(hub.supportState(good.m.hotkey)?.models[0].recent_dispatch).toMatchObject({errors: 0});
+});
+
+test('a lone miner returning 400 with no one to confirm it is charged the failure', async () => {
+  const {m} = await join_({...honest, rejectOnTraffic: 422});
+  expect((await chat(msg)).status).toBe(429);
+  expect(hub.supportState(m.hotkey)?.models[0].recent_dispatch).toMatchObject({attempts: 1, errors: 1});
+});
+
+
+test('free route skips due miners, preserves eligible paid capacity, and never credits free work', async () => {
+  await sql`INSERT INTO models(id,context_length) VALUES(${FREE_MODEL},32768)`;
+  const {m}=await join_({...honest,slots:1},[FREE_MODEL]);
+  const body={...msg,model:FREE_MODEL};
+  const free=()=>fetch(base+'/internal/v1/free/chat/completions',{method:'POST',
+    headers:{authorization:'Bearer '+INTERNAL,'content-type':'application/json','x-kitani-job-id':'free-test'},body:JSON.stringify(body)});
+  deps.freeEligible=()=>false;
+  const before=m.events.filter(f=>f.type==='serve').length;
+  expect((await free()).status).toBe(429);
+  expect(m.events.filter(f=>f.type==='serve')).toHaveLength(before);
+  deps.freeEligible=()=>true;
+  const oversized=await fetch(base+'/internal/v1/free/chat/completions',{method:'POST',
+    headers:{authorization:'Bearer '+INTERNAL,'content-type':'application/json','x-kitani-job-id':'free-over',
+      'x-kitani-input-reserved':'1','x-kitani-check-prompt-limit':'1'},body:JSON.stringify(body)});
+  expect(oversized.status).toBe(429);
+  expect(m.events.filter(f=>f.type==='serve')).toHaveLength(before);
+  expect((await free()).status).toBe(200);
+  expect(await sql`SELECT job_id FROM subnet_served WHERE job_id='free-test'`).toHaveLength(0);
+  expect((await chat(body,INTERNAL,undefined,'paid-test')).status).toBe(200);
+  expect(await sql`SELECT job_id FROM subnet_served WHERE job_id='paid-test'`).toHaveLength(1);
+});
+
+test('a paid request cancels an in-flight free request on a saturated miner',async()=>{
+  await sql`INSERT INTO models(id,context_length) VALUES(${FREE_MODEL},32768)`;
+  const behavior={...honest,slots:1,stall:false};
+  const {m}=await join_(behavior,[FREE_MODEL]);
+  const n=m.events.filter(f=>f.type==='serve').length;
+  deps.freeEligible=()=>true;
+  behavior.stall=true;
+  const body={...msg,model:FREE_MODEL};
+  const free=fetch(base+'/internal/v1/free/chat/completions',{method:'POST',headers:{authorization:'Bearer '+INTERNAL,
+    'content-type':'application/json','x-kitani-job-id':'free-held'},body:JSON.stringify(body)});
+  for(let i=0;i<60 && m.events.filter(f=>f.type==='serve').length===n;i++)await Bun.sleep(5);
+  expect(m.events.filter(f=>f.type==='serve').length).toBe(n+1);
+  behavior.stall=false;
+  expect((await chat(body,INTERNAL,undefined,'paid-priority')).status).toBe(200);
+  expect((await free).status).toBe(429);
+  const rows=await sql`SELECT job_id FROM subnet_served WHERE job_id IN ('free-held','paid-priority')`;
+  expect(rows).toHaveLength(1); expect(rows[0]?.job_id).toBe('paid-priority');
+});
+
+test('moderation is internal, bounded and returns only a decision for each supplied text',async()=>{
+  let calls=0;
+  deps.moderateFreeBatch=async input=>{calls++;return input.map(()=>false);};
+  const send=(input:unknown,token=INTERNAL)=>fetch(base+'/internal/v1/free/moderations',{method:'POST',
+    headers:{authorization:'Bearer '+token,'content-type':'application/json'},body:JSON.stringify({input})});
+  try{
+    expect((await send(['hello'],'wrong')).status).toBe(401);
+    expect((await send(Array(9).fill('hello'))).status).toBe(422);
+    expect((await send(['x'.repeat(6001)])).status).toBe(422);
+    const ok=await send(['hello']);
+    expect(ok.status).toBe(200);expect(await ok.json()).toEqual({blocked:[false]});expect(calls).toBe(1);
+  }finally{deps.moderateFreeBatch=undefined;}
 });
