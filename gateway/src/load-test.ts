@@ -115,7 +115,7 @@ export type Proven = {hotkey: string; model: string; proven: number; units: numb
 /** Latest conclusive test per hotkey and model before `at` (and no older than LOAD.maxAgeMs). Settlement and planning both read this. */
 export async function provenAt(sql: SQL, at: number): Promise<Map<string, Proven>> {
   const rows = await sql`SELECT DISTINCT ON (hotkey,model) hotkey,model,proven,units::float8 units,ceiling_units::float8 ceiling,tested_at,hardware,reason,
-    (reason='output_mismatch' AND (levels->0->>'comparison_version') IS DISTINCT FROM '4') AS legacy_mismatch
+    (reason='output_mismatch' AND (levels->0->>'comparison_version') IS DISTINCT FROM '5') AS legacy_mismatch
     FROM subnet_load_tests WHERE conclusive AND tested_at<${new Date(at)} AND tested_at>=${new Date(at - LOAD.maxAgeMs)}
     ORDER BY hotkey,model,tested_at DESC`;
   return new Map(rows.map((r: any) => [`${r.hotkey}|${r.model}`, {hotkey: r.hotkey, model: r.model, proven: Number(r.proven), units: Number(r.units),
@@ -137,9 +137,9 @@ export interface LoadTestHub {
 /** Re-runs a synthetic request elsewhere (Kitani reference, attested miner, or an unrelated peer) and returns its chunks; null when no referee is available. */
 export type Referee = (model: string, body: Record<string, unknown>, exclude: ReadonlySet<string>, observed: Position[], candidate: string) => Promise<unknown[] | null | 'unconfirmed_peer_mismatch'>;
 
-/** Both reviewers need checked hardware; at least one must reproduce the candidate's GPU class. */
+/** Both negative witnesses must match the candidate's verified GPU configuration. */
 export function comparableWitness(candidate: string | null | undefined, first: string | null | undefined, second: string | null | undefined) {
-  return !!(candidate && first && second && (candidate === first || candidate === second));
+  return !!candidate && candidate === first && candidate === second;
 }
 // Classify only positions generated from the same preceding context. Full response
 // length alone says nothing about how many comparable positions a pair supplied.
@@ -150,6 +150,11 @@ function comparisonEvidence(referee: Position[], observed: Position[]) {
     : metrics.pass ? 'compatible_short_prefix'
     : metrics.outside > 0 ? 'early_outside_top5' : 'insufficient_comparison';
   return {metrics, verdict} as const;
+}
+
+export function supportsNegativeVerdict(chunks: unknown[], observed: Position[]) {
+  const {verdict} = comparisonEvidence(positionsFromChunks(chunks).slice(0, 12), observed);
+  return verdict === 'fail' || verdict === 'early_outside_top5';
 }
 
 /** Confirm a negative open-peer verdict independently. A split panel supplies no conclusive result. */
@@ -437,7 +442,7 @@ export class LoadTester {
         records.push(rec);
         await this.sql`INSERT INTO subnet_load_tests(hotkey,model,tested_at,conclusive,proven,units,ceiling_units,advertised,hardware,reason,output_check,levels,group_hotkeys)
           VALUES(${t.hotkey},${t.model},${new Date(this.now())},${conclusive},${proven},${units},${t.ceiling},${t.advertised},${t.hardware},${rec.reason},${output},
-          ${JSON.stringify(s.levels.map((level, i) => i === 0 && output === 'fail' ? {...level, comparison_version: 4} : level))}::text::jsonb,${JSON.stringify(keys)}::text::jsonb)`;
+          ${JSON.stringify(s.levels.map((level, i) => i === 0 && output === 'fail' ? {...level, comparison_version: 5} : level))}::text::jsonb,${JSON.stringify(keys)}::text::jsonb)`;
         const k = `${t.hotkey}|${t.model}`;
         this.next.set(k, conclusive ? this.now() + LOAD.retestMinMs + randomInt(LOAD.retestMaxMs - LOAD.retestMinMs) : this.now() + LOAD.inconclusiveRetryMs);
         if (conclusive) this.dueSince.delete(t.hotkey);
