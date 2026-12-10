@@ -102,17 +102,11 @@ export async function kycHandoffRoute(r:Request, ctx:Context):Promise<Response|u
           expires_at=LEAST(now()+interval '20 minutes',(SELECT expires_at FROM provider_kyc_attempts WHERE id=${attempt.id}))
         WHERE id=${m[1]} AND attempt_id=${attempt.id} AND desktop_session_digest=${digest} AND NOT revoked AND claimed_at IS NOT NULL
         AND approved_at IS NULL AND expires_at>now() RETURNING revoked,external_referral`;
-      if(paired && !paired.revoked && paired.external_referral) {
-        await tx`UPDATE provider_sumsub_enrollments SET status='review', reason='external_link_review', updated_at=now()
-          WHERE external_user_id=${attempt.id} AND coldkey=${actor.coldkey} AND (status IN ('pending','retry') OR (status='review' AND reason='awaiting_activation'))`;
-        await tx`UPDATE provider_kyc_handoffs SET revoked=true WHERE id=${m[1]}`;
-      }
-      if (paired && !paired.revoked) await fraudEvent(tx,r,paired.external_referral?'handoff_held':'handoff_approved',{
+      if (paired && !paired.revoked) await fraudEvent(tx,r,'handoff_approved',{
         coldkey:actor.coldkey,binding,attempt:attempt.id,labels:paired.external_referral?['external_referral']:[]});
       return paired;
     });
     if(!h || h.revoked) throw invalid();
-    if(h.external_referral) throw new HttpError(409,'This verification was opened from a messaging service. Contact provider support for review before trying again.');
     return reply({state:'approved'});
   }
   throw new HttpError(405,'Method unavailable.');

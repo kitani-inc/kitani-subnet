@@ -201,11 +201,16 @@ test('two independent strong indicators are held while VPN and hosting alone are
 test('a code-confirmed mobile verification can explain a different profile IP country',async()=>{
   const f=await fixture(); await signed(f.coldkey);
   f.applicant.ipCountry='CAN';
-  await sql`INSERT INTO provider_kyc_handoffs(attempt_id,qr_digest,desktop_session_digest,mobile_country,approved_at,token_count,last_token_at)
-    VALUES(${f.event.externalUserId},${randomUUID()},${randomUUID()},'CA',now(),1,now())`;
+  f.applicant.riskLabels.device=['thirdPartyLinkAccess','distantIpLocations'];
+  await sql`INSERT INTO provider_kyc_handoffs(attempt_id,qr_digest,desktop_session_digest,mobile_country,claimed_at,approved_at,token_count,last_token_at)
+    VALUES(${f.event.externalUserId},${randomUUID()},${randomUUID()},'CA','2026-11-01 10:00Z','2026-11-01 10:01Z',1,'2026-11-01 10:02Z')`;
   await f.service.webhook(eventRequest(f.event));
   const [row]=await sql`SELECT country_comparison FROM provider_kyc_attempts WHERE id=${f.event.externalUserId}`;
   expect(row.country_comparison).toBe('matched');
+  expect((await f.service.status(f.coldkey)).action).toBe('activate');
+  f.duplicates({checks:[{answer:'GREEN',similarSearchInfo:{answer:'GREEN',duplicateApplicantHits:[{applicantId:'other'}]}}]});
+  await f.service.webhook(eventRequest({...f.event,createdAtMs:'2026-11-02 12:00:00'}));
+  expect((await sql`SELECT reason FROM provider_sumsub_enrollments WHERE external_user_id=${f.event.externalUserId}`)[0].reason).toBe('duplicate_check_requires_review');
 });
 test('a delayed signed event for a replaced attempt cannot decide a new enrollment',async()=>{
   const f=await fixture(); await signed(f.coldkey);
@@ -258,8 +263,8 @@ test('a country mismatch across all approved sessions combines only with indepen
   ] as const) {
     const f=await fixture(); await signed(f.coldkey); f.applicant.ipCountry='CAN';
     Object.assign(f.applicant.riskLabels,{deviceCheck:['antiDetectBrowser']});
-    await sql`INSERT INTO provider_kyc_handoffs(attempt_id,qr_digest,desktop_session_digest,mobile_country,approved_at,token_count,last_token_at)
-      VALUES(${f.event.externalUserId},${randomUUID()},${randomUUID()},${mobileCountry},now(),1,now())`;
+    await sql`INSERT INTO provider_kyc_handoffs(attempt_id,qr_digest,desktop_session_digest,mobile_country,claimed_at,approved_at,token_count,last_token_at)
+      VALUES(${f.event.externalUserId},${randomUUID()},${randomUUID()},${mobileCountry},'2026-11-01 10:00Z','2026-11-01 10:01Z',1,'2026-11-01 10:02Z')`;
     await f.service.webhook(eventRequest(f.event));
     expect((await f.service.status(f.coldkey)).reason).toBe(expectedReason);
     const [row]=await sql`SELECT country_comparison,network_risk_labels FROM provider_kyc_attempts WHERE id=${f.event.externalUserId}`;

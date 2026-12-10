@@ -17,6 +17,8 @@ function cursor(value: unknown) {
 const reasons:Record<string,string>={
   session_device_change:'The previous event in this authenticated session used a different device cookie. Clearing cookies can also cause this.',
   session_country_change:'The network country differs from the previous event in this session. Geolocation is approximate.',
+  paired_external_link:'External link access was reported during a desktop-approved phone handoff.',
+  paired_distant_locations:'Distant network locations were reported during a desktop-approved phone handoff.',
   external_link_review:'Verification was held after a third-party link access signal.',
   session_continuation_review:'Sumsub reported a risky continuation of a verification session.',
   distant_locations_review:'Sumsub reported distant network locations during verification.',

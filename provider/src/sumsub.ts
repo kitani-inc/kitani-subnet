@@ -72,10 +72,10 @@ async function eventBody(r: Request, secret: string) {
 interface Decision { status: Status; reason: string; digests?: string[]; names?: string[]; risk?: ProfileRisk }
 const hold = (reason:string): Decision => ({status:'review',reason});
 const routingHolds = new Set(['operator_requested_reverification','external_link_review','session_continuation_review','distant_locations_review','multiple_risk_signals_review','session_reverification_required']);
-interface ProfileRisk {country:unknown; network:string[]|null; strongSignals:number; holdReason:string|null}
+interface ProfileRisk {advisories:string[]; country:unknown; network:string[]|null; strongSignals:number; holdReason:string|null}
 const networkIndicators = ['vpnUsage','proxyUsage','hostingProviderUsage','torUsage','relayUsage','mediumChanceResidentialProxy','highChanceResidentialProxy'];
-function profileRisk(labels:any,country:unknown):ProfileRisk {
-  const unavailable={country,network:null,strongSignals:0,holdReason:'risk_evidence_unavailable'};
+function profileRisk(labels:any,country:unknown,paired:boolean):ProfileRisk {
+  const unavailable={advisories:[],country,network:null,strongSignals:0,holdReason:'risk_evidence_unavailable'};
   if (!labels || typeof labels!=='object' || Array.isArray(labels)) return unavailable;
   // Sumsub omits empty label groups in a timestamped risk snapshot. Without
   // the snapshot we cannot distinguish omitted data from no labels reported.
@@ -96,11 +96,15 @@ function profileRisk(labels:any,country:unknown):ProfileRisk {
   // Correlated labels in the same family contribute one independent signal.
   const strongSignals=signals.filter(group=>group.some(code=>codes.has(code))).length;
   let holdReason=null;
-  if (codes.has('thirdPartyLinkAccess')) holdReason='external_link_review';
-  else if (codes.has('riskySessionContinuation')) holdReason='session_continuation_review';
-  else if (codes.has('distantIpLocations')) holdReason='distant_locations_review';
+  const advisories:string[]=[];
+  if (codes.has('riskySessionContinuation')) holdReason='session_continuation_review';
   else if (strongSignals>=2) holdReason='multiple_risk_signals_review';
-  return {country,network:networkIndicators.filter(code=>codes.has(code)),strongSignals,holdReason};
+  for (const [label,reason] of [['thirdPartyLinkAccess','external_link_review'],['distantIpLocations','distant_locations_review']]) {
+    if (!codes.has(label)) continue;
+    if (paired) advisories.push(label==='thirdPartyLinkAccess'?'paired_external_link':'paired_distant_locations');
+    else holdReason ??= reason;
+  }
+  return {advisories,country,network:networkIndicators.filter(code=>codes.has(code)),strongSignals,holdReason};
 }
 function documentDigests(documents: any[], config: SumsubConfig): string[] {
   if (!Array.isArray(documents) || documents.length > 20) return [];
@@ -119,7 +123,7 @@ async function currentAgreement(tx:SQL,coldkey:string): Promise<(AgreementSigner
     ORDER BY s.signed_at DESC,s.application_id DESC LIMIT 1`;
   return row;
 }
-async function decision(config: SumsubConfig, client: ReturnType<typeof sumsubClient>, id:string, externalId:string, agreement?:AgreementSigner): Promise<Decision> {
+async function decision(config: SumsubConfig, client: ReturnType<typeof sumsubClient>, id:string, externalId:string, paired:boolean, agreement?:AgreementSigner): Promise<Decision> {
   const applicant = await client.applicant(id);
   if (applicant?.id !== id || applicant.externalUserId !== externalId || applicant.type !== 'individual' || applicant.deleted === true || applicant.review?.levelName !== config.level) return hold('applicant_mismatch');
   const review = applicant.review;
@@ -129,7 +133,7 @@ async function decision(config: SumsubConfig, client: ReturnType<typeof sumsubCl
   if (!agreement && config.environment==='production') return hold('agreement_required');
   // Risk labels are a separate field on the signed API profile. A GREEN review
   // and the rejection labels in its webhook do not establish device risk.
-  const risk = profileRisk(applicant.riskLabels,applicant.ipCountry);
+  const risk = profileRisk(applicant.riskLabels,applicant.ipCountry,paired);
   if (risk.holdReason) return {...hold(risk.holdReason),risk};
   return {...await documentDecision(config,client,id,agreement),risk};
 }
@@ -245,22 +249,25 @@ export function createSumsub(sql:SQL, config:SumsubConfig | undefined, request?:
         // Serialize grants against reviewer bans as well as concurrent approvals for this wallet.
         await tx`SELECT pg_advisory_xact_lock(hashtextextended(${coldkey},132))`;
         const [block] = await tx`SELECT public.kitani_coldkey_blocked(${coldkey}) AS banned`;
+        // A preview, a claimed QR, or an approval after the review cannot explain the vendor flags.
+        const mobile:{mobile_country:string|null}[]=attempt ? await tx`SELECT mobile_country FROM provider_kyc_handoffs
+          WHERE attempt_id=${attempt.id} AND NOT revoked AND claimed_at IS NOT NULL AND approved_at IS NOT NULL
+          AND token_count>0 AND last_token_at<=${date ?? row.last_event_at ?? null} LIMIT 1` : [];
         let result: Decision;
         if (block.banned) result = hold('blocked');
         else if (row.status==='review' && routingHolds.has(row.reason)) result=hold(row.reason);
         else if (erasedEvents.has(event.type)) result = hold('applicant_inactive');
         else {
-          try { result = await decision(config,client,event.applicantId,event.externalUserId,agreement); }
+          try { result = await decision(config,client,event.applicantId,event.externalUserId,mobile.length>0,agreement); }
           catch (error) {
             if (!(error instanceof HttpError && error.status === 503)) throw error;
             result = hold('upstream_unavailable');
           }
         }
         const network=result.risk?.network;
+        const advisories=result.risk?.advisories ?? [];
         if (attempt && result.risk) {
           const {country,network,strongSignals}=result.risk;
-          const mobile:{mobile_country:string|null}[]=await tx`SELECT DISTINCT mobile_country FROM provider_kyc_handoffs WHERE attempt_id=${attempt.id}
-            AND approved_at IS NOT NULL AND token_count>0`;
           const desktop=compareIpCountries(attempt.country,country);
           const observations=[desktop,...mobile.map(phone=>compareIpCountries(phone.mobile_country,country))];
           // A phone approved by the signed session can explain a country change.
@@ -309,7 +316,7 @@ export function createSumsub(sql:SQL, config:SumsubConfig | undefined, request?:
           last_event_digest=CASE WHEN ${!!correctingColdkey} THEN last_event_digest ELSE ${needsRetry ? null : digest} END,updated_at=now() WHERE environment=${config.environment} AND coldkey=${coldkey}`;
         if (digest && (row.reason!==result.reason || row.status!==result.status))
           await fraudEvent(tx,null,event.type==='applicantReviewed' && !needsRetry && result.reason!=='review_in_progress'?'kyc_review_completed':'kyc_review_updated',{coldkey,binding:attempt?.session_binding,attempt:event.externalUserId,
-            labels:[result.reason],network:network??undefined});
+            labels:[result.reason,...advisories],network:network??undefined});
         if (row.status !== result.status) await tx`INSERT INTO provider_audit(actor,action,detail) VALUES('sumsub','identity_review',${config.environment+' '+coldkey+' '+result.reason})`;
         return needsRetry;
       });
