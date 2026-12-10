@@ -4,8 +4,28 @@
     {
       "name": "provider-preview",
       "runtimeExecutable": "bun",
-      "runtimeArgs": ["provider/scripts/preview.ts"],
+      "runtimeArgs": [
+        "provider/scripts/preview.ts"
+      ],
       "port": 8193
+    },
+    {
+      "name": "kitani-site",
+      "runtimeExecutable": "/bin/sh",
+      "runtimeArgs": [
+        "-c",
+        "cd /Users/tristan/Documents/GitHub/kitani-website-prod/site && NEXT_PUBLIC_KITANI_API_URL=http://127.0.0.1:3211 exec ./node_modules/.bin/vinext dev --host 127.0.0.1 --port 3210"
+      ],
+      "port": 3210
+    },
+    {
+      "name": "website-dev",
+      "runtimeExecutable": "/bin/sh",
+      "runtimeArgs": [
+        "-c",
+        "cd /Users/tristan/Documents/GitHub/kitani-website-prod/site && exec /opt/homebrew/bin/node node_modules/vinext/dist/cli.js dev --host 127.0.0.1 --port 3210"
+      ],
+      "port": 3210
     }
   ]
 }

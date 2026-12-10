@@ -20,10 +20,10 @@
   // earliest_start disagrees with 'launch' by more than SCHEDULE_SLACK_MIN, the timeline shows a small
   // "schedule being updated" note instead of a second date.
   const TIMELINE = [
-    { at: '2026-12-09T23:00:00Z', key: 'loadtest', title: 'Be online: load tests start', body: 'The gateway starts load-testing serving miners that have a passing SSH check. A miner with no passed load test when assignments are published, by Thu Dec 10, 11:48 AM EST, gets no units in the first term.' },
-    { at: '2026-12-10T16:48:00Z', title: 'First paid roster assignments published (deadline)', body: 'The first 24-hour term is frozen and published at least 24 hours before it starts, by this time at the latest. Check your hotkey below.', key: 'assign' },
-    { at: '2026-12-11T17:00:00Z', title: 'v2 goes live', body: 'Capacity pay moves to paid-roster positions. Traffic pay, ZDR and Open tiers all start together. (On chain, the first v2 epoch opens at 11:48 AM and covers noon.)', key: 'launch' },
-    { at: '2027-03-11T17:00:00Z', key: 'frozen', title: 'Split stays frozen until here', body: 'The 41% / 75% / 25% split cannot change for 3 months after launch.' },
+    { at: '2026-12-09T23:00:00Z', key: 'loadtest', title: 'Be online: load tests start', body: 'Miners with a passing SSH check get load-tested. No passed test by assignments means no units in the first term.' },
+    { at: '2026-12-10T16:48:00Z', title: 'First paid roster assignments published (deadline)', body: 'The first 24-hour term is frozen and published by this time at the latest.', key: 'assign' },
+    { at: '2026-12-11T17:00:00Z', title: 'v2 goes live', body: 'Capacity pay moves to roster positions. Traffic pay, ZDR and Open tiers start together.', key: 'launch' },
+    { at: '2027-03-11T17:00:00Z', key: 'frozen', title: 'Split stays frozen until here', body: 'The 41% / 75% / 25% split cannot change before this date.' },
   ];
   const SCHEDULE_SLACK_MIN = 90; // earliest_start is rounded to an epoch boundary
   const MODELS = {
@@ -67,6 +67,14 @@
   const pct = n => (n * 100).toLocaleString('en-US', { maximumFractionDigits: 1 }) + '%';
   const model = id => MODELS[id] || { name: id, hw: '', units: 1 };
   const short = k => k.slice(0, 6) + '…' + k.slice(-4);
+  // Status icons: a filled circle with the mark cut out of it, so the card shows through.
+  const MARKS = { ok: 'M5 8.2 7.1 10.3 11 6', bad: 'M5.6 5.6l4.8 4.8M10.4 5.6l-4.8 4.8', warn: 'M8 4.8V8l2.1 1.4', info: 'M8 7.4v3.6M8 5.2v.1' };
+  let markId = 0;
+  function mark(state) {
+    const id = 'mg-mark-' + (++markId);
+    return h('span', { class: 'mg-ico', 'aria-hidden': 'true', html:
+      `<svg viewBox="0 0 16 16" width="18" height="18"><mask id="${id}"><rect width="16" height="16" fill="#fff"/><path d="${MARKS[state]}" fill="none" stroke="#000" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></mask><circle cx="8" cy="8" r="8" fill="currentColor" mask="url(#${id})"/></svg>` });
+  }
   const et = (iso, opts) => new Date(iso).toLocaleString('en-US', Object.assign({ timeZone: 'America/New_York', weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZoneName: 'short' }, opts));
   const etDate = iso => et(iso, { hour: undefined, minute: undefined, timeZoneName: undefined, year: 'numeric' });
   function vcmp(a, b) { const p = s => String(s || '0').split('.').map(Number); const x = p(a), y = p(b); for (let i = 0; i < 3; i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) - (y[i] || 0); return 0; }
@@ -116,7 +124,7 @@
   }
   // v2 nests qualification under `progress`; v1 has it flat.
   const evidenceOf = e => e.progress ? { model: e.model, requests: e.progress.requests, success: e.progress.success, p95Seconds: e.progress.p95_completion_seconds, observedSlots: e.progress.observed_slots } : e;
-  const planLabel = r => r.active ? 'Current paid term' : r.upcoming ? 'Next term (frozen)' : 'Provisional preview: can change until assignments are published';
+  const planLabel = r => r.active ? 'Current paid term' : r.upcoming ? 'Next term (frozen)' : 'Provisional until assignments';
 
   function unitPrice(e) {
     const pool = e.miner_pool_usd_per_day;
@@ -164,7 +172,7 @@
     root.replaceChildren(h('p', { class: 'mg-muted' }, 'Loading the current alpha price…'));
     const e = await economics(), p = unitPrice(e);
     let util = 1, uptime = 1;
-    const stamp = e.estimate ? `Estimate from ${etDate(e.updated)} prices. Live price feed arrives with v2.` : `Live: ${e.alpha_usd ? 'alpha ' + usd(e.alpha_usd) : e.tao_usd ? 'priced from TAO at ' + usd(e.tao_usd) : 'pool quote'} · ${e.capacity_units ? (+e.capacity_units).toLocaleString('en-US', { maximumFractionDigits: 1 }) + ' paid units' : ''} · updated ${et(e.updated)}`;
+    const stamp = e.estimate ? `${etDate(e.updated)} prices` : `Live: ${e.alpha_usd ? 'alpha ' + usd(e.alpha_usd) : e.tao_usd ? 'priced from TAO at ' + usd(e.tao_usd) : 'pool quote'} · ${e.capacity_units ? (+e.capacity_units).toLocaleString('en-US', { maximumFractionDigits: 1 }) + ' paid units' : ''} · updated ${et(e.updated)}`;
 
     const flow = h('div', { class: 'mg-flow', role: 'img', 'aria-label': `Daily SN132 emissions of about ${usd(p.emissions, 0)}: 41% (${usd(p.pool, 0)}) goes to miners. 75% of that (${usd(p.capacity, 0)}) pays capacity positions, split by load-tested units. 25% (${usd(p.usage, 0)}) pays traffic, up to 70% of customer revenue. Leftover goes to roster miners; only penalties burn.` },
       h('div', { class: 'mg-node mg-node-top' }, h('span', {}, 'SN132 emissions / day'), h('b', {}, '≈ ' + usd(p.emissions, 0))),
@@ -175,13 +183,13 @@
           h('div', { class: 'mg-arrow' }, h('span', {}, '75%')),
           h('div', { class: 'mg-node mg-node-cap' }, h('span', {}, 'Capacity · ' + usd(p.capacity, 0) + '/day'),
             h('b', {}, 'Split by load-tested units'),
-            h('small', {}, `Paid to paid-roster positions. Units = the concurrency you prove in gateway load tests ÷ the model's reference (4 Qwen streams, 8 GLM streams per 4 units), capped by GPU class. Today that works out near ${usd(p.unit)} per unit per day; it moves with the alpha price and the total units on the roster.`))),
+            h('small', {}, `Paid to roster positions by the units your GPU proves in load tests. About ${usd(p.unit)} per unit per day today.`))),
         h('div', { class: 'mg-branch' },
           h('div', { class: 'mg-arrow' }, h('span', {}, '25%')),
           h('div', { class: 'mg-node mg-node-use' }, h('span', {}, 'Traffic · up to ' + usd(p.usage, 0) + '/day'),
             h('b', {}, 'Up to 70% of customer revenue'),
-            h('small', {}, 'For the paid requests you serve. Your own traffic earns $0. One customer counts for at most 25%.')))),
-      h('div', { class: 'mg-leftover' }, h('b', {}, 'Leftover → roster miners.'), ' Unused budget goes to miners holding positions. ', h('b', {}, 'Only penalties burn'), ' (an outdated miner version cuts your pay by 50%).'));
+            h('small', {}, 'For paid requests you serve. Your own traffic earns $0.')))),
+      h('div', { class: 'mg-leftover' }, h('b', {}, 'Leftover goes to roster miners.'), ' Only penalties burn, such as −50% for an outdated miner.'));
 
     const body = h('tbody');
     const paintRows = () => body.replaceChildren(...RIGS.map(r => {
@@ -203,18 +211,18 @@
     root.replaceChildren(
       h('div', { class: 'mg-card mg-pad' }, flow, h('p', { class: 'mg-stamp' }, e.estimate ? h('span', { class: 'mg-tag mg-tag-warn' }, 'Estimate') : h('span', { class: 'mg-tag mg-tag-ok' }, 'Live'), ' ', stamp)),
       h('div', { class: 'mg-card mg-mt' },
-        h('div', { class: 'mg-cardhead' }, h('div', {}, h('h3', {}, 'Worked example: one GPU setup, one day'), h('p', { class: 'mg-muted' }, `Capacity pay only, at today's estimate of ${usd(p.unit)} per unit per day. Traffic pay comes on top and depends on real customer requests.`)),
+        h('div', { class: 'mg-cardhead' }, h('div', {}, h('h3', {}, 'Worked example: one GPU setup, one day'), h('p', { class: 'mg-muted' }, `Capacity pay at ${usd(p.unit)} per unit per day. Traffic pay comes on top.`)),
           h('div', { class: 'mg-controls' }, utilSel, upSel)),
         h('div', { class: 'mg-scroll' }, h('table', { class: 'mg-table' },
           h('thead', {}, h('tr', {}, h('th', { scope: 'col' }, 'Setup'), h('th', { scope: 'col' }, 'Capacity pay'), h('th', { scope: 'col' }, 'Typical rent'), h('th', { scope: 'col' }, 'Net / day'), h('th', { scope: 'col' }, 'Verdict'))), body)),
-        h('p', { class: 'mg-fine' }, h('b', {}, 'This is an estimate, not a promise of income. '),
-          `It assumes you hold paid-roster positions for every unit all day. Without a position, capacity pay is $0 and you earn only traffic pay. There is no fixed price per unit: it moves with the alpha price every block and with the total units on the roster. Units count only after the gateway's load test proves them. Rent figures are what miners report paying, not quotes.`)),
+        h('p', { class: 'mg-fine' }, 'Estimate, not a promise. Assumes you hold a position for every unit all day; without one, capacity pay is $0. Rent is what miners report paying.')),
       loadTestCard());
   }
 
   function loadTestCard() {
-    return h('div', { class: 'mg-card mg-pad mg-mt' },
-      h('h3', {}, 'Units come from load tests, not from your GPU count'),
+    return h('details', { class: 'mg-card mg-mt mg-more' },
+      h('summary', {}, h('h3', {}, 'How load tests set your units'), h('span', { class: 'mg-muted' }, 'Ceilings per GPU class')),
+      h('div', { class: 'mg-more-body' },
       h('p', { class: 'mg-muted' }, 'The gateway sends simultaneous synthetic requests to your miner and climbs (1, 2, 4, 6, 8, 12, 16…) until a level fails. A level passes only if every request completes, p95 time to first token stays within the bar, ', FLOORS, ', and sampled outputs match a referee. The highest passed level is your proven concurrency.'),
       h('div', { class: 'mg-scroll' }, h('table', { class: 'mg-table' },
         h('thead', {}, h('tr', {}, h('th', { scope: 'col' }, 'GPU class (from the SSH check)'), h('th', { scope: 'col' }, 'Most units per GPU'), h('th', { scope: 'col' }, 'Qwen streams that count'))),
@@ -223,7 +231,7 @@
         h('li', {}, 'An RTX 5090 proving 4 Qwen streams earns 1 unit. Proving 16 still earns 1: that is its ceiling.'),
         h('li', {}, 'An RTX PRO 6000 proving 8 Qwen streams earns 2 units; proving 6 earns 1.5.'),
         h('li', {}, 'A single B300 proving 8 GLM streams earns the full 4 units of a GLM position.')),
-      h('p', { class: 'mg-small mg-mt-s' }, h('b', {}, 'Re-tests are random and unannounced, '), 'every 12 to 24 hours and after any hardware change. A failed re-test lowers your units from that epoch on. Real customer traffic can never raise your level.'));
+      h('p', { class: 'mg-small mg-mt-s' }, h('b', {}, 'Re-tests are random, '), 'every 12 to 24 hours and after any hardware change. A failed re-test lowers your units.')));
   }
 
   /* ---------- 2. Should I rent a GPU? ---------- */
@@ -238,9 +246,9 @@
     });
     const card = r => {
       const info = model(r.model);
-      const status = r.state === 'full' ? h('div', { class: 'mg-status mg-status-bad', role: 'alert' }, h('b', {}, 'FULL. Do not rent for this model.'), ` All ${r.total} positions are taken. You would have to beat the weakest holder for 24 hours straight.`)
-        : r.state === 'crowded' ? h('div', { class: 'mg-status mg-status-warn' }, h('b', {}, `${r.open} of ${r.total} positions open, but ${r.crowd} miners already serve it.`), ' Expect to compete: rank is 7-day uptime, then SSH history, then verified GPU work.')
-        : h('div', { class: 'mg-status mg-status-ok' }, h('b', {}, `${r.open} of ${r.total} positions open.`), ` ${r.crowd} miner${r.crowd === 1 ? '' : 's'} serving it now.`);
+      const status = r.state === 'full' ? h('div', { class: 'mg-status mg-status-bad' }, h('b', {}, 'Full.'), ' Don\'t rent for this model.')
+        : r.state === 'crowded' ? h('div', { class: 'mg-status mg-status-warn' }, h('b', {}, `${r.crowd} miners competing.`), ' Expect to compete for a position.')
+        : h('div', { class: 'mg-status mg-status-ok' }, h('b', {}, 'Room to join.'), ` ${r.crowd} miner${r.crowd === 1 ? '' : 's'} serving it now.`);
       const tierLine = r.tiers ? h('div', { class: 'mg-tiers' }, ...['zdr', 'open'].filter(t => r.tiers[t]).map(t => {
         const x = r.tiers[t], left = x.positions - x.filled;
         return h('span', { class: 'mg-chip ' + (left <= 0 ? 'mg-bad' : 'mg-ok') }, (t === 'zdr' ? 'ZDR' : 'Open') + ': ' + (left <= 0 ? 'full' : left + ' open'), ' · ', `${x.filled}/${x.positions}`);
@@ -251,14 +259,12 @@
           h('div', { class: 'mg-big' }, h('b', {}, r.open <= 0 ? '0' : r.open), h('small', {}, 'open'))),
         bar, h('p', { class: 'mg-small' }, r.detail), status, tierLine);
     };
-    const anyFull = rows.some(x => x.state === 'full');
     root.replaceChildren(...[
       h('p', { class: 'mg-stamp' }, h('span', { class: 'mg-tag ' + (r.active ? 'mg-tag-ok' : 'mg-tag-warn') }, planLabel(r)), r.mock ? h('span', { class: 'mg-tag' }, 'Sample data') : null, ' ', pl.preparedAt ? 'Updated ' + et(pl.preparedAt) : ''),
       rows.length ? null : h('p', { class: 'mg-status mg-status-warn mg-mt-s' }, 'No positions are published right now. Wait for the next preview before renting.'),
-      anyFull ? h('p', { class: 'mg-status mg-status-bad mg-mt-s' }, h('b', {}, 'Some models are full.'), ' Pick a model with open positions before you rent a GPU.') : null,
+
       h('div', { class: 'mg-grid' }, ...rows.map(card)),
-      h('p', { class: 'mg-fine' }, h('b', {}, 'Position counts are set by demand. '), 'They change term to term, so use the live numbers above, not a fixed limit you heard elsewhere. ', `Positions grow automatically when paid demand stays above ${RULES.growAbove * 100}% of roster capacity. There is no per-operator cap: separate verified GPUs can each hold a position. Paid reserves earn too. `,
-        h('b', {}, 'Nobody is guaranteed a position'), ': check this before you rent, not after.')].filter(Boolean));
+      h('p', { class: 'mg-fine' }, `Positions follow demand and grow when paid demand stays above ${RULES.growAbove * 100}% of capacity. Nobody is guaranteed one, so check before you rent.`)].filter(Boolean));
   }
 
   /* ---------- 3. Where do I stand? ---------- */
@@ -268,7 +274,7 @@
     const form = h('form', { class: 'mg-find', onsubmit: ev => { ev.preventDefault(); check(input.value.trim(), out); } },
       input, h('button', { class: 'mg-btn mg-btn-primary', type: 'submit' }, 'Check my miner'));
     root.replaceChildren(h('div', { class: 'mg-card mg-pad' }, form,
-      h('p', { class: 'mg-small mg-muted' }, 'Public data only: no wallet, no sign-in. ', h('button', { type: 'button', class: 'mg-link', onclick: () => { input.value = MOCK.hotkey; check(MOCK.hotkey, out, true); } }, 'See an example')), out));
+      h('p', { class: 'mg-small mg-muted' }, 'Public data only, no sign-in. ', h('button', { type: 'button', class: 'mg-link', onclick: () => { input.value = MOCK.hotkey; check(MOCK.hotkey, out, true); } }, 'See an example')), out));
     const fromUrl = () => {
       const pre = new URLSearchParams(location.hash.split('?')[1] || location.search).get('hotkey');
       if (pre && HK.test(pre) && pre !== input.value) { input.value = pre; check(pre, out); }
@@ -381,14 +387,14 @@
     const units = member ? member.units : v2 && v2.position ? v2.position.units : lt && lt.units > 0 ? +lt.units : ev ? model(ev.model).units : (miner && miner.models && miner.models[0] ? model(miner.models[0]).units : 1);
     const proj = v2 && v2.projected_usd_per_day;
     const projLine = proj ? `≈ ${usd(proj.capacity)} capacity + ${usd(proj.traffic)} traffic${proj.leftover ? ' + ' + usd(proj.leftover) + ' leftover' : ''} per day${proj.basis === 'if_assigned' || (!member && !(v2 && v2.position)) ? ' if you win a position' : ''}` : member || (v2 && v2.position) ? `≈ ${usd(p.unit * units)} per day capacity pay, plus traffic` : `If you win a position: ≈ ${usd(p.unit * units)} per day capacity pay. Until then: $0 capacity, traffic pay only`;
-    add('info', 'Projected v2 earnings', projLine + '. Estimate, not a promise: the alpha price, total roster units and your load-tested units all move.');
+    add('info', 'Projected v2 earnings', projLine + '. An estimate: prices and units move.');
 
     const bad = items.filter(i => i.state === 'bad').length, wait = items.filter(i => i.state === 'warn').length;
     out.replaceChildren(
       h('div', { class: 'mg-verdict mg-' + (bad ? 'bad' : wait ? 'warn' : 'ok') }, h('b', {}, bad ? `${bad} thing${bad > 1 ? 's' : ''} to fix` : wait ? `Nothing to fix · ${wait} in progress` : 'Everything checks out'), h('span', {}, ' · ' + short(hotkey)),
         mock ? h('span', { class: 'mg-tag' }, 'Sample data') : null),
       h('ul', { class: 'mg-check' }, ...items.map(i => h('li', { class: 'mg-' + i.state },
-        h('span', { class: 'mg-ico', 'aria-label': { ok: 'Pass', bad: 'Fix', warn: 'In progress', info: 'Info' }[i.state] }, { ok: '✅', bad: '❌', warn: '⏳', info: 'ℹ️' }[i.state]),
+        mark(i.state), h('span', { class: 'mg-sr' }, { ok: 'Pass: ', bad: 'Fix: ', warn: 'In progress: ', info: 'Info: ' }[i.state]),
         h('div', {}, h('b', {}, i.title), i.detail ? h('div', { class: 'mg-detail' }, i.detail) : null,
           i.fix ? h('div', { class: 'mg-fix' }, h('strong', {}, i.state === 'bad' ? 'Fix: ' : 'Next: '), ...i.fix) : null)))));
   }
@@ -415,7 +421,7 @@
       ['Verify: start serving and pass the SSH check', 'Start the miner, then register the checker login. Look for admitted in the log within a minute.', [
         code('kitani-miner --tier open --wallet miner --hotkey default \\\n  --upstream http://127.0.0.1:8000 --model qwen/qwen4-35b-a3b=4'),
         code('kitani-miner-hardware register --wallet miner --hotkey default \\\n  --host <public ip or dns name> --port 22 --user kitani-check \\\n  --gpu GPU-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx --inference-port 8000'),
-        h('p', { class: 'mg-small' }, 'Then run "Where do I stand?" above with your hotkey: every item should be ✅ except qualification, which fills as paid requests arrive.')]],
+        h('p', { class: 'mg-small' }, 'Then check your hotkey under My miner. Everything should pass except qualification, which fills as paid requests arrive.')]],
       ['Optional: ZDR', 'Only for ZDR positions. Open positions need no KYC.', [
         h('p', {}, 'Verify your coldkey once with Sumsub and sign the operator agreement on the ', h('a', { href: 'https://provider.kitani.ai/#zdr' }, 'provider portal'), '. Then choose which hotkeys may serve ZDR requests.')]],
     ];
@@ -452,7 +458,7 @@
           h('div', {}, h('b', {}, t.title, isNext ? h('span', { class: 'mg-tag mg-tag-ok' }, 'Next') : past ? h('span', { class: 'mg-tag' }, 'Done') : null), h('p', { class: 'mg-muted' }, t.body)));
       })),
       note,
-      h('p', { class: 'mg-fine' }, h('b', {}, 'This timeline is the only official schedule.'), ' If a date you heard anywhere else (Discord, DMs, staff) differs, this page is right. Changes are announced here first. Times are US Eastern.'));
+      h('p', { class: 'mg-fine' }, 'The only official schedule. If another date differs, this page is right.'));
   }
 
   /* ---------- 6. FAQ ---------- */
@@ -504,11 +510,12 @@
   const CSS = `
 .mg{--mg-ink:#f7f8f8;--mg-ink2:#d9dbe0;--mg-muted:#8a8f98;--mg-faint:#62666d;--mg-line:#232428;--mg-line2:#2e3035;--mg-well:#0c0c0e;
 --mg-card:linear-gradient(180deg,#141517,#0f1012);--mg-shadow:inset 0 1px 0 rgb(255 255 255 / .06),0 2px 4px rgb(0 0 0 / .4),0 18px 36px -18px rgb(0 0 0 / .8);
---mg-accent:#f39a4f;--mg-ok:#8bc4a6;--mg-warn:#d4b47b;--mg-bad:#f07b7d;--mg-mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+--mg-accent:#f39a4f;--mg-field:#0d0e10;--mg-ok:#8bc4a6;--mg-warn:#d4b47b;--mg-bad:#f07b7d;--mg-mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
 color:var(--mg-ink2);font-size:14px;line-height:1.55}
 .mg *{box-sizing:border-box}.mg h3{margin:0;color:var(--mg-ink);font-size:16px;font-weight:550;letter-spacing:-.015em}.mg p{margin:0}
 .mg a{color:var(--mg-ink);text-decoration-color:var(--mg-line2);text-underline-offset:3px}.mg a:hover{text-decoration-color:var(--mg-accent)}
 .mg code{font:12.5px/1.5 var(--mg-mono)}
+.mg .mg-mt{margin-top:14px}.mg .mg-mt-s{margin-top:10px}
 .mg-card{border:1px solid #000;border-radius:14px;background:var(--mg-card);box-shadow:var(--mg-shadow)}
 .mg-pad{padding:20px}.mg-mt{margin-top:14px}.mg-mt-s{margin-top:10px}
 .mg-muted{color:var(--mg-muted)}.mg-list{margin:12px 0 0;padding-left:18px;display:grid;gap:4px}.mg-list li{color:var(--mg-ink2)}.mg-small{font-size:12.5px;color:var(--mg-muted)}.mg-fine{margin-top:14px;max-width:86ch;color:var(--mg-muted);font-size:12.5px;line-height:1.6}.mg-fine b{color:var(--mg-ink2)}
@@ -516,10 +523,12 @@ color:var(--mg-ink2);font-size:14px;line-height:1.55}
 .mg-tag{display:inline-flex;align-items:center;height:20px;padding:0 8px;margin-left:6px;border:1px solid var(--mg-line2);border-radius:999px;color:var(--mg-muted);font-size:11px;font-weight:510;vertical-align:1px;white-space:nowrap}
 .mg-stamp .mg-tag:first-child{margin-left:0}
 .mg-tag-ok{border-color:color-mix(in srgb,var(--mg-ok) 45%,transparent);color:var(--mg-ok)}.mg-tag-warn{border-color:color-mix(in srgb,var(--mg-warn) 45%,transparent);color:var(--mg-warn)}
-.mg-stamp{margin-top:14px;color:var(--mg-muted);font-size:12.5px}
+.mg .mg-stamp{display:flex;flex-wrap:wrap;align-items:center;gap:6px 8px;margin-top:14px;color:var(--mg-muted);font-size:12.5px;line-height:20px}
+.mg .mg-stamp .mg-tag{margin-left:0}
+.mg-flow+.mg-stamp{justify-content:center;margin-top:18px}
 /* flow diagram */
 .mg-flow{display:flex;flex-direction:column;align-items:center;gap:0}
-.mg-node{width:min(100%,420px);padding:14px 16px;border:1px solid var(--mg-line2);border-radius:12px;background:var(--mg-well);text-align:center}
+.mg-node{width:min(100%,420px);padding:14px 16px;border:1px solid var(--mg-line2);border-radius:12px;background:rgb(255 255 255 / .025);box-shadow:inset 0 1px 0 rgb(255 255 255 / .04);text-align:center}
 .mg-node span{display:block;color:var(--mg-muted);font-size:12.5px}.mg-node b{display:block;color:var(--mg-ink);font-size:26px;font-weight:550;letter-spacing:-.03em;font-variant-numeric:tabular-nums}
 .mg-node small{display:block;margin-top:6px;color:var(--mg-muted);font-size:12.5px;line-height:1.5}
 .mg-node-pool{border-color:color-mix(in srgb,var(--mg-accent) 55%,transparent);box-shadow:0 0 0 4px color-mix(in srgb,var(--mg-accent) 8%,transparent)}
@@ -530,7 +539,7 @@ color:var(--mg-ink2);font-size:14px;line-height:1.55}
 .mg-arrow span{position:absolute;left:14px;white-space:nowrap;color:var(--mg-accent);font-size:12.5px;font-weight:550}
 .mg-split{display:grid;grid-template-columns:1fr 1fr;gap:16px;width:100%;max-width:860px}
 .mg-branch{display:flex;flex-direction:column;align-items:center}.mg-branch .mg-node{width:100%;height:100%}
-.mg-leftover{margin-top:16px;width:100%;max-width:860px;padding:12px 16px;border:1px dashed var(--mg-line2);border-radius:12px;color:var(--mg-muted);font-size:13px;text-align:center}
+.mg-leftover{margin-top:16px;width:100%;max-width:860px;padding:10px 16px;border:1px dashed var(--mg-line2);border-radius:12px;color:var(--mg-muted);font-size:13px;text-align:center;text-wrap:balance}
 .mg-leftover b{color:var(--mg-ink)}
 /* table */
 .mg-cardhead{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:flex-end;gap:14px;padding:20px 20px 12px}
@@ -540,14 +549,15 @@ color:var(--mg-ink2);font-size:14px;line-height:1.55}
 .mg table.mg-table{display:table;white-space:nowrap}.mg .mg-table thead{display:table-header-group}.mg .mg-table tbody{display:table-row-group}.mg .mg-table tr{display:table-row}
 .mg-table th,.mg-table td{padding:12px 20px;border-top:1px solid var(--mg-line);text-align:left;vertical-align:top;white-space:nowrap}
 .mg .mg-table th,.mg .mg-table td{background:none}
-.mg-table thead th{color:var(--mg-muted);font-size:12px;font-weight:510;border-top:0}
+.mg-table thead th{color:var(--mg-muted);font-size:12px;font-weight:400;border-top:1px solid var(--mg-line);background:rgb(255 255 255 / .015)}
+.mg-table tbody tr{transition:background-color .15s}.mg .mg-table tbody tr:hover>*{background:rgb(255 255 255 / .025)}
 .mg-table th small,.mg-table td small{display:block;color:var(--mg-muted);font-size:12px;font-weight:400}
 .mg-table tbody th b{color:var(--mg-ink);font-weight:550}
 .mg-card .mg-fine{max-width:none;margin:0;padding:14px 20px 18px;border-top:1px solid var(--mg-line)}
 /* catalog-row select */
 .mg-sel{position:relative}
-.mg-sel-trigger{display:flex;align-items:center;gap:10px;width:100%;min-height:42px;padding:6px 12px;border:1px solid #26272b;border-radius:12px;background:var(--mg-well);color:var(--mg-ink);font:inherit;text-align:left;cursor:pointer}
-.mg-sel-trigger:hover{border-color:#3a3c41}.mg-sel-trigger:focus-visible,.mg-sel-row:focus-visible{outline:2px solid var(--mg-accent);outline-offset:2px}
+.mg-sel-trigger{display:flex;align-items:center;gap:10px;width:100%;min-height:42px;padding:6px 12px;border:1px solid var(--mg-line2);border-radius:10px;background:rgb(255 255 255 / .035);transition:border-color .15s;color:var(--mg-ink);font:inherit;text-align:left;cursor:pointer}
+.mg-sel-trigger:hover{border-color:#45484e}.mg-sel-trigger[aria-expanded=true]{border-color:#5d6168}.mg-sel-trigger:focus-visible,.mg-sel-row:focus-visible{outline:2px solid var(--mg-accent);outline-offset:2px}
 .mg-sel-text{display:flex;flex:1;flex-direction:column;min-width:0}.mg-sel-text b{overflow:hidden;color:var(--mg-ink);font-size:13px;font-weight:510;text-overflow:ellipsis;white-space:nowrap}
 .mg-sel-text small{overflow:hidden;color:var(--mg-muted);font-size:12px;text-overflow:ellipsis;white-space:nowrap}
 .mg-caret{flex:none;color:var(--mg-muted);transition:transform .12s}.mg-sel-trigger[aria-expanded=true] .mg-caret{transform:rotate(180deg)}
@@ -555,7 +565,7 @@ color:var(--mg-ink2);font-size:14px;line-height:1.55}
 background:linear-gradient(180deg,#17181b,#111214);box-shadow:inset 0 1px 0 rgb(255 255 255 / .07),0 2px 4px rgb(0 0 0 / .45),0 24px 48px -14px rgb(0 0 0 / .8)}
 .mg-sel-row{display:flex;align-items:center;gap:12px;min-height:34px;padding:8px 10px;border-radius:8px;cursor:default;outline:none}
 .mg-sel-row+.mg-sel-row{box-shadow:0 -1px 0 #1f2023}.mg-sel-row:hover,.mg-sel-row:focus{background:rgb(255 255 255 / .05);box-shadow:none}
-.mg-sel-row[aria-selected=true] b{text-decoration:underline;text-decoration-color:var(--mg-accent);text-decoration-thickness:2px;text-underline-offset:4px}
+.mg-sel-row[aria-selected=true]{background:rgb(255 255 255 / .04)}.mg-sel-row[aria-selected=true] .mg-sel-text b::after{content:'  ✓';color:var(--mg-ink2)}
 .mg-sel-aside{margin-left:auto;padding-left:8px;color:var(--mg-ink2);font-size:13px;font-variant-numeric:tabular-nums}
 /* rent cards */
 .mg-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:12px;margin-top:14px}
@@ -564,23 +574,27 @@ background:linear-gradient(180deg,#17181b,#111214);box-shadow:inset 0 1px 0 rgb(
 .mg-big{text-align:right}.mg-big b{display:block;color:var(--mg-ink);font-size:30px;font-weight:550;line-height:1;letter-spacing:-.03em;font-variant-numeric:tabular-nums}
 .mg-big small{color:var(--mg-muted);font-size:12px}
 .mg-full .mg-big b{color:var(--mg-bad)}.mg-open .mg-big b{color:var(--mg-ok)}.mg-crowded .mg-big b{color:var(--mg-warn)}
-.mg-full{border-color:color-mix(in srgb,var(--mg-bad) 55%,#000)}
+
 .mg-bar{display:flex;gap:3px}.mg-bar i{flex:1;height:8px;border-radius:2px;background:#1d1e21}.mg-bar i.on{background:var(--mg-accent)}
 .mg-full .mg-bar i.on{background:var(--mg-bad)}
-.mg-status{padding:10px 12px;border-radius:10px;font-size:13px;line-height:1.5}
-.mg-status b{font-weight:600}
-.mg-status-ok{background:color-mix(in srgb,var(--mg-ok) 9%,transparent);color:var(--mg-ok)}
-.mg-status-warn{background:color-mix(in srgb,var(--mg-warn) 10%,transparent);color:var(--mg-warn)}
-.mg-status-bad{background:color-mix(in srgb,var(--mg-bad) 13%,transparent);color:var(--mg-bad);border:1px solid color-mix(in srgb,var(--mg-bad) 40%,transparent)}
+.mg-status{position:relative;padding:10px 12px 10px 30px;border:1px solid var(--mg-line);border-radius:10px;color:var(--mg-ink2);font-size:13px;line-height:1.5}
+.mg-status::before{content:'';position:absolute;left:13px;top:17px;width:6px;height:6px;border-radius:50%;background:var(--mg-muted)}
+.mg-status b{font-weight:550}
+.mg-status-ok{border-color:color-mix(in srgb,var(--mg-ok) 22%,var(--mg-line));background:color-mix(in srgb,var(--mg-ok) 6%,transparent)}.mg-status-ok b{color:var(--mg-ok)}.mg-status-ok::before{background:var(--mg-ok)}
+.mg-status-warn{border-color:color-mix(in srgb,var(--mg-warn) 22%,var(--mg-line));background:color-mix(in srgb,var(--mg-warn) 6%,transparent)}.mg-status-warn b{color:var(--mg-warn)}.mg-status-warn::before{background:var(--mg-warn)}
+.mg-status-bad{border-color:color-mix(in srgb,var(--mg-bad) 28%,var(--mg-line));background:color-mix(in srgb,var(--mg-bad) 7%,transparent)}.mg-status-bad b{color:var(--mg-bad)}.mg-status-bad::before{background:var(--mg-bad)}
 .mg-tiers{display:flex;flex-wrap:wrap;gap:6px}
-.mg-chip{display:inline-flex;align-items:center;min-height:24px;padding:3px 10px;line-height:1.4;border:1px solid var(--mg-line2);border-radius:10px;font-size:12px;color:var(--mg-muted);font-variant-numeric:tabular-nums}
+.mg-chip{display:inline-flex;align-items:center;min-height:24px;padding:2px 10px;line-height:1.4;border:1px solid var(--mg-line2);border-radius:999px;background:rgb(255 255 255 / .02);font-size:12px;color:var(--mg-muted);font-variant-numeric:tabular-nums}
 .mg-chip.mg-ok{color:var(--mg-ok)}.mg-chip.mg-bad{color:var(--mg-bad);border-color:color-mix(in srgb,var(--mg-bad) 45%,transparent)}
 /* stand */
 .mg-find{display:flex;gap:8px}
-.mg-input{flex:1;min-width:0;height:42px;padding:0 14px;border:1px solid #26272b;border-radius:12px;background:var(--mg-well);color:var(--mg-ink);font:13px var(--mg-mono)}
-.mg-input:focus{outline:2px solid var(--mg-accent);outline-offset:1px}
-.mg-btn{height:42px;padding:0 18px;border:1px solid #050506;border-radius:999px;color:#d9dbe0;cursor:pointer;background:linear-gradient(180deg,#2a2c31,#1a1b1e);font:510 13px/1 inherit;font-family:inherit;white-space:nowrap}
-.mg-btn-primary{border-color:#a9abb1;color:#0b0c0e;background:linear-gradient(180deg,#fff 0%,#eceef1 55%,#d9dbe0 100%);box-shadow:inset 0 1px 0 #fff,0 1px 1px rgb(0 0 0 / .55)}
+.mg-input{flex:1;min-width:0;height:40px;padding:0 14px;border:1px solid var(--mg-line2);border-radius:10px;background:var(--mg-field);color:var(--mg-ink);font:13px var(--mg-mono);transition:border-color .15s}
+.mg-input::placeholder{color:#6f737b}.mg-input:hover:not(:focus){border-color:#45484e}.mg-input:focus{outline:none;border-color:#5d6168}
+.mg-btn{height:40px;padding:0 18px;border:1px solid #050506;border-radius:999px;color:#d9dbe0;cursor:pointer;background:linear-gradient(180deg,#2a2c31,#1a1b1e);box-shadow:inset 0 1px 0 rgb(255 255 255 / .1),0 1px 2px rgb(0 0 0 / .6);font:510 13px/1 inherit;font-family:inherit;white-space:nowrap;transition:transform .15s cubic-bezier(.2,.8,.2,1),background .15s,color .15s}
+.mg-btn:hover{color:#fff;background:linear-gradient(180deg,#33353b,#202125)}
+.mg-btn-primary{border-color:#a9abb1;color:#0b0c0e;background:linear-gradient(180deg,#fff 0%,#eceef1 55%,#d9dbe0 100%);box-shadow:inset 0 1px 0 #fff,inset 0 -2px 3px rgb(0 0 0 / .1),0 1px 1px rgb(0 0 0 / .55),0 4px 10px -2px rgb(0 0 0 / .55)}
+.mg-btn-primary:hover{color:#0b0c0e;transform:translateY(-1px);background:linear-gradient(180deg,#fff 0%,#f3f4f6 55%,#e1e3e7 100%)}
+.mg-btn:active{transform:translateY(1px)}
 .mg-link{padding:0;border:0;background:none;color:var(--mg-ink);font:inherit;text-decoration:underline;text-decoration-color:var(--mg-line2);text-underline-offset:3px;cursor:pointer}
 .mg-find+p{margin-top:10px}
 .mg-verdict{display:flex;flex-wrap:wrap;align-items:center;gap:4px;margin-top:18px;padding:12px 14px;border-radius:10px;font-size:14px}
@@ -590,7 +604,8 @@ background:linear-gradient(180deg,#17181b,#111214);box-shadow:inset 0 1px 0 rgb(
 .mg-check li{display:flex;gap:12px;padding:14px 4px;border-top:1px solid var(--mg-line);color:var(--mg-ink2)}
 .mg-check li:first-child{border-top:0}
 .mg-check b{color:var(--mg-ink);font-weight:550}
-.mg-ico{flex:none;width:22px;font-size:15px;line-height:1.4;text-align:center}
+.mg-ico{display:flex;flex:none;margin-top:1px;color:var(--mg-muted)}.mg-ok>.mg-ico{color:var(--mg-ok)}.mg-bad>.mg-ico{color:var(--mg-bad)}.mg-warn>.mg-ico{color:var(--mg-warn)}
+.mg-sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
 .mg-check li>div{flex:1;min-width:0}
 .mg-detail{margin-top:2px;color:var(--mg-muted);font-size:13px}
 .mg-fix{margin-top:8px;padding:10px 12px;border-left:2px solid var(--mg-bad);border-radius:0 8px 8px 0;background:rgb(255 255 255 / .025);font-size:13px}
@@ -603,29 +618,36 @@ background:linear-gradient(180deg,#17181b,#111214);box-shadow:inset 0 1px 0 rgb(
 /* code */
 .mg-codewrap{position:relative;margin-top:10px}
 .mg-code{margin:0;padding:12px 64px 12px 14px;overflow-x:auto;border:1px solid var(--mg-line);border-radius:10px;background:#0b0c0d;color:var(--mg-ink2)}
-.mg-copy{position:absolute;top:8px;right:8px;height:24px;padding:0 10px;border:1px solid #050506;border-radius:999px;background:linear-gradient(180deg,#2a2c31,#1a1b1e);color:#d9dbe0;font:510 11.5px/1 inherit;font-family:inherit;cursor:pointer}
+.mg-copy{position:absolute;top:8px;right:8px;height:24px;padding:0 10px;border:1px solid #050506;border-radius:999px;background:linear-gradient(180deg,#2a2c31,#1a1b1e);box-shadow:inset 0 1px 0 rgb(255 255 255 / .1),0 1px 2px rgb(0 0 0 / .6);color:#d9dbe0;font:510 11.5px/1 inherit;font-family:inherit;cursor:pointer;transition:background .15s,color .15s}
+.mg-copy:hover{color:#fff;background:linear-gradient(180deg,#33353b,#202125)}
 /* steps */
 .mg-steps{display:grid;grid-template-columns:minmax(0,1fr);gap:12px;margin:0;padding:0;list-style:none}
 .mg-steps li{display:flex;gap:16px;min-width:0}
-.mg-num{display:grid;place-items:center;flex:none;width:30px;height:30px;border-radius:50%;background:linear-gradient(180deg,#fff,#d9dbe0);color:#0b0c0e;font-weight:650;font-size:14px}
+.mg-num{display:grid;place-items:center;flex:none;width:28px;height:28px;border:1px solid #050506;border-radius:50%;background:linear-gradient(180deg,#2a2c31,#1a1b1e);box-shadow:inset 0 1px 0 rgb(255 255 255 / .1),0 1px 2px rgb(0 0 0 / .6);color:#d9dbe0;font-weight:550;font-size:12.5px;font-variant-numeric:tabular-nums}
 .mg-stepbody{flex:1;min-width:0}.mg-stepbody>p{margin-top:2px}.mg-stepbody>p.mg-small{margin-top:8px}
 /* timeline */
 .mg-launch{display:flex;flex-wrap:wrap;justify-content:space-between;gap:16px}
 .mg-launch span{display:block;font-size:12.5px}.mg-launch strong{display:block;color:var(--mg-ink);font-size:24px;font-weight:550;letter-spacing:-.03em}
 .mg-count{display:block;color:var(--mg-accent);font-size:24px;font-weight:550;letter-spacing:-.03em;font-variant-numeric:tabular-nums}
-.mg-timeline{position:relative;margin:18px 0 0;padding:0 0 0 22px;list-style:none}
-.mg-timeline::before{content:'';position:absolute;left:5px;top:8px;bottom:8px;width:2px;background:var(--mg-line)}
-.mg-timeline li{position:relative;display:grid;grid-template-columns:230px 1fr;gap:4px 18px;padding:10px 0}
-.mg-timeline li::before{content:'';position:absolute;left:-22px;top:16px;width:12px;height:12px;border-radius:50%;border:2px solid var(--mg-line2);background:#08090a}
+.mg-timeline{position:relative;margin:20px 0 0;padding:0 0 0 28px;list-style:none}
+.mg-timeline::before{content:'';position:absolute;left:6px;top:18px;bottom:18px;width:2px;border-radius:1px;background:var(--mg-line)}
+.mg-timeline li{position:relative;display:grid;grid-template-columns:220px 1fr;gap:2px 24px;padding:9px 0;line-height:22px}
+.mg-timeline li::before{content:'';position:absolute;left:-28px;top:14px;width:14px;height:14px;border-radius:50%;border:2px solid var(--mg-line2);background:#08090a;box-sizing:border-box}
+.mg-timeline li>div>b{display:flex;flex-wrap:wrap;align-items:center;gap:8px;color:var(--mg-ink);font-weight:510}.mg-timeline .mg-tag{margin-left:0}
 .mg-timeline li.past::before{background:var(--mg-line2)}.mg-timeline li.next::before{border-color:var(--mg-accent);background:var(--mg-accent);box-shadow:0 0 0 4px color-mix(in srgb,var(--mg-accent) 20%,transparent)}
 .mg-timeline time{color:var(--mg-ink);font-weight:550;font-variant-numeric:tabular-nums}.mg-timeline li.past time,.mg-timeline li.past b{color:var(--mg-muted)}
 /* faq */
+.mg-more>summary{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:4px 16px;padding:18px 48px 18px 20px;cursor:pointer;list-style:none;position:relative}
+.mg-more>summary::-webkit-details-marker{display:none}.mg-more>summary .mg-muted{font-size:13px}
+.mg-more>summary::after,.mg-faq summary::after{content:'';position:absolute;right:20px;top:50%;width:7px;height:7px;margin-top:-6px;border-right:1.5px solid var(--mg-muted);border-bottom:1.5px solid var(--mg-muted);transform:rotate(45deg);transition:transform .2s cubic-bezier(.2,.8,.2,1)}
+.mg-more[open]>summary::after,.mg-faq details[open] summary::after{transform:rotate(225deg);margin-top:-2px}
+.mg-more-body{padding:0 20px 20px}.mg-more-body .mg-scroll{margin:14px -20px 0}
 .mg-faq{display:grid;gap:8px}
 .mg-faq details{padding:0}
-.mg-faq summary{position:relative;padding:15px 44px 15px 18px;color:var(--mg-ink);font-weight:510;cursor:pointer;list-style:none}
+.mg-faq summary{position:relative;padding:15px 44px 15px 18px;color:var(--mg-ink);font-weight:510;cursor:pointer;list-style:none;border-radius:14px;transition:background-color .15s}
+.mg-faq summary:hover{background:rgb(255 255 255 / .02)}
 .mg-faq summary::-webkit-details-marker{display:none}
-.mg-faq summary::after{content:'+';position:absolute;right:18px;top:12px;color:var(--mg-muted);font-size:18px}
-.mg-faq details[open] summary::after{content:'−'}
+
 .mg-faq details p{padding:0 18px 16px;color:var(--mg-ink2);max-width:80ch}
 @media (max-width:720px){
 .mg-split{grid-template-columns:1fr;gap:0}.mg-node b{font-size:22px}
