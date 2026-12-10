@@ -127,8 +127,10 @@ export async function rosterCandidatesV2(sql: SQL, live: readonly Live[], now: n
     progress.set(miner.hotkey, 'Check your latest liveness observation and SSH hardware result in the provider portal.');
     const [row] = await sql`SELECT r.registered_at,h.ok,h.checked_at,h.gpus,
       EXISTS(SELECT 1 FROM subnet_checks l WHERE l.hotkey=${miner.hotkey} AND l.kind='liveness' AND l.ok AND l.created_at>=${new Date(now - 15 * 60_000)}) live,
-      EXISTS(SELECT 1 FROM subnet_checks c WHERE c.hotkey=${miner.hotkey} AND NOT c.ok AND c.kind NOT IN('liveness','admission')
-        AND coalesce(c.detail,'') NOT LIKE 'admission:%' AND c.created_at>=${new Date(now - DAY_MS)}) recent_failure,
+      (SELECT coalesce(bool_or(c.kind<>'verifier' OR c.detail IS DISTINCT FROM 'known_answer_failed'),false)
+        OR count(*) FILTER (WHERE c.kind='verifier' AND c.detail='known_answer_failed')>=2
+        FROM subnet_checks c WHERE c.hotkey=${miner.hotkey} AND NOT c.ok AND c.kind NOT IN('liveness','admission')
+          AND coalesce(c.detail,'') NOT LIKE 'admission:%' AND c.created_at>=${new Date(now - DAY_MS)}) recent_failure,
       (SELECT count(*) FILTER(WHERE l.ok)::int FROM subnet_checks l WHERE l.hotkey=${miner.hotkey} AND l.kind='liveness' AND l.created_at>=${new Date(now - WEEK_MS)}) up,
       (SELECT count(*) FILTER(WHERE x.ok)::float8/nullif(count(*),0) FROM subnet_hardware_results x WHERE x.hotkey=${miner.hotkey} AND x.mode='active' AND x.checked_at>=${new Date(now - WEEK_MS)}) ssh,
       (SELECT floor(extract(epoch FROM ${new Date(now)}::timestamptz-min(x.checked_at))/86400)::int FROM subnet_hardware_results x WHERE x.hotkey=${miner.hotkey} AND x.mode='active' AND x.ok) ssh_days,
