@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, beforeEach, expect, test } from 'bun:test';
 import {
-  CLASS_UNITS, LOAD, LoadTester, comparableWitness, corroboratePeer, ceilingUnits, evaluateLevel, hardwareKey, ladder, parseTable, provenAt, provenLevel, provenUnits,
+  CLASS_UNITS, LOAD, LoadTester, comparableWitness, corroboratePeer, supportsNegativeVerdict, ceilingUnits, evaluateLevel, hardwareKey, ladder, parseTable, provenAt, provenLevel, provenUnits,
   type LoadTestHub, type LoadTestMiner, type Referee, type StreamResult,
 } from '../src/load-test';
 import { memberCap, planRosterV2, rosterScoresV2, sizeTargets, unitsFor, validateV2, type TierTarget, type V2Candidate } from '../src/emissions-v2';
@@ -198,6 +198,10 @@ test('only legacy mismatch results are due for an immediate re-test on upgrade',
   expect(versionFour.due('a', QWEN, row.hardware)).toBe(true);
   await sql`UPDATE subnet_load_tests SET levels='[{"level":1,"comparison_version":5}]'::jsonb`;
   await sql`UPDATE subnet_load_tests SET levels='[{"level":1,"comparison_version":6}]'::jsonb`;
+  const versionSix = tester(fleet, ['rtx5090']);
+  await versionSix.refresh();
+  expect(versionSix.due('a', QWEN, row.hardware)).toBe(true);
+  await sql`UPDATE subnet_load_tests SET levels='[{"level":1,"comparison_version":7}]'::jsonb`;
   const restarted = tester(fleet, ['rtx5090']);
   await restarted.refresh();
   expect(restarted.due('a', QWEN, row.hardware)).toBe(false);
@@ -374,4 +378,16 @@ test('an operator retest bypasses cooldown once without bypassing normal schedul
   const restarted = new LoadTester(sql,fleet,honestReferee,hw(['rtx5090']),options);
   await restarted.refresh();
   expect(restarted.due('a',QWEN,t.hardware)).toBe(false);
+});
+
+test('load-test distance ignores batching noise confined to the tail and preserves material changes', () => {
+  const positions = Array.from({length:12},(_,i)=>({token:'t'+i,top:[
+    {token:'t'+i,logprob:-.05},{token:'a',logprob:-3},{token:'b',logprob:-12},
+    {token:'c',logprob:-13},{token:'d',logprob:-14}]}));
+  const frames = positions.map(p=>({choices:[{logprobs:{content:[{token:p.token,logprob:-.05,top_logprobs:p.top}]}}]}));
+  const tail = positions.map(p=>({...p,top:p.top.map((t,i)=>({...t,logprob:t.logprob-(i>=2?2:0)}))}));
+  expect(supportsNegativeVerdict(frames,tail)).toBe(false);
+  const changed = tail.map(p=>({...p,top:p.top.map((t,i)=>({...t,logprob:t.logprob-(i===0?1.25:0)}))}));
+  expect(supportsNegativeVerdict(frames,changed)).toBe(true);
+  expect(supportsNegativeVerdict(frames,tail.map(p=>({...p,token:'outside'})))).toBe(true);
 });

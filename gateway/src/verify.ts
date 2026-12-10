@@ -139,7 +139,7 @@ export function positionsFromChunks(chunks: unknown[]): Position[] {
   return out;
 }
 
-export function compareProbe(reference: Position[], observed: Position[]) {
+export function compareProbe(reference: Position[], observed: Position[], tailFloor?: number) {
   let prefix = 0, overlapSum = 0, distSum = 0, distN = 0;
   const n = Math.min(reference.length, observed.length);
   for (let i = 0; i < n; i++) {
@@ -147,8 +147,14 @@ export function compareProbe(reference: Position[], observed: Position[]) {
     const refSet = new Map(ref.top.map(t => [t.token, t.logprob]));
     const gotSet = new Map(got.top.map(t => [t.token, t.logprob]));
     const union = new Set([...refSet.keys(), ...gotSet.keys()]);
+    if (tailFloor !== undefined) for (const token of union) {
+      if (token !== ref.token && token !== got.token &&
+          Math.max(refSet.get(token) ?? -Infinity, gotSet.get(token) ?? -Infinity) < tailFloor) union.delete(token);
+    }
     let shared = 0;
-    for (const [token, lp] of gotSet) if (refSet.has(token)) { shared++; distSum += Math.abs(lp - refSet.get(token)!); distN++; }
+    for (const token of union) if (refSet.has(token) && gotSet.has(token)) {
+      shared++; distSum += Math.abs(gotSet.get(token)! - refSet.get(token)!); distN++;
+    }
     overlapSum += union.size ? shared / union.size : 0;
     prefix++;
     if (ref.token !== got.token) break;
@@ -241,9 +247,9 @@ export interface Agreement { pass: boolean; compared: number; overlap: number; d
  * divergence: the miner's chosen token is in the verifier's top-5, and the two top-5 distributions
  * overlap with close log-probabilities. After a divergence the contexts differ, so comparison stops.
  */
-export function agreement(trusted: Position[], miner: Position[], t: Thresholds = DEFAULT_THRESHOLDS): Agreement {
+export function agreement(trusted: Position[], miner: Position[], t: Thresholds = DEFAULT_THRESHOLDS, tailFloor?: number): Agreement {
   if (!trusted.length || !miner.length) return { pass: false, compared: 0, overlap: 0, distance: Infinity, outside: 0, reason: 'no_logprobs' };
-  const r = compareProbe(trusted, miner);
+  const r = compareProbe(trusted, miner, tailFloor);
   let outside = 0;
   for (let i = 0; i < r.prefix; i++) if (!trusted[i].top.some(x => x.token === miner[i].token)) outside++;
   const overlap = r.overlapSum / r.prefix, distance = r.distN ? r.distSum / r.distN : Infinity;
