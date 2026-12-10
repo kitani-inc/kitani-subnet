@@ -293,3 +293,31 @@ test('served jobs record the ZDR flag, customer country and normalized TTFT once
   expect(rows).toEqual([{job_id: 'ev-1', zdr: true, region: 'US', t: 812}, {job_id: 'ev-2', zdr: false, region: null, t: null},
     {job_id: 'ev-old', zdr: null, region: null, t: null}]);
 });
+
+test('a sole ZDR miner credits proven units across a vacant reserve while a second miner gets its own share', () => {
+  const target = only(QWEN,'zdr',1,1);
+  const primary = cand({zdr:true,provenSlots:8,ceilingUnits:2,uptime7d:1});
+  const solo = planRosterV2(epoch,target,[primary]);
+  expect(solo.members).toMatchObject([{hotkey:primary.hotkey,role:'primary',units:2}]);
+  expect(validateV2(solo)).toBe(solo);
+  const paired = planRosterV2(epoch+20,target,[primary,cand({zdr:true,uptime7d:.9})],{previous:solo});
+  expect(paired.members.map(m=>[m.role,m.units])).toEqual([['primary',1],['reserve',1]]);
+  expect(validateV2(paired)).toBe(paired);
+});
+
+test('low-demand ZDR retention uses existing proven capacity and preserves observed safety and performance gates', () => {
+  const target = only(QWEN,'zdr',1,1);
+  const incumbent = cand({zdr:true});
+  const previous = planRosterV2(epoch,target,[incumbent]);
+  const quiet = {...incumbent,requests:0,success:0,p95Seconds:0,ttftP95Ms:null};
+  const plan = (c: V2Candidate, targets=target) => planRosterV2(epoch+20,targets,[c],{previous});
+  expect(plan(quiet).members).toHaveLength(1);
+  expect(plan({...quiet,hotkey:'new-key'}).members).toHaveLength(0);
+  expect(plan({...quiet,gpus:['changed']}).members).toHaveLength(0);
+  expect(plan({...quiet,provenSlots:0}).members).toHaveLength(0);
+  expect(plan({...quiet,unhealthy:true}).members).toHaveLength(0);
+  expect(plan({...quiet,requests:10,success:.9,p95Seconds:10}).members).toHaveLength(0);
+  expect(plan({...quiet,ttftP95Ms:V2.ttftBarMs+1}).members).toHaveLength(0);
+  expect(plan(quiet,target.map(t=>({...t,p99:1}))).members).toHaveLength(0);
+  expect(plan(quiet,only(QWEN,'open',1,1)).members).toHaveLength(0);
+});

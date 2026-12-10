@@ -1,9 +1,9 @@
 import type { SQL } from 'bun';
 import { isBlockedMiner } from './miner-bans';
 import {
-  V2, V2_POLICY, MODEL_SPECS, TIERS, beatingNow, cleanStreak, compareCandidates, epochsFor, rankKey, concurrencyStats, groupKey, planRosterV2, publicRosterV2,
+  V2, V2_POLICY, MODEL_SPECS, TIERS, beatingNow, cleanStreak, compareCandidates, epochsFor, rankKey, concurrencyStats, groupKey, planRosterV2, retainsLowDemandZdr, publicRosterV2,
   qualification, readyChallenges, sizeTargets, updateChallenges, validateV2,
-  type Demand, type Tier, type V2Candidate, type V2Roster, unitsFor,
+  type Demand, type Tier, type TierTarget, type V2Candidate, type V2Roster, unitsFor,
 } from './emissions-v2';
 import { CLASS_UNITS, LOAD, ceilingUnits, hardwareKey, provenAt, type Proven } from './load-test';
 
@@ -214,6 +214,8 @@ export class PaidRostersV2 {
   quality?: (hotkey: string, model: string) => {service_ms: number | null; deprioritized: boolean};
   persons?: () => Promise<ReadonlyMap<string, string>>;
   private running = false; private lastPreview = 0; private frozen = false;
+  private evidencePrevious?: V2Roster;
+  private evidenceTargets: TierTarget[] = [];
   private candidates: V2Candidate[] = []; private progress = new Map<string, string>();
   private challenges = new Map<string, number>(); private demand: Demand[] = [];
   private poolPerEpoch = 0; private cash7d = new Map<string, number>();
@@ -297,6 +299,7 @@ export class PaidRostersV2 {
         const [day] = await this.sql`SELECT coalesce(sum(delta) FILTER(WHERE delta>0),0)::float8 usd FROM subnet_funding_events WHERE occurred_at>=${new Date(now - DAY_MS)}`;
         this.revenue24h = Math.round(Number(day.usd) / 1e4) / 100;
       }
+      this.evidencePrevious = previous; this.evidenceTargets = targets;
       this.candidates = candidates; this.progress = progress; this.challenges = challenges; this.demand = demand;
       this.lastPreview = now;
     } finally { this.running = false; }
@@ -342,9 +345,13 @@ export class PaidRostersV2 {
       total_usd_day: r(units * perUnit + traffic + leftover), per_unit_usd_day: r(perUnit), pool_usd_day: r(perDay)};
   }
 
+  private retainsZdr(c: V2Candidate) {
+    return retainsLowDemandZdr(c,this.evidenceTargets.find(t=>t.model===c.model && t.tier==='zdr'),this.evidencePrevious);
+  }
+
   private ranked(model: string, tier: Tier) {
     const slots = MODEL_SPECS.find(s => s.model === model)!.slots;
-    return this.candidates.filter(c => c.model === model && (tier === 'open' || c.zdr) && !qualification(c, this.o.barMs))
+    return this.candidates.filter(c => c.model === model && (tier === 'open' || c.zdr) && !qualification(c, this.o.barMs, tier === 'zdr' && this.retainsZdr(c)))
       .sort((a, b) => compareCandidates(a, b, slots));
   }
 
@@ -352,7 +359,8 @@ export class PaidRostersV2 {
     const plan = this.preview;
     const evidence = this.candidates.filter(c => c.hotkey === hotkey).map(c => {
       const member = plan?.members.find(m => m.hotkey === hotkey && m.model === c.model);
-      const fail = qualification(c, this.o.barMs);
+      const retained = this.retainsZdr(c);
+      const fail = qualification(c, this.o.barMs, retained);
       const tiers = TIERS.filter(t => t === 'open' || c.zdr).map(tier => {
         const rank = this.ranked(c.model, tier).findIndex(x => x.hotkey === hotkey);
         const since = this.challenges.get(`${groupKey(c.model, tier)}|${hotkey}`);
@@ -362,7 +370,7 @@ export class PaidRostersV2 {
       const units = member?.units ?? (fail ? 0 : unitsFor(c.model, c.provenSlots, c.ceilingUnits));
       return {model: c.model, load_test: loadTestOf(c), assigned: member ? {tier: member.tier, role: member.role, rank: member.rank, units: member.units, incumbent: member.incumbent} : null,
         tiers, qualification: fail ?? 'Qualified for selection', qualified: !fail,
-        progress: {requests: c.requests, required_requests: V2.minRequests, success: c.success, p95_completion_seconds: c.p95Seconds, observed_slots: c.observedSlots,
+        progress: {requests: c.requests, required_requests: retained ? 0 : V2.minRequests, success: c.success, p95_completion_seconds: c.p95Seconds, observed_slots: c.observedSlots,
           evidence_since: c.evidenceSince ?? null, carried_from_previous_hardware: !!c.evidenceCarried},
         uptime_7d: c.uptime7d, ssh_pass_rate_7d: c.sshPassRate, gpu_work_rate_7d: c.gpuWorkRate,
         normalized_ttft_ms: {p95: c.ttftP95Ms, median: c.ttftMedianMs, basis: c.latencyBasis, bar_p95: this.o.barMs},
@@ -377,7 +385,7 @@ export class PaidRostersV2 {
     const own = this.candidates.filter(c => c.hotkey === hotkey);
     if (!own.length) return null;
     const member = this.preview?.members.find(m => m.hotkey === hotkey);
-    const c = (member && own.find(x => x.model === member.model)) ?? own.find(x => !qualification(x, this.o.barMs)) ?? own[0];
+    const c = (member && own.find(x => x.model === member.model)) ?? own.find(x => !qualification(x, this.o.barMs, this.retainsZdr(x))) ?? own[0];
     const tier: Tier = member?.tier ?? (c.zdr ? 'zdr' : 'open');
     const vest = epochsFor(V2.vestMs, this.epochMs), hours = (e: number) => Math.round(e * this.epochMs / 3_600_000);
     const target = this.preview?.targets.find(t => t.model === c.model && t.tier === tier);

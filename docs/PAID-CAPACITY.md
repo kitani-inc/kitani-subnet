@@ -134,6 +134,12 @@ minimum leaves at least one reference position for a second holder, so every gro
 **reserve**. A big card can therefore fill several reference positions: a B300 proving 16 Qwen streams fills
 3 of a 4-unit group, and the next-ranked miner fills the fourth.
 
+If a ZDR group has only one qualified available miner, that miner can fill
+otherwise vacant reserve units up to its proven capacity and the group
+target. Those units still belong to the same primary. When a second miner
+qualifies for a new term, the usual per-miner cap leaves room for redundancy.
+Each hotkey and GPU still holds at most one assignment.
+
 ## Two tiers
 
 Every model has two separately sized groups of positions.
@@ -214,7 +220,14 @@ A candidate must pass all of these checks. None of them is a ranking.
    timed requests in total the check fails. The bar is pass/fail, so a miner far from the Atlanta gateway is
    not ranked lower for distance once it clears the bar.
 
-### Moving to the same GPU class
+#A seated ZDR miner can retain its assignment when its model's ZDR p99
+concurrency is zero and customer traffic is too sparse to meet the sample
+minimum. The same hotkey, owner and verified GPU set must still qualify.
+The gateway still requires current identity, agreement, hardware, liveness and
+a passing load test. Available completion and latency evidence still applies.
+New ZDR applicants and open positions use the normal paid-request minimum.
+
+## Moving to the same GPU class
 
 Rented GPUs are often reclaimed, so a miner that re-registers on identical hardware does not start again
 from zero requests. The evidence window reaches back before the new registration when all of these hold:
