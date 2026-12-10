@@ -715,6 +715,9 @@ test('v2 evidence carry-over from the database: same class, new test at or above
       await sql`INSERT INTO subnet_funding_events(job_id,delta,funded_at,occurred_at) VALUES(${id},1000000,${new Date(start)},${new Date(start)})`;
     }
   }
+  // One noisy known-answer probe is insufficient to block a miner.
+  await sql`INSERT INTO subnet_checks(hotkey,epoch,kind,ok,model,detail,created_at)
+    VALUES(${cases[0][0]},1,'verifier',false,${QWEN},'known_answer_failed',${new Date(now-H)})`;
   const live = cases.map(([hotkey]) => ({hotkey, owner: hotkey.replace('5', '6'), models: [QWEN]}));
   const out = await rosterCandidatesV2(sql, live, now, new Map(), {livenessSeconds: 300, wallets: []});
   const by = new Map(out.map(c => [c.hotkey, c]));
@@ -726,4 +729,12 @@ test('v2 evidence carry-over from the database: same class, new test at or above
   expect(by.get(cases[2][0])).toMatchObject({requests: 5, evidenceCarried: false});
   // No test on the new hardware yet: nothing carries over, and the old level does not count.
   expect(by.get(cases[3][0])).toMatchObject({requests: 5, evidenceCarried: false, provenSlots: 0});
+  await sql`INSERT INTO subnet_checks(hotkey,epoch,kind,ok,model,detail,created_at)
+    VALUES(${cases[0][0]},1,'verifier',false,${QWEN},'known_answer_failed',${new Date(now-H/2)}),
+          (${cases[1][0]},1,'verifier',false,${QWEN},'verifier_lied',${new Date(now-H/2)})`;
+  const progress = new Map<string,string>();
+  const eligible = await rosterCandidatesV2(sql,live,now,progress,{livenessSeconds:300,wallets:[]});
+  expect(eligible.some(c=>c.hotkey===cases[0][0] || c.hotkey===cases[1][0])).toBe(false);
+  expect(progress.get(cases[0][0])).toContain('failed verification');
+  expect(progress.get(cases[1][0])).toContain('failed verification');
 });
