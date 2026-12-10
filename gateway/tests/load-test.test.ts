@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, beforeEach, expect, test } from 'bun:test';
 import {
-  CLASS_UNITS, LOAD, LoadTester, comparableWitness, corroboratePeer, supportsNegativeVerdict, ceilingUnits, evaluateLevel, hardwareKey, ladder, parseTable, provenAt, provenLevel, provenUnits,
+  CLASS_UNITS, LOAD, LoadTester, comparableWitness, corroboratePeer, supportsNegativeVerdict, replayLoadBatch, ceilingUnits, evaluateLevel, hardwareKey, ladder, parseTable, provenAt, provenLevel, provenUnits,
   type LoadTestHub, type LoadTestMiner, type Referee, type StreamResult,
 } from '../src/load-test';
 import { memberCap, planRosterV2, rosterScoresV2, sizeTargets, unitsFor, validateV2, type TierTarget, type V2Candidate } from '../src/emissions-v2';
@@ -202,6 +202,10 @@ test('only legacy mismatch results are due for an immediate re-test on upgrade',
   await versionSix.refresh();
   expect(versionSix.due('a', QWEN, row.hardware)).toBe(true);
   await sql`UPDATE subnet_load_tests SET levels='[{"level":1,"comparison_version":7}]'::jsonb`;
+  const versionSeven = tester(fleet, ['rtx5090']);
+  await versionSeven.refresh();
+  expect(versionSeven.due('a', QWEN, row.hardware)).toBe(true);
+  await sql`UPDATE subnet_load_tests SET levels='[{"level":1,"comparison_version":8}]'::jsonb`;
   const restarted = tester(fleet, ['rtx5090']);
   await restarted.refresh();
   expect(restarted.due('a', QWEN, row.hardware)).toBe(false);
@@ -390,4 +394,15 @@ test('load-test distance ignores batching noise confined to the tail and preserv
   const changed = tail.map(p=>({...p,top:p.top.map((t,i)=>({...t,logprob:t.logprob-(i===0?1.25:0)}))}));
   expect(supportsNegativeVerdict(frames,changed)).toBe(true);
   expect(supportsNegativeVerdict(frames,tail.map(p=>({...p,token:'outside'})))).toBe(true);
+});
+
+test('matched replay keeps sample index and rejects serialized witness streams',async()=>{
+  const fleet = new Fleet();
+  fleet.add('witness',{capacity:4});
+  const batch={bodies:[{messages:[{content:'short'}]},{messages:[{content:'chosen sample'}]}],offsets:[0,8],index:1};
+  const observed=await replayLoadBatch(fleet,'witness',batch);
+  expect(observed?.length).toBe(12);
+  expect((observed?.[0] as any).choices[0].delta.content).toBe('t13_0');
+  fleet.serialize=true;
+  expect(await replayLoadBatch(fleet,'witness',batch)).toBeNull();
 });
