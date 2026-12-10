@@ -357,3 +357,21 @@ test('staggering avoids shared prefill while still requiring overlapping decode'
   expect(serialized!.proven).toBe(1);
   expect(serialized!.levels.at(-1)?.reason).toBe('decode_did_not_overlap');
 });
+
+test('an operator retest bypasses cooldown once without bypassing normal scheduling afterward', async () => {
+  const fleet = new Fleet();
+  fleet.add('a',{capacity:4,advertised:4});
+  const t = target('a',1,4);
+  await tester(fleet,['rtx5090']).runGroup([t]);
+  const after = Date.now()+1;
+  await Bun.sleep(5);
+  const options = {startGapMs:0, retest:{hotkey:'a',model:QWEN,after},log:()=>{}};
+  const queued = new LoadTester(sql,fleet,honestReferee,hw(['rtx5090']),options);
+  await queued.refresh();
+  expect(queued.due('a',QWEN,t.hardware)).toBe(true);
+  expect((await queued.runGroup([t]))[0]).toMatchObject({conclusive:true});
+  expect(queued.due('a',QWEN,t.hardware)).toBe(false);
+  const restarted = new LoadTester(sql,fleet,honestReferee,hw(['rtx5090']),options);
+  await restarted.refresh();
+  expect(restarted.due('a',QWEN,t.hardware)).toBe(false);
+});

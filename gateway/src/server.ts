@@ -380,7 +380,16 @@ if (loadTable?.ok && process.env.KITANI_LOAD_TESTS !== 'off') {
   };
   const startGapMs = Number(process.env.KITANI_LOAD_TEST_START_GAP_MS ?? 500);
   if (!Number.isSafeInteger(startGapMs) || startGapMs < 0 || startGapMs > 2000) throw new Error('Invalid KITANI_LOAD_TEST_START_GAP_MS');
-  loadTester = new LoadTester(sql, hub, referee, hardware, {ceilings, floors, startGapMs, persons: () => persons});
+  const requested = process.env.KITANI_LOAD_TEST_RETEST?.split('|');
+  let retest: {hotkey:string; model:string; after:number} | undefined;
+  if (requested) {
+    const [hotkey,model,date] = requested;
+    const after = Date.parse(date ?? '');
+    if (requested.length !== 3 || !/^[1-9A-HJ-NP-Za-km-z]{48}$/.test(hotkey ?? '') || !model || !Number.isFinite(after) || after > Date.now())
+      throw new Error('Invalid KITANI_LOAD_TEST_RETEST');
+    retest = {hotkey,model,after};
+  }
+  loadTester = new LoadTester(sql, hub, referee, hardware, {ceilings, floors, startGapMs, retest, persons: () => persons});
   loadTester.barMs = v2Bar;
   loadTester.start();
   console.info(JSON.stringify({event:'load_tests',ceilings,floors,max_groups:LOAD.maxGroups,max_streams:LOAD.maxStreams}));

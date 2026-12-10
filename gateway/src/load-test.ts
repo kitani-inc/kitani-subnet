@@ -245,7 +245,7 @@ export class LoadTester {
   constructor(private sql: SQL, private hub: LoadTestHub, private referee: Referee,
     private hardware: (hotkey: string) => Promise<Hardware | undefined>,
     private o: {ceilings?: Readonly<Record<string, number>>; floors?: Readonly<Record<string, number>>; now?: () => number;
-      startGapMs?: number; log?: (e: Record<string, unknown>) => void; persons?: () => ReadonlyMap<string, string>} = {}) {}
+      startGapMs?: number; retest?: {hotkey:string; model:string; after:number}; log?: (e: Record<string, unknown>) => void; persons?: () => ReadonlyMap<string, string>} = {}) {}
 
   private now() { return (this.o.now ?? Date.now)(); }
   private log(e: Record<string, unknown>) { (this.o.log ?? (x => console.info(JSON.stringify(x))))(e); }
@@ -264,7 +264,7 @@ export class LoadTester {
     if (!chunks) return 'unavailable';
     const trusted = positionsFromChunks(chunks).slice(0, 12);
     const {metrics: m, verdict} = comparisonEvidence(trusted, sample.positions);
-    this.log({event: 'load_test_comparison', hotkey: target.hotkey, model: target.model, sample: (sample.body.messages as {content: string}[])[0].content.match(/reference ([a-f0-9]+)/)?.[1], compared: m.compared,
+    this.log({event: 'load_test_comparison', concurrency: sample.level, hotkey: target.hotkey, model: target.model, sample: (sample.body.messages as {content: string}[])[0].content.match(/reference ([a-f0-9]+)/)?.[1], compared: m.compared,
       candidate_tokens: sample.positions.slice(0, 12).map(x => x.token.slice(0, 80)), referee_tokens: trusted.map(x => x.token.slice(0, 80)),
       referee_positions: trusted.length, overlap: m.overlap, distance: m.distance, outside: m.outside, reason: m.reason});
     return verdict;
@@ -273,9 +273,17 @@ export class LoadTester {
   /** Latest conclusive result per `hotkey|model`, for the public lookup. */
   result(hotkey: string, model: string) { return this.latest.get(`${hotkey}|${model}`); }
 
+  private requested(hotkey: string, model: string) {
+    const request = this.o.retest;
+    const key = `${hotkey}|${model}`;
+    return !!request && request.hotkey === hotkey && request.model === model &&
+      (this.latest.get(key)?.testedAt ?? 0) < request.after && !this.next.has(key);
+  }
+
   /** Due when untested on the current hardware, or past its randomized re-test time. Inconclusive attempts retry after 30 minutes. */
   due(hotkey: string, model: string, hardware: string) {
     const k = `${hotkey}|${model}`, last = this.latest.get(k), now = this.now();
+    if (this.requested(hotkey,model)) return true;
     const at = this.next.get(k) ?? (last && !last.legacyMismatch ? last.testedAt + LOAD.retestMinMs + randomInt(LOAD.retestMaxMs - LOAD.retestMinMs) : 0);
     this.next.set(k, at);
     return !last || last.hardware !== hardware || now >= at;
@@ -306,7 +314,7 @@ export class LoadTester {
     // Once attempted, normal backoff and oldest-due ordering apply.
     const priority = (t: Target) => {
       const key = `${t.hotkey}|${t.model}`;
-      return !this.next.has(key) && this.latest.get(key)?.legacyMismatch ? 1 : 0;
+      return this.requested(t.hotkey,t.model) ? 2 : this.latest.get(key)?.legacyMismatch ? 1 : 0;
     };
     due.sort((a, b) => priority(b) - priority(a) || this.dueSince.get(a.hotkey)! - this.dueSince.get(b.hotkey)! || randomInt(3) - 1);
     const persons = this.o.persons?.() ?? new Map<string, string>();
