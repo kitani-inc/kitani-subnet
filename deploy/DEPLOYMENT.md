@@ -228,3 +228,10 @@ Load tests default to a 500 ms gap between request starts, configurable via
 `KITANI_LOAD_TEST_START_GAP_MS` (0–2000). Recorded level results include start
 offsets. All measured decode intervals must overlap to pass a concurrent
 level. Older output mismatches become due for retest on upgrade.
+
+For an audited priority retest within the existing idle-capacity rules, set
+`KITANI_LOAD_TEST_RETEST=HOTKEY|MODEL|UTC_CUTOFF` on the gateway. The cutoff
+must be in the past and later than the result being reviewed. A newer
+conclusive result satisfies the request across restarts, while an
+inconclusive attempt follows the usual retry backoff. Remove the variable
+at the next planned deploy. No historical test rows are changed.
