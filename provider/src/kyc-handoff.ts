@@ -1,3 +1,4 @@
+import { fraudEvent } from './fraud-events';
 import type { SQL } from 'bun';
 import { createHmac, randomBytes, randomInt, timingSafeEqual } from 'node:crypto';
 import { sha256hex } from './crypto';
@@ -78,6 +79,7 @@ export async function kycHandoffRoute(r:Request, ctx:Context):Promise<Response|u
       await tx`UPDATE provider_kyc_handoffs SET revoked=true WHERE attempt_id=${attempt.id} AND NOT revoked`;
       const [h]=await tx`INSERT INTO provider_kyc_handoffs(attempt_id,qr_digest,desktop_session_digest,desktop_country)
         VALUES(${attempt.id},${sha256hex(qr)},${digest},${country}) RETURNING id,expires_at`;
+      await fraudEvent(tx,r,'handoff_created',{coldkey:actor.coldkey,binding,attempt:attempt.id});
       return reply({id:h.id,token:qr,expiresAt:h.expires_at});
     });
   }
@@ -105,6 +107,8 @@ export async function kycHandoffRoute(r:Request, ctx:Context):Promise<Response|u
           WHERE external_user_id=${attempt.id} AND coldkey=${actor.coldkey} AND (status IN ('pending','retry') OR (status='review' AND reason='awaiting_activation'))`;
         await tx`UPDATE provider_kyc_handoffs SET revoked=true WHERE id=${m[1]}`;
       }
+      if (paired && !paired.revoked) await fraudEvent(tx,r,paired.external_referral?'handoff_held':'handoff_approved',{
+        coldkey:actor.coldkey,binding,attempt:attempt.id,labels:paired.external_referral?['external_referral']:[]});
       return paired;
     });
     if(!h || h.revoked) throw invalid();
@@ -123,13 +127,18 @@ async function mobileRequest(r:Request,path:string,{sql,sumsub,environment,entry
     const mobile=randomBytes(32).toString('base64url');
     const code=String(randomInt(1_000_000)).padStart(6,'0');
     const client=kycClient(r);
-    const [h]=await sql`UPDATE provider_kyc_handoffs h SET claimed_at=now(),external_referral=${external}, mobile_digest=${sha256hex(mobile)},mobile_country=${client.country},
+    await sql.begin(async tx=>{
+    const [h]=await tx`UPDATE provider_kyc_handoffs h SET claimed_at=now(),external_referral=${external}, mobile_digest=${sha256hex(mobile)},mobile_country=${client.country},
       mobile_ip=${client.ip},mobile_browser=${client.browser},code_digest=encode(sha256(convert_to(h.id::text||':'||${code},'UTF8')),'hex'),
       expires_at=now()+interval '2 minutes'
       FROM provider_kyc_attempts a,provider_operator_sessions s WHERE h.qr_digest=${sha256hex(token)} AND h.claimed_at IS NULL
       AND NOT h.revoked AND h.expires_at>now() AND a.id=h.attempt_id AND a.environment=${environment} AND a.activated_at IS NULL AND a.expires_at>now()
-      AND s.digest=h.desktop_session_digest AND s.coldkey=a.coldkey AND s.expires_at>now() RETURNING h.id`;
+      AND s.digest=h.desktop_session_digest AND s.coldkey=a.coldkey AND s.expires_at>now() RETURNING a.id,a.coldkey,h.desktop_country`;
     if(!h) throw invalid();
+    const labels=external?['external_referral']:[];
+    if(h.desktop_country && client.country && h.desktop_country!==client.country) labels.push('country_change');
+    await fraudEvent(tx,r,'handoff_claimed',{coldkey:h.coldkey,attempt:h.id,binding:sha256hex(mobile),labels});
+    });
     return reply({code},200,{...cors,'set-cookie':cookieName+'='+mobile+'; Path=/; Max-Age=1320; Secure; HttpOnly; SameSite=Strict'});
   }
   if(path!=='/api/kyc-mobile/token') throw new HttpError(404,'Unknown mobile operation.');

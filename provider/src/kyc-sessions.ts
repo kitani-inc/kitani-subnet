@@ -1,32 +1,10 @@
-import { BlockList, isIP } from 'node:net';
+import { fraudEvent, kycClient } from './fraud-events';
+export { kycClient } from './fraud-events';
 import { randomBytes, randomUUID } from 'node:crypto';
 import type { SQL } from 'bun';
 import { HttpError, signedOperatorAgreement, type OperatorSession } from './operator';
 import { sha256hex, verifyHotkeySignature } from './crypto';
 
-// Caddy overwrites X-Kitani-Peer with its direct peer, and the provider port is private.
-// Source: https://www.cloudflare.com/ips/ . Unknown proxies contribute no location.
-const edge = new BlockList();
-for (const range of [
-  '173.245.48.0/20','103.21.244.0/22','103.22.200.0/22','103.31.4.0/22','141.101.64.0/18','108.162.192.0/18',
-  '190.93.240.0/20','188.114.96.0/20','197.234.240.0/22','198.41.128.0/17','162.158.0.0/15','104.16.0.0/13',
-  '104.24.0.0/14','172.64.0.0/13','131.0.72.0/22','2400:cb00::/32','2606:4700::/32','2803:f800::/32',
-  '2405:b500::/32','2405:8100::/32','2a06:98c0::/29','2c0f:f248::/32',
-]) {
-  const [address, bits] = range.split('/');
-  edge.addSubnet(address, Number(bits), isIP(address) === 6 ? 'ipv6' : 'ipv4');
-}
-export function kycClient(r: Request) {
-  const peer = r.headers.get('x-kitani-peer') ?? '';
-  const isEdge = !!isIP(peer) && edge.check(peer,isIP(peer)===6?'ipv6':'ipv4');
-  const candidate = isEdge ? r.headers.get('cf-connecting-ip') : peer;
-  const cc = isEdge ? r.headers.get('cf-ipcountry') : null;
-  return {
-    ip: candidate && isIP(candidate) ? candidate : null,
-    country: cc && /^[A-Z]{2}$/.test(cc) && cc!=='XX' ? cc : null,
-    browser: (r.headers.get('user-agent') ?? '').replace(/[\x00-\x1f\x7f]/g,' ').slice(0,300),
-  };
-}
 function browserFamily(ua:string):string|null {
   for (const [name,pattern] of [
     ['edge', /Edg(?:A|iOS)?\//], ['firefox',/(Firefox|FxiOS)\//], ['chrome',/(Chrome|CriOS)\//],
@@ -44,6 +22,9 @@ export function createKycSessions(sql:SQL, environment:string|undefined, origin:
     await tx`SELECT pg_advisory_xact_lock(hashtextextended(${coldkey},0))`;
   }
   async function log(tx:SQL,actor:OperatorSession,r:Request,stage:string,id:string|null) {
+    const type=({started:'kyc_started',activated:'kyc_activated',session_reverification_required:'session_changed'} as Record<string,string>)[stage];
+    if(type) await fraudEvent(tx,r,type,{coldkey:actor.coldkey,binding:sessionBinding(actor),attempt:id,
+      labels:stage==='session_reverification_required'?['country_change','browser_family_change']:[]});
     const c=kycClient(r);
     await tx`INSERT INTO provider_kyc_activity(environment,coldkey,session_binding,stage,attempt_id,client_ip,country,browser)
       VALUES(${env},${actor.coldkey},${sessionBinding(actor)},${stage},${id},${c.ip},${c.country},${c.browser})`;
@@ -182,6 +163,12 @@ export function createKycSessions(sql:SQL, environment:string|undefined, origin:
           await log(tx,actor,r,'session_reverification_required',approved.id);
         }
         return true;
+      }
+      if (previous && (earlier!==current || c.country!==previous.country)) {
+        const labels=[];
+        if (earlier && current && earlier!==current) labels.push('browser_family_change');
+        if (previous.country && c.country && c.country!==previous.country) labels.push('country_change');
+        if(labels.length) await fraudEvent(tx,r,'session_changed',{coldkey:actor.coldkey,binding,attempt:approved.id,labels});
       }
       if (!previous || earlier!==current || c.country!==previous.country || Date.now()-Number(new Date(previous.observed_at))>=60_000)
         await log(tx,actor,r,'privilege_session',approved.id);

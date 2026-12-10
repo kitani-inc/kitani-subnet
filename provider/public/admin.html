@@ -26,6 +26,20 @@
     <div class="table-wrap mt-6"><table class="data"><thead><tr><th>Submitted</th><th>Status</th><th>Operator</th><th>Coldkey</th><th>Host</th><th>Application hotkey</th><th>Hotkey ZDR</th></tr></thead><tbody id="rows"></tbody></table></div>
     <div id="detail" class="mt-8 scroll-mt-20"></div>
     <div id="audit" class="reveal mt-10 hidden"></div>
+    <details id="activity" class="mt-10 border-t border-line pt-5">
+      <summary class="cursor-pointer text-sm text-ink-2">Account activity</summary>
+      <form id="activity-search" class="mt-4 flex flex-wrap items-end gap-3">
+        <label class="label">Look up by<select id="activity-kind" aria-label="Identifier type"><option value="coldkey">Coldkey</option><option value="account">Account ID</option></select></label>
+        <label class="label min-w-0 flex-1">Exact identifier<input id="activity-value" class="input font-mono" maxlength="128" required autocomplete="off" spellcheck="false"></label>
+        <button type="submit" class="btn btn-secondary">Find activity</button>
+      </form>
+      <p id="activity-status" class="mt-4 text-sm text-muted" role="status"></p>
+      <ol id="activity-events" aria-label="Activity, newest first"></ol>
+      <div class="mt-4 flex flex-wrap gap-2">
+        <button type="button" id="activity-more" class="btn btn-secondary hidden">Load earlier events</button>
+        <button type="button" id="activity-review" class="btn btn-secondary hidden">Mark events reviewed</button>
+      </div>
+    </details>
     <details class="mt-10 border-t border-line pt-5"><summary class="cursor-pointer text-sm text-ink-2">Revoke a coldkey’s verification</summary>
       <form id="revoke-coldkey" class="panel mt-4 max-w-xl">
         <label class="label" for="revoke-address">Operator coldkey</label>
@@ -70,6 +84,7 @@
   });
 
   function showLogin() {
+    clearActivity();
     $('app').classList.add('hidden'); $('login').classList.remove('hidden');
   }
   $('login-form').onsubmit = async e => {
@@ -191,6 +206,84 @@
       $('detail').replaceChildren();
     } catch (e) { $('revoke-result').textContent = e.message; }
     finally { event.submitter.disabled = false; }
+  };
+
+  let activity = null;
+  function clearActivity() {
+    activity = null;
+    $('activity-events').replaceChildren();
+    $('activity-status').textContent = '';
+    $('activity-more').classList.add('hidden');
+    $('activity-review').classList.add('hidden');
+  }
+  function activityRow(event) {
+    const fields = [
+      ['Client IP', event.client_ip], ['Country', event.country], ['Region', event.region],
+      ['ASN', event.asn], ['ISP', event.isp], ['Network risk', event.network_risk],
+      ['User agent', event.user_agent], ['Referring site', event.referrer], ['Device ID', event.device_id],
+      ['Session ID', event.session_id], ['Coldkey', event.coldkey], ['Account ID', event.account_id],
+    ];
+    const labels = Array.isArray(event.risk_labels) ? event.risk_labels : [];
+    const reasons = Array.isArray(event.risk_reasons) ? event.risk_reasons : [];
+    return `<li class="border-b border-line py-4"><div class="flex flex-wrap items-center justify-between gap-2">
+      <strong>${esc(String(event.event_type).replace(/_/g, ' '))}</strong>
+      <time datetime="${esc(event.observed_at)}" class="text-xs text-muted">${esc(when(event.observed_at))}</time></div>
+      <p class="text-xs text-muted">${event.reviewed_at ? 'Reviewed ' + esc(when(event.reviewed_at)) : 'Awaiting review'}</p>
+      ${labels.map(value => `<span class="status ${['review_green','awaiting_activation','review_in_progress'].includes(value) ? '' : 'warn'}">${esc(value)}</span>`).join(' ')}
+      ${reasons.map(value => `<p class="mt-2 text-sm">${esc(value)}</p>`).join('')}
+      <details class="mt-2"><summary class="cursor-pointer text-sm text-muted">Connection and identifiers</summary>
+      <dl class="mt-3 grid gap-2 sm:grid-cols-2">${fields.map(([name, value]) => `<div class="min-w-0">
+      <dt class="text-xs text-muted">${name}</dt><dd class="text-sm [overflow-wrap:anywhere]">${esc(value ?? 'Unavailable')}</dd></div>`).join('')}</dl></details></li>`;
+  }
+  async function loadActivity(state) {
+    const q = new URLSearchParams(state.subject);
+    if (state.before) q.set('before', state.before);
+    $('activity-more').disabled = true;
+    $('activity-status').textContent = 'Loading activity…';
+    try {
+      const result = await api('/api/admin/fraud-activity?' + q, {cache: 'no-store'});
+      if (state !== activity) return;
+      const page = result.events;
+      if (!state.count && page.length) state.through = page[0].id;
+      state.count += page.length;
+      state.pending ||= page.some(event => !event.reviewed_at);
+      state.before = result.next_before;
+      $('activity-events').insertAdjacentHTML('beforeend', page.map(activityRow).join(''));
+      $('activity-status').textContent = (state.reviewed != null ? state.reviewed + ' marked reviewed. ' : '') + (state.count ? state.count + ' events shown, newest first.' : 'No retained activity for this identifier.');
+      $('activity-more').classList.toggle('hidden', !state.before);
+      $('activity-review').classList.toggle('hidden', !!state.before || !state.pending);
+    } catch (e) {
+      if (state === activity) $('activity-status').textContent = e.message;
+    } finally {
+      if (state === activity) $('activity-more').disabled = false;
+    }
+  }
+  $('activity-kind').onchange = clearActivity;
+  $('activity-value').oninput = clearActivity;
+  $('activity-search').onsubmit = e => {
+    e.preventDefault();
+    clearActivity();
+    const kind = $('activity-kind').value, value = $('activity-value').value.trim();
+    const valid = kind === 'coldkey' ? /^[1-9A-HJ-NP-Za-km-z]{47,48}$/.test(value) : /^[a-zA-Z0-9_-]{1,128}$/.test(value);
+    if (!valid) { $('activity-status').textContent = 'Enter a complete ' + (kind === 'coldkey' ? 'coldkey address.' : 'account ID.'); return; }
+    activity = {subject: {[kind]: value}, before: null, through: null, pending: false, count: 0};
+    loadActivity(activity);
+  };
+  $('activity-more').onclick = () => { if (activity?.before) loadActivity(activity); };
+  $('activity-review').onclick = async () => {
+    const state = activity;
+    if (!state || state.before || !state.through) return;
+    if (!await ask('Mark the activity shown for this identifier as reviewed? These records expire within three days.', {label:'Mark reviewed'}) || activity !== state) return;
+    $('activity-review').disabled = true;
+    try {
+      const {reviewed} = await api('/api/admin/fraud-activity/review', {method:'POST',body:JSON.stringify({...state.subject, through_id:state.through})});
+      if (state !== activity) return;
+      clearActivity();
+      activity = {subject: state.subject, before: null, through: null, pending: false, count: 0, reviewed};
+      await loadActivity(activity);
+    } catch (e) {
+      if (state === activity) $('activity-status').textContent = e.message;
+    } finally { $('activity-review').disabled = false; }
   };
 
   $('show-audit').onclick = async () => {

@@ -1,3 +1,4 @@
+import { fraudEvent } from './fraud-events';
 import { decodeAddress, encodeAddress } from '@polkadot/util-crypto';
 import { randomBytes } from 'node:crypto';
 import { sha256hex, validHotkey, verifyHotkeySignature } from './crypto';
@@ -65,7 +66,7 @@ export function createOperator(deps: Deps) {
     return {message};
   }
 
-  async function login(body: any) {
+  async function login(body: any, r:Request) {
     const coldkey = norm(body?.coldkey), message = body?.message, signature = body?.signature;
     if (typeof message !== 'string' || message.length > 1024 || typeof signature !== 'string' || signature.length > 132)
       throw new HttpError(400, 'Invalid wallet proof.');
@@ -78,6 +79,7 @@ export function createOperator(deps: Deps) {
       if (!used) throw new HttpError(403, 'The challenge has already been used or expired.');
       await tx`INSERT INTO provider_operator_sessions(digest,coldkey,message,signature,expires_at)
         VALUES(${sha256hex(token)},${coldkey},${message},${signature},now()+ interval '1 hour')`;
+      await fraudEvent(tx,r,'coldkey_authenticated',{coldkey,binding:digest});
     });
     return {coldkey, cookie: cookie(token, 3600)};
   }
@@ -151,7 +153,10 @@ export function createOperator(deps: Deps) {
   }
   async function logout(r: Request) {
     const digest = sessionDigest(r);
-    if (digest) await deps.sql`DELETE FROM provider_operator_sessions WHERE digest=${digest}`;
+    if (digest) await deps.sql.begin(async tx=>{
+      const [previous]=await tx`DELETE FROM provider_operator_sessions WHERE digest=${digest} RETURNING coldkey,message`;
+      if(previous) await fraudEvent(tx,r,'coldkey_session_ended',{coldkey:previous.coldkey,binding:sha256hex(previous.message)});
+    });
     return cookie('',0);
   }
   return {session, checkWrite, challenge, login, dashboard, accept, ownerOf, requireOwner, setEnabled, logout};

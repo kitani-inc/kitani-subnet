@@ -1,8 +1,10 @@
+import { attachDevice, logPreview, prepareDevice, previewLabel } from './fraud-events';
 import { decodeAddress, encodeAddress } from '@polkadot/util-crypto';
 import type { SQL } from 'bun';
 import { randomUUID } from 'node:crypto';
 import type { Mailer } from './crypto';
 import { createKycSessions, kycClient, sessionBinding as signedSessionBinding } from './kyc-sessions';
+import { fraudTimeline, reviewFraudActivity } from './fraud-timeline';
 import { kycHandoffRoute } from './kyc-handoff';
 import { createSumsub, type SumsubConfig } from './sumsub';
 import { individualOperator } from './identity-name';
@@ -91,12 +93,12 @@ export function createApp(deps: Deps) {
   const portalOrigin=new URL(deps.baseUrl).origin;
   const environment=deps.sumsub?.environment;
   const kyc=createKycSessions(deps.sql,environment,portalOrigin);
+  const previewByIp = new Limiter(12,60_000), previewGlobal = new Limiter(240,60_000);
   const verificationAttempts = new Limiter(6,600_000);
   const operatorLogin = new Limiter(60, 600_000), challengeBudget = new Limiter(120,60_000), operatorWrites = new Limiter(120, 600_000);
   const now = deps.now ?? (() => new Date());
   const writes = new Limiter(30, 3600_000), admin = new Limiter(20, 600_000);
-  // New Caddy publishes the direct peer. On older deployments the last XFF hop is the one Caddy added.
-  const ip = (r: Request) => kycClient(r).ip || (r.headers.get('x-forwarded-for') ?? '').split(',').map(h => h.trim()).filter(Boolean).at(-1) || 'unknown';
+  const ip = (r: Request) => kycClient(r).ip || 'unknown';
 
   const audit = (actor: string, action: string, appId: string | null, detail: string, r: Request) =>
     deps.sql`INSERT INTO provider_audit(actor,action,application_id,detail,ip) VALUES(${actor},${action},${appId},${detail},${ip(r)})`;
@@ -248,6 +250,9 @@ export function createApp(deps: Deps) {
 
   /** Delete document ciphertext 30 days after a decision; withdraw applications left unreviewed for 60 days. */
   async function purgeExpired() {
+    // Leave one sweep interval of headroom for the published deletion deadlines.
+    await deps.sql`DELETE FROM public.kitani_fraud_events WHERE observed_at<=now()-interval '719 hours'
+      OR reviewed_at<=now()-interval '71 hours'`;
     await deps.sql`DELETE FROM provider_kyc_handoffs WHERE expires_at < now()-interval '30 days'`;
     await deps.sql`DELETE FROM provider_kyc_activity WHERE observed_at < now()-interval '30 days'`;
     await deps.sql`DELETE FROM provider_kyc_challenges WHERE expires_at<=now()`;
@@ -294,6 +299,14 @@ export function createApp(deps: Deps) {
 
   async function handle(r: Request): Promise<Response> {
     const url = new URL(r.url), p = url.pathname, m = r.method;
+    if (p==='/kyc/pair' || p==='/api/operator/verification' || p.startsWith('/api/operator/verification/') || p.startsWith('/api/kyc-mobile/')) {
+      const preview=previewLabel(r);
+      if (preview) {
+        if (previewByIp.take(kycClient(r).ip??'unknown') && previewGlobal.take('all')) await logPreview(deps.sql,r,preview);
+        return new Response(null,{status:204,headers:{'cache-control':'private, no-store','referrer-policy':'no-referrer'}});
+      }
+    }
+    if (p==='/kyc/pair' || p.startsWith('/api/kyc-mobile/') || p==='/api/operator' || p.startsWith('/api/operator/')) prepareDevice(r,deps.sessions);
     const handoff=await kycHandoffRoute(r,{sql:deps.sql,origin:portalOrigin,actor:()=>operator.session(r),checkWrite:()=>operator.checkWrite(r),entryKey:deps.sumsub?.identityKey,sumsub,kyc,environment});
     if (handoff) return handoff;
     if (m === 'POST' && p === '/api/sumsub/webhook') {
@@ -349,7 +362,7 @@ export function createApp(deps: Deps) {
         return json(await operator.challenge((await r.json().catch(() => null))?.coldkey));
       }
       if (m === 'POST' && p === '/api/operator/session') {
-        const res = await operator.login(await r.json().catch(() => null));
+        const res = await operator.login(await r.json().catch(() => null),r);
         return json({coldkey:res.coldkey},200,{'set-cookie':res.cookie});
       }
       if (m === 'DELETE' && p === '/api/operator/session') return json({ok:true},200,{'set-cookie':await operator.logout(r)});
@@ -446,6 +459,9 @@ export function createApp(deps: Deps) {
       return json({ ok: true }, 200, { 'set-cookie': 'kp_admin=; Path=/api/admin; HttpOnly; Secure; SameSite=Strict; Max-Age=0' });
     if (p.startsWith('/api/admin/')) {
       const email = adminOf(r);
+      if (m==='GET' && p==='/api/admin/fraud-activity') return json(await fraudTimeline(deps.sql,url.searchParams));
+      if (m==='POST' && p==='/api/admin/fraud-activity/review')
+        return json(await reviewFraudActivity(deps.sql,email,await r.json().catch(()=>null)));
       if (m === 'GET' && p === '/api/admin/me') return json({ email });
       if (m === 'GET' && p === '/api/admin/applications') {
         const status = url.searchParams.get('status');
@@ -525,7 +541,7 @@ export function createApp(deps: Deps) {
   return {
     purgeExpired,
     async fetch(r: Request) {
-      try { return await handle(r); }
+      try { return attachDevice(r,await handle(r)); }
       catch (e) {
         if (e instanceof HttpError) return json({ error: e.message }, e.status);
         console.error('provider error', e instanceof Error ? e.name : 'unknown', (e as {errno?:string})?.errno ?? '');

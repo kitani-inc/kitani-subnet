@@ -47,6 +47,18 @@ export class Vault {
 /** Signed admin session cookie value: base64url(json).hmac */
 export class Sessions {
   constructor(private key: Buffer, private now = () => Date.now(), private ttlMs = 8 * 3600_000) {}
+  issueDevice() {
+    const payload = randomBytes(32).toString('base64url') + '.' + (this.now() + 7 * 86400_000);
+    return payload + '.' + this.deviceMac(payload);
+  }
+  readDevice(value?:string) {
+    const match=value?.match(/^([A-Za-z0-9_-]{43})\.(\d{13})\.([A-Za-z0-9_-]{43})$/);
+    if(!match || Number(match[2])<=this.now() || !safeEqual(match[3],this.deviceMac(match[1]+'.'+match[2]))) return null;
+    return match[1];
+  }
+  private deviceMac(payload:string) {
+    return createHmac('sha256',this.key).update('provider-fraud-device-v1:'+payload).digest('base64url');
+  }
   issue(email: string) {
     const body = Buffer.from(JSON.stringify({ email, exp: this.now() + this.ttlMs })).toString('base64url');
     return `${body}.${createHmac('sha256', this.key).update(body).digest('base64url')}`;

@@ -192,3 +192,21 @@ psql "$MIGRATION_DATABASE_URL" -v ON_ERROR_STOP=1 -v provider_role="$PROVIDER_DB
 - Smoke-test with a designated sandbox coldkey on a real desktop and phone. Verify the warning, initial signature, camera and liveness prompt, desktop approval code, final coldkey signature and receipt of a signed webhook. A phone must lose renewal access after desktop logout. Never use real identity documents for the sandbox check.
 - Review holds in the provider enrollment table using the existing restricted operations access. Recorded country disagreement is approximate. VPN, ordinary IP changes and a Telegram preview alone cannot establish outsourcing. Refer applicants with security holds to provider support. Do not clear a hold by editing a coldkey grant.
 - For an incident, disable new enrollment with the existing Sumsub integration configuration. Preserve the verification records and the new tables while investigating. Re-enabling the former standalone-link flow would remove the session guarantees.
+
+### First-party account activity
+
+Apply the activity migration to the PostgreSQL database shared by the account API and provider reviewer **before** starting the new services. The migration is idempotent. Run as the schema owner and use the actual runtime role names. Keep the account API and provider roles distinct for insert-only access from the account service.
+
+```sh
+psql "$OWNER_DATABASE_URL" -X -v ON_ERROR_STOP=1 -1 -f provider/schema/111-fraud-events.sql
+psql "$OWNER_DATABASE_URL" -X -v ON_ERROR_STOP=1 \
+  -v api_role="$API_DB_ROLE" -v provider_role="$PROVIDER_DB_ROLE" -f deploy/grant-fraud-events.sql
+```
+
+Publish the website privacy notices before enabling collection. Start the provider with its existing reviewer allowlist and private Caddy ingress. The provider resolves its immediate Caddy peer using `KITANI_PROVIDER_PROXY_HOST` (default `caddy`). Caddy must overwrite `X-Kitani-Peer` with its actual socket peer. On the account API, set `API2_FRAUD_EVENTS_ENABLED=true` and restrict `AUTH_TRUSTED_PROXIES` to your private reverse proxies that overwrite `X-Real-IP`. Avoid public access to either service's internal port.
+
+The optional `public.kitani_network_prefixes` table accepts operator-provided IP prefix data. Supply a CIDR, expiry timestamp and whichever of country, region, ASN, ISP and network classification your source actually establishes. Import using the schema owner. The longest current prefix wins. A missing or expired match leaves missing fields unknown. Provider requests can also carry a country from the trusted Cloudflare path. Ordinary client-supplied ASN, ISP, location or VPN headers are ignored. Server callbacks have no applicant browser or client IP.
+
+In the provider review portal, open **Activity** and enter an exact account ID or coldkey. Results are newest first, 50 per page. A self-reported crawler agent describes the request. Correlation compares subsequent activity within the same signed attempt. Device and country changes are observations that require context, particularly for expected phone handoffs. Anonymous previews have no account timeline. Mark reviewed after inspecting the history. The hourly provider cleanup removes reviewed events within three days and all remaining events within 30 days under normal operation. Keep this service running and monitor purge errors. These deadlines apply to the activity table in the active database. Apply your backup expiry policy separately.
+
+Smoke test with a test account sign-in and an authenticated reviewer lookup. A known preview crawler on the pairing route should receive an empty 204 and no session cookie. Check that the account API role cannot select events and that production roles cannot write enrichment prefixes. To roll back, turn off account collection and roll the provider back before removing grants or tables. Preserve scheduled deletion of existing activity if the new provider process is removed.

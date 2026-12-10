@@ -27,7 +27,7 @@ psql "$DB" -q -c "INSERT INTO models(id,context_length) VALUES('$MODEL',32768) O
 fi
 
 for schema in gateway/schema/{100-subnet,101-subnet-zdr,104-coldkey-zdr}.sql \
-              provider/schema/{103-provider,104-provider-coldkeys,105-sumsub}.sql gateway/schema/106-verified-capacity.sql provider/schema/107-legacy-identity.sql provider/schema/108-kyc-sessions.sql provider/schema/110-kyc-handoffs.sql; do
+              provider/schema/{103-provider,104-provider-coldkeys,105-sumsub}.sql gateway/schema/106-verified-capacity.sql provider/schema/107-legacy-identity.sql provider/schema/108-kyc-sessions.sql provider/schema/110-kyc-handoffs.sql provider/schema/111-fraud-events.sql; do
   psql "$DB" -Xq -v ON_ERROR_STOP=1 -f "$ROOT/$schema"
 done
 

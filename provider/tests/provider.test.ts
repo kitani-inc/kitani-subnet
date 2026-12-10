@@ -33,6 +33,7 @@ beforeAll(async () => {
   await sql.unsafe(readFileSync(join(root, 'schema/107-legacy-identity.sql'), 'utf8'));
   await sql.unsafe(readFileSync(join(root, 'schema/108-kyc-sessions.sql'), 'utf8'));
   await sql.unsafe(readFileSync(join(root, 'schema/110-kyc-handoffs.sql'), 'utf8'));
+  await sql.unsafe(readFileSync(join(root, 'schema/111-fraud-events.sql'), 'utf8'));
   const key = randomBytes(32);
   app = createApp(deps = { sql, agreement: readFileSync(join(root, 'agreement/v3.md'), 'utf8'),
     managementAgreement: readFileSync(join(root,'agreement/coldkey-v1.md'),'utf8'),
@@ -44,7 +45,7 @@ beforeAll(async () => {
     gateway: async () => leaderboard, registered: async () => registered, publicDir: join(root, 'public') });
 });
 beforeEach(async () => {
-  await sql`TRUNCATE provider_kyc_handoffs,provider_kyc_attempts,provider_kyc_activity,provider_kyc_challenges,provider_legacy_name_reviews,provider_legacy_identity_refs,provider_legacy_namesake_decisions,provider_identity_bans,provider_sumsub_identity_claims,provider_sumsub_enrollments,provider_audit, provider_documents, provider_applications, subnet_zdr_legacy_migration, subnet_zdr_providers, subnet_zdr_coldkeys, provider_operator_agreements, provider_operator_sessions, provider_operator_challenges, subnet_checks`;
+  await sql`TRUNCATE public.kitani_fraud_events,provider_kyc_handoffs,provider_kyc_attempts,provider_kyc_activity,provider_kyc_challenges,provider_legacy_name_reviews,provider_legacy_identity_refs,provider_legacy_namesake_decisions,provider_identity_bans,provider_sumsub_identity_claims,provider_sumsub_enrollments,provider_audit, provider_documents, provider_applications, subnet_zdr_legacy_migration, subnet_zdr_providers, subnet_zdr_coldkeys, provider_operator_agreements, provider_operator_sessions, provider_operator_challenges, subnet_checks`;
   app = createApp(deps); owners.clear(); owners.set(hotkey,coldkey); owners.set(sibling,coldkey);
   leaderboard.miners = []; sent.length = 0; registered = true;
 });
@@ -480,4 +481,90 @@ test('paid-attempt budgets survive new sessions and application restarts; a held
   await sql`UPDATE provider_sumsub_enrollments SET status='review',reason='risky_session_continuation' WHERE coldkey=${coldkey}`;
   await expect(begin()).rejects.toHaveProperty('status',409);
   expect((await sql`SELECT count(*)::int AS n FROM provider_kyc_activity WHERE stage='started' AND coldkey=${coldkey}`)[0].n).toBe(2);
+});
+
+test('activity is reviewer-only, scoped to one subject, and expires after review', async()=>{
+  const path='/api/admin/fraud-activity', lookup=path+'?coldkey='+coldkey;
+  expect((await call(lookup)).status).toBe(401);
+  const cookie=await adminCookie(), headers={cookie};
+  expect((await call(lookup+'&account=other',{headers})).status).toBe(400);
+  const attempt=crypto.randomUUID();
+  const add=async(type:string, device:string|null, country:string|null, owner=coldkey)=>{
+    const [row]=await sql`INSERT INTO kitani_fraud_events(event_type,coldkey,device_id,country,correlation_id)
+      VALUES(${type},${owner},${device},${country},${attempt}) RETURNING id::text`;
+    return row.id;
+  };
+  await add('handoff_created','desktop','US');
+  const other=await add('kyc_link_preview',null,null,sibling);
+  const first=await add('handoff_claimed','phone','CA');
+  await add('kyc_link_preview',null,null);
+  const last=await add('handoff_claimed','phone','CA');
+  const timeline=async()=>(await (await call(lookup,{headers})).json()).events;
+  const events=await timeline();
+  expect(events.find((e:any)=>e.id===last).risk_labels).toEqual(['preview_then_device_change','preview_then_country_change']);
+  expect(events.find((e:any)=>e.id===first).risk_labels).toEqual([]);
+  expect(events.some((e:any)=>e.id===other)).toBe(false);
+  const review=(id:string,h=headers)=>post(path+'/review',{coldkey,through_id:id},h);
+  expect((await review(last)).status).toBe(403);
+  const auth={cookie,'x-kitani-admin':'1'};
+  expect(await (await review(other,auth)).json()).toEqual({reviewed:0});
+  expect(await (await review(last,auth)).json()).toEqual({reviewed:4});
+  expect(await (await review(last,auth)).json()).toEqual({reviewed:0});
+  await sql`UPDATE kitani_fraud_events SET reviewed_at=now()-interval '73 hours' WHERE id=${last}`;
+  await sql`UPDATE kitani_fraud_events SET observed_at=now()-interval '31 days' WHERE id=${other}`;
+  expect((await timeline()).some((e:any)=>e.id===last)).toBe(false);
+  await app.purgeExpired();
+  expect(await sql`SELECT id FROM kitani_fraud_events WHERE id IN (${last},${other})`).toHaveLength(0);
+});
+
+test('account activity pages are bounded and optional prefix enrichment uses current longest match',async()=>{
+  const account='user_'+crypto.randomUUID(), cookie=await adminCookie();
+  await sql`INSERT INTO kitani_network_prefixes(network,country,isp,expires_at) VALUES
+    ('2001:db8::/32','US','fixture',now()+interval '1 hour'),('2001:db8:1::/48','CA','specific',now()+interval '1 hour'),
+    ('2001:db8:1::1/128','FR','expired',now()-interval '1 hour') ON CONFLICT DO NOTHING`;
+  try{
+    await sql`INSERT INTO kitani_fraud_events(account_id,event_type,client_ip)
+      SELECT ${account},'login','2001:db8:1::1'::inet FROM generate_series(1,51)`;
+    const page=async(after='')=>(await (await call('/api/admin/fraud-activity?account='+account+after,{headers:{cookie}})).json());
+    const first=await page();expect(first.events).toHaveLength(50);
+    expect(first.events[0]).toMatchObject({country:'CA',isp:'specific',network_risk:null});
+    const last=await page('&before='+first.next_before);
+    expect(last.events).toHaveLength(1);expect(last.next_before).toBe(null);
+    expect(last.events[0].id).not.toBe(first.events[49].id);
+  }finally{
+    await sql`DELETE FROM kitani_network_prefixes WHERE network IN ('2001:db8::/32','2001:db8:1::/48','2001:db8:1::1/128')`;
+  }
+});
+
+test('KYC preview requests log observed origin and skip pairing, SDK issuance and wallet access',async()=>{
+  const {sanitizeIngress}=await import('../src/provider-ingress');
+  const request=new Request('https://provider.test/api/kyc-mobile/token',{method:'POST',headers:{
+    'user-agent':'TelegramBot','origin':'https://kitani.ai','x-kitani-mobile':'1',referer:'https://t.me/a?private=value',
+    'x-kitani-peer':'104.16.0.3','cf-connecting-ip':'203.0.113.3','cf-ipcountry':'US','cf-asn':'13335',
+  }});
+  sanitizeIngress(request,'198.51.100.21',false);
+  const res=await app.fetch(request);
+  expect(res.status).toBe(204);
+  expect(res.headers.get('set-cookie')).toBeNull();
+  const [event]=await sql`SELECT event_type,risk_labels,coldkey,device_id,host(client_ip) AS ip,country,asn,referrer
+    FROM public.kitani_fraud_events WHERE event_type='kyc_link_preview' ORDER BY id DESC LIMIT 1`;
+  expect(event).toMatchObject({risk_labels:['telegram_preview'],coldkey:null,device_id:null,ip:'198.51.100.21',country:null,asn:null,referrer:'https://t.me'});
+  const [e]=await sql`SELECT count(*)::int AS n FROM provider_kyc_attempts`;
+  expect(e.n).toBe(0);
+});
+
+test('only a returned Kitani-issued device cookie links two signed wallet sessions',async()=>{
+  const start=await post('/api/operator/challenge',{coldkey},origin);
+  const device=start.headers.getSetCookie().find(c=>c.startsWith('__Host-kitani_fraud_device='))!.split(';')[0];
+  async function signIn(cookie:string) {
+    const login=await post('/api/operator/session',await proof(),{...origin,cookie});
+    expect(login.status).toBe(200);
+    const [event]=await sql`SELECT device_id,session_id FROM public.kitani_fraud_events WHERE coldkey=${coldkey} AND event_type='coldkey_authenticated' ORDER BY id DESC LIMIT 1`;
+    return event;
+  }
+  const first=await signIn(device),second=await signIn(device);
+  expect(first.device_id).toMatch(/^[a-f0-9]{64}$/);
+  expect(second.device_id).toBe(first.device_id);
+  expect(second.session_id).not.toBe(first.session_id);
+  expect((await signIn(device+'x')).device_id).toBeNull();
 });

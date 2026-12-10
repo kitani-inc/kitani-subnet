@@ -1,3 +1,4 @@
+import { fraudEvent } from './fraud-events';
 import { compareIpCountries } from './ip-country';
 import type { SQL } from 'bun';
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
@@ -227,7 +228,7 @@ export function createSumsub(sql:SQL, config:SumsubConfig | undefined, request?:
         const coldkey = owner.coldkey;
         // Agreement signing uses the same lock. A decision always applies to the proof it examined.
         await tx`SELECT pg_advisory_xact_lock(hashtextextended(${coldkey},0))`;
-        const [attempt] = await tx`SELECT id,country FROM provider_kyc_attempts WHERE environment=${config.environment}
+        const [attempt] = await tx`SELECT id,country,session_binding FROM provider_kyc_attempts WHERE environment=${config.environment}
           AND coldkey=${coldkey} AND id=${event.externalUserId} FOR UPDATE`;
         const [row] = await tx`SELECT applicant_id,status,reason,reviewed_agreement_id,last_event_at,last_event_digest,updated_at FROM provider_sumsub_enrollments
           WHERE environment=${config.environment} AND coldkey=${coldkey} AND external_user_id=${event.externalUserId} FOR UPDATE`;
@@ -255,6 +256,7 @@ export function createSumsub(sql:SQL, config:SumsubConfig | undefined, request?:
             result = hold('upstream_unavailable');
           }
         }
+        const network=result.risk?.network;
         if (attempt && result.risk) {
           const {country,network,strongSignals}=result.risk;
           const mobile:{mobile_country:string|null}[]=await tx`SELECT DISTINCT mobile_country FROM provider_kyc_handoffs WHERE attempt_id=${attempt.id}
@@ -305,6 +307,9 @@ export function createSumsub(sql:SQL, config:SumsubConfig | undefined, request?:
         await tx`UPDATE provider_sumsub_enrollments SET applicant_id=${event.applicantId}, status=${result.status},reason=${result.reason},
           reviewed_agreement_id=${agreement?.application_id ?? null},last_event_at=COALESCE(${date},last_event_at),
           last_event_digest=CASE WHEN ${!!correctingColdkey} THEN last_event_digest ELSE ${needsRetry ? null : digest} END,updated_at=now() WHERE environment=${config.environment} AND coldkey=${coldkey}`;
+        if (digest && (row.reason!==result.reason || row.status!==result.status))
+          await fraudEvent(tx,null,event.type==='applicantReviewed' && !needsRetry && result.reason!=='review_in_progress'?'kyc_review_completed':'kyc_review_updated',{coldkey,binding:attempt?.session_binding,attempt:event.externalUserId,
+            labels:[result.reason],network:network??undefined});
         if (row.status !== result.status) await tx`INSERT INTO provider_audit(actor,action,detail) VALUES('sumsub','identity_review',${config.environment+' '+coldkey+' '+result.reason})`;
         return needsRetry;
       });

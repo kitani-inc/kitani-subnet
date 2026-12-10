@@ -1,3 +1,4 @@
+import {caddyPeers,sanitizeIngress} from './provider-ingress';
 import { SQL } from 'bun';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -24,7 +25,7 @@ const missing = await sql`SELECT t.rel, privilege FROM (VALUES
   ('provider_operator_challenges','SELECT INSERT DELETE'),('provider_operator_sessions','SELECT INSERT DELETE'),
   ('provider_operator_agreements','SELECT INSERT'),('provider_applications','SELECT INSERT UPDATE'),
   ('provider_kyc_attempts','SELECT INSERT UPDATE DELETE'),('provider_kyc_challenges','SELECT INSERT UPDATE DELETE'),
-  ('provider_kyc_activity','SELECT INSERT DELETE'),('provider_kyc_handoffs','SELECT INSERT UPDATE DELETE'),
+  ('kitani_fraud_events','SELECT DELETE'),('provider_kyc_activity','SELECT INSERT DELETE'),('provider_kyc_handoffs','SELECT INSERT UPDATE DELETE'),
   ('provider_sumsub_enrollments','SELECT INSERT UPDATE'),('provider_sumsub_identity_claims','SELECT INSERT'),
   ('provider_identity_bans','SELECT INSERT'),('provider_documents','SELECT INSERT UPDATE'),('provider_audit','SELECT INSERT'),('subnet_checks','SELECT')
 ) AS t(rel,privileges) CROSS JOIN LATERAL unnest(string_to_array(t.privileges,' ')) AS p(privilege)
@@ -85,5 +86,10 @@ const app = createApp({
 
 setInterval(() => app.purgeExpired().then(n => n && console.log(`purged ${n} identity documents past retention`)).catch(e => console.error('purge', e)), 3600_000);
 const port = Number(process.env.PORT ?? 8093);
-Bun.serve({ port, maxRequestBodySize: 40 * 1024 * 1024, fetch: app.fetch });
+const fromCaddy=caddyPeers(process.env.KITANI_PROVIDER_PROXY_HOST || 'caddy');
+Bun.serve({ port, maxRequestBodySize: 40 * 1024 * 1024, async fetch(request,server) {
+  const socket=server.requestIP(request)?.address?.replace(/^::ffff:/,'') ?? null;
+  sanitizeIngress(request,socket,!!socket && await fromCaddy(socket));
+  return app.fetch(request);
+}});
 console.log(`provider portal on :${port}`);

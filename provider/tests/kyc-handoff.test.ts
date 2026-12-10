@@ -3,6 +3,7 @@ import {test,expect} from 'bun:test';
 import {randomBytes,randomUUID} from 'node:crypto';
 import {readFileSync} from 'node:fs';
 import {join} from 'node:path';
+import {logPreview} from '../src/fraud-events';
 import {kycHandoffRoute} from '../src/kyc-handoff';
 import {sha256hex} from '../src/crypto';
 import {HttpError} from '../src/operator';
@@ -10,7 +11,7 @@ import {encodeAddress} from '@polkadot/util-crypto';
 
 test('mobile KYC pairs once, requires desktop consent and expires with the parent session',async()=>{
   const sql=new SQL(process.env.TEST_DATABASE_URL!);
-  for(const schema of ['gateway/schema/100-subnet','gateway/schema/101-subnet-zdr','provider/schema/103-provider','gateway/schema/104-coldkey-zdr','provider/schema/104-provider-coldkeys','provider/schema/105-sumsub','provider/schema/108-kyc-sessions','provider/schema/110-kyc-handoffs'])
+  for(const schema of ['gateway/schema/100-subnet','gateway/schema/101-subnet-zdr','provider/schema/103-provider','gateway/schema/104-coldkey-zdr','provider/schema/104-provider-coldkeys','provider/schema/105-sumsub','provider/schema/108-kyc-sessions','provider/schema/110-kyc-handoffs','provider/schema/111-fraud-events'])
     await sql.unsafe(readFileSync(join(import.meta.dir,'../..',schema+'.sql'),'utf8'));
   const coldkey=encodeAddress(randomBytes(32),42),id=randomUUID(), desktop=randomBytes(32).toString('base64url');
   const actor={coldkey,message:randomUUID(),signature:'fixture'};
@@ -37,6 +38,10 @@ test('mobile KYC pairs once, requires desktop consent and expires with the paren
     expect(qr.token).toHaveLength(43);
     expect(+new Date(qr.expiresAt)-Date.now()).toBeLessThanOrEqual(60000);
     expect((await call('/api/kyc-mobile/claim',{token:qr.token},{origin:'https://unrelated.example'})).status).toBe(403);
+    const preview=new Request(ctx.origin+'/kyc/pair?ref='+qr.id,{headers:{'user-agent':'TelegramBot (like TwitterBot)',referer:'https://t.me/test?secret=redacted'}});
+    await logPreview(sql,preview,'telegram_preview');
+    const [previewEvent]=await sql`SELECT * FROM public.kitani_fraud_events WHERE coldkey=${coldkey} AND event_type='kyc_link_preview'`;
+    expect(previewEvent).toMatchObject({risk_labels:['telegram_preview'],referrer:'https://t.me',device_id:null,session_id:null});
     const claim=await call('/api/kyc-mobile/claim',{token:qr.token},{'cf-ipcountry':'CA'});
     const mobile={cookie:claim.headers.get('set-cookie')!.split(';')[0]};
     const {code}=await claim.json();
@@ -47,6 +52,13 @@ test('mobile KYC pairs once, requires desktop consent and expires with the paren
     expect((await call(base+'/'+qr.id+'/approve',{sessionBinding:binding,code})).status).toBe(200);
     expect(await (await call('/api/kyc-mobile/token',{},mobile)).json()).toEqual({token:'fixture-sdk'});
     expect((await call('/api/kyc-mobile/token',{},mobile)).status).toBe(429);
+    const flow:{event_type:string;correlation_id:string;session_id:string}[]=await sql`SELECT event_type,correlation_id,session_id,device_id,client_ip,country,risk_labels FROM public.kitani_fraud_events WHERE coldkey=${coldkey} ORDER BY id`;
+    expect(flow.map(e=>e.event_type)).toEqual(['handoff_created','kyc_link_preview','handoff_claimed','handoff_approved']);
+    expect(new Set(flow.map(e=>e.correlation_id)).size).toBe(1);
+    expect(flow[2]).toMatchObject({country:'CA',risk_labels:['country_change']});
+    expect(flow[2].session_id).not.toBe(flow[0].session_id);
+    for(const secret of [id,qr.id,qr.token,code,desktop]) expect(JSON.stringify(flow)).not.toContain(secret);
+
     await sql`INSERT INTO provider_sumsub_enrollments(environment,coldkey,external_user_id) VALUES('sandbox',${coldkey},${id})`;
     const leaked=await newQr();
     const messenger=await call('/kyc/pair',null,{referer:'https://t.me/a'});
@@ -68,6 +80,7 @@ test('mobile KYC pairs once, requires desktop consent and expires with the paren
     await sql`DELETE FROM provider_operator_sessions WHERE digest=${sha256hex(desktop)}`;
     expect((await call('/api/kyc-mobile/token',{},{cookie:final.headers.get('set-cookie')!.split(';')[0]})).status).toBe(403);
   } finally {
+    await sql`DELETE FROM public.kitani_fraud_events WHERE coldkey=${coldkey}`;
     await sql`DELETE FROM provider_sumsub_enrollments WHERE external_user_id=${id}`;
     await sql`DELETE FROM provider_kyc_activity WHERE attempt_id=${id}`;
     await sql`DELETE FROM provider_kyc_attempts WHERE id=${id}`;

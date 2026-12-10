@@ -60,9 +60,9 @@ for (const field of document.querySelectorAll<HTMLSelectElement>('select[id]')) 
 }
 
 Object.assign(window, {
-  kitaniHandoffQr(token: string) {
+  kitaniHandoffQr(token: string, ref: string) {
     const qr = qrcode(0, 'M');
-    qr.addData('https://provider.kitani.ai/kyc/pair#' + encodeURIComponent(token));
+    qr.addData('https://provider.kitani.ai/kyc/pair?ref=' + encodeURIComponent(ref) + '#' + encodeURIComponent(token));
     qr.make();
     return qr.createDataURL(5, 20);
   },

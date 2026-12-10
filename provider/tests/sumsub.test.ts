@@ -14,7 +14,7 @@ const key = randomBytes(32), webhookSecret = randomBytes(24).toString('hex');
 beforeAll(async () => {
   const db = await sql.reserve();
   try { for (const file of ['gateway/schema/100-subnet.sql','gateway/schema/101-subnet-zdr.sql','provider/schema/103-provider.sql',
-    'gateway/schema/104-coldkey-zdr.sql','provider/schema/104-provider-coldkeys.sql','provider/schema/105-sumsub.sql','gateway/schema/106-verified-capacity.sql','provider/schema/107-legacy-identity.sql','provider/schema/108-kyc-sessions.sql','provider/schema/110-kyc-handoffs.sql'])
+    'gateway/schema/104-coldkey-zdr.sql','provider/schema/104-provider-coldkeys.sql','provider/schema/105-sumsub.sql','gateway/schema/106-verified-capacity.sql','provider/schema/107-legacy-identity.sql','provider/schema/108-kyc-sessions.sql','provider/schema/110-kyc-handoffs.sql','provider/schema/111-fraud-events.sql'])
     await db.unsafe(readFileSync(resolve(import.meta.dir,'../..',file),'utf8'));
   } finally { db.release(); }
 });
@@ -84,6 +84,12 @@ test('production requires fresh green review plus duplicate evidence and a full 
   expect((await f.service.status(f.coldkey)).status).toBe('review');
   f.duplicates({checks:[{answer:'GREEN',checkType:'SIMILAR_SEARCH'}]});
   await f.service.webhook(eventRequest(delayed));
+  const latest=await sql`SELECT event_type,session_id,client_ip,user_agent,device_id,risk_labels FROM public.kitani_fraud_events
+    WHERE coldkey=${f.coldkey} ORDER BY id DESC LIMIT 1`;
+  expect(latest[0]).toMatchObject({event_type:'kyc_review_completed',client_ip:null,user_agent:null,device_id:null,risk_labels:['awaiting_activation']});
+  await f.service.webhook(eventRequest(delayed));
+  const [count]=await sql`SELECT count(*)::int AS n FROM public.kitani_fraud_events WHERE coldkey=${f.coldkey} AND 'awaiting_activation'=ANY(risk_labels)`;
+  expect(count.n).toBe(1);
   expect((await f.service.status(f.coldkey)).action).toBe('activate');
   expect(await sql`SELECT 1 FROM subnet_zdr_coldkeys WHERE coldkey=${f.coldkey}`).toHaveLength(0);
   await f.activate();
