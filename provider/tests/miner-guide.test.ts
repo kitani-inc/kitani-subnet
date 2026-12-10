@@ -4,7 +4,7 @@ import {join} from 'node:path';
 import {createApp, type Deps} from '../src/app';
 
 const HK = '5DPCvkLnqh3P9sAf7uRKtXjEuCGq83b9CuEzUMHz31dTiYND';
-const app = (gateway: Deps['gateway']) => createApp({gateway} as Deps);
+const app = (gateway: Deps['gateway']) => createApp({gateway,baseUrl:'https://provider.test'} as Deps);
 const get = (a: ReturnType<typeof createApp>, path: string) => a.fetch(new Request('https://provider.test' + path));
 
 test('the portal serves the same miner guide as subnet.kitani.ai', () => {

@@ -1,3 +1,5 @@
+import sumsub from '@sumsub/websdk';
+import qrcode from 'qrcode-generator';
 import React, { useEffect, useReducer, useRef } from 'react';
 import { createRoot } from 'react-dom/client';
 import * as Select from '@radix-ui/react-select';
@@ -56,3 +58,20 @@ for (const field of document.querySelectorAll<HTMLSelectElement>('select[id]')) 
   field.hidden = true;
   createRoot(mount).render(<PortalSelect field={field}/>);
 }
+
+Object.assign(window, {
+  kitaniHandoffQr(token: string) {
+    const qr = qrcode(0, 'M');
+    qr.addData('https://provider.kitani.ai/kyc/pair#' + encodeURIComponent(token));
+    qr.make();
+    return qr.createDataURL(5, 20);
+  },
+  launchKitaniVerification(container: HTMLElement, token: string, renew: () => Promise<string>, onError: () => void) {
+    if (location.origin !== 'https://provider.kitani.ai' || window.top !== window.self) {
+      throw Error('Open verification directly on provider.kitani.ai.');
+    }
+    const sdk = sumsub.init(token, renew).on('idCheck.onError', onError).build();
+    sdk.launch(container);
+    return () => sdk.destroy();
+  },
+});

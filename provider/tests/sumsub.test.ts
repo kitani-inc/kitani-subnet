@@ -12,9 +12,11 @@ const sql = new SQL(process.env.TEST_DATABASE_URL);
 const wallet = () => encodeAddress(randomBytes(32),42);
 const key = randomBytes(32), webhookSecret = randomBytes(24).toString('hex');
 beforeAll(async () => {
-  for (const file of ['gateway/schema/100-subnet.sql','gateway/schema/101-subnet-zdr.sql','provider/schema/103-provider.sql',
-    'gateway/schema/104-coldkey-zdr.sql','provider/schema/104-provider-coldkeys.sql','provider/schema/105-sumsub.sql','gateway/schema/106-verified-capacity.sql','provider/schema/107-legacy-identity.sql'])
-    await sql.unsafe(readFileSync(resolve(import.meta.dir,'../..',file),'utf8'));
+  const db = await sql.reserve();
+  try { for (const file of ['gateway/schema/100-subnet.sql','gateway/schema/101-subnet-zdr.sql','provider/schema/103-provider.sql',
+    'gateway/schema/104-coldkey-zdr.sql','provider/schema/104-provider-coldkeys.sql','provider/schema/105-sumsub.sql','gateway/schema/106-verified-capacity.sql','provider/schema/107-legacy-identity.sql','provider/schema/108-kyc-sessions.sql','provider/schema/110-kyc-handoffs.sql'])
+    await db.unsafe(readFileSync(resolve(import.meta.dir,'../..',file),'utf8'));
+  } finally { db.release(); }
 });
 async function signed(coldkey:string,name='Alex Example') {
   const id = randomUUID(), agreement = 'Synthetic full ZDR agreement';
@@ -32,37 +34,44 @@ async function fixture(environment:SumsubConfig['environment']='production', col
   const external = randomUUID(), id=randomBytes(12).toString('hex');
   const config:SumsubConfig={environment,token:environment==='sandbox'?'sbx:example':'prd:example',level:'id-and-liveness',secret:'test',webhookSecret,
     identityKey:key,sandboxColdkeys:new Set([coldkey])};
-  const applicant = {id,externalUserId:external,type:'individual',review:{levelName:'id-and-liveness',reviewStatus:'completed',reviewResult:{reviewAnswer:'GREEN'}},
+  const applicant = {id,externalUserId:external,ipCountry:'USA',riskLabels:{device:[] as string[]},type:'individual',review:{levelName:'id-and-liveness',reviewStatus:'completed',reviewResult:{reviewAnswer:'GREEN'}},
     fixedInfo:{firstName:'Self',lastName:'Entered'}, info:{idDocs:[{number,country:'USA',idDocType:'PASSPORT',firstName:'Alex',lastName:'Example'}]}};
   let duplicateResult:any = {checks:[{answer:'GREEN',similarSearchInfo:{answer:'GREEN',duplicateApplicantHits:[]}}]};
   let calls=0;
-  const service=createSumsub(sql,config,'https://provider.test',async (url,init)=>{
+  const service=createSumsub(sql,config,async (url,init)=>{
     const u=new URL(url), headers=new Headers(init.headers), body=String(init.body || ''); calls++;
     expect(headers.get('x-app-access-sig')).toBe(createHmac('sha256',config.secret).update(headers.get('x-app-access-ts')+init.method!+u.pathname+u.search+body).digest('hex'));
-    if (u.pathname.endsWith('/websdkLink')) { expect(JSON.parse(body).userId).toBe(external); return Response.json({url:'https://api.sumsub.com/idensic/l/#/test'}); }
+    if (u.pathname === '/resources/accessTokens/sdk') {
+      expect(init.method).toBe('POST');
+      expect(JSON.parse(body)).toEqual({userId:external,levelName:config.level,ttlInSecs:300});
+      return Response.json({token:'synthetic-sdk-token',userId:external});
+    }
     if (u.pathname.endsWith('/info/idDocs')) {expect(u.searchParams.get('forApprovedImages')).toBe('true'); return Response.json({idDocs:applicant.info.idDocs});}
     return Response.json(u.pathname.includes('/checks/') ? duplicateResult : applicant);
   });
   const event={type:'applicantReviewed',applicantId:id,externalUserId:external,createdAtMs:'2026-11-01 10:11:12.123',sandboxMode:environment==='sandbox'};
   await sql`INSERT INTO provider_sumsub_enrollments(environment,coldkey,external_user_id) VALUES(${environment},${coldkey},${external})`;
-  return {service,event,coldkey,applicant,calls:()=>calls,duplicates:(d:any)=>{duplicateResult=d;}};
+  await sql`INSERT INTO provider_kyc_attempts(id,environment,coldkey,session_binding,expires_at,country)
+    VALUES(${external},${environment},${coldkey},${'0'.repeat(64)},now()+interval '30 minutes','US')`;
+  const activate = () => sql.begin(tx=>service.activate(tx,coldkey));
+  return {service,event,activate,coldkey,applicant,calls:()=>calls,duplicates:(d:any)=>{duplicateResult=d;}};
 }
 
-test('environment, coldkey session and allowed sandbox accounts bound before issuing a verification link', async () => {
+test('environment, coldkey session and allowed sandbox accounts bound before issuing an embedded SDK token', async () => {
   const vars:Record<string,string>={SUMSUB_ENVIRONMENT:'production',SUMSUB_APP_TOKEN:'sbx:test'};
   expect(()=>readSumsubConfig(k=>vars[k])).toThrow('environment mismatch');
   const f=await fixture('sandbox');
-  expect((await f.service.start(f.coldkey)).environment).toBe('sandbox');
-  await expect(f.service.start(wallet())).rejects.toThrow('unavailable');
+  expect(await f.service.start(f.coldkey,f.event.externalUserId)).toEqual({token:'synthetic-sdk-token',environment:'sandbox'});
+  await expect(f.service.start(wallet(),randomUUID())).rejects.toThrow('unavailable');
   const live=await fixture();
-  await expect(live.service.start(live.coldkey)).rejects.toThrow('Sign the ZDR');
+  await expect(live.service.start(live.coldkey,live.event.externalUserId)).rejects.toThrow('Sign the ZDR');
 });
 test('signed sandbox GREEN cannot give live ZDR, approve an agreement or unlock a direct SQL enable',async () => {
   const f=await fixture('sandbox'); await signed(f.coldkey);
   await expect(f.service.webhook(eventRequest(f.event,'0'.repeat(64)))).rejects.toThrow('signature');
   await expect(f.service.webhook(eventRequest({...f.event,sandboxMode:false}))).rejects.toThrow('environment');
   await f.service.webhook(eventRequest(f.event)); await f.service.webhook(eventRequest(f.event));
-  expect(f.calls()).toBe(3); expect((await f.service.status(f.coldkey)).status).toBe('approved');
+  expect(f.calls()).toBe(3); expect((await f.service.status(f.coldkey)).action).toBe('activate'); await f.activate();
   expect(await sql`SELECT 1 FROM subnet_zdr_coldkeys WHERE coldkey=${f.coldkey}`).toHaveLength(0);
   expect((await sql`SELECT status FROM provider_applications WHERE coldkey=${f.coldkey}`)[0].status).toBe('awaiting_id');
   await expect((async()=>await sql`INSERT INTO subnet_zdr_providers(hotkey,coldkey,enabled) VALUES(${wallet()},${f.coldkey},true)`)()).rejects.toThrow('Live Sumsub verification');
@@ -75,6 +84,9 @@ test('production requires fresh green review plus duplicate evidence and a full 
   expect((await f.service.status(f.coldkey)).status).toBe('review');
   f.duplicates({checks:[{answer:'GREEN',checkType:'SIMILAR_SEARCH'}]});
   await f.service.webhook(eventRequest(delayed));
+  expect((await f.service.status(f.coldkey)).action).toBe('activate');
+  expect(await sql`SELECT 1 FROM subnet_zdr_coldkeys WHERE coldkey=${f.coldkey}`).toHaveLength(0);
+  await f.activate();
   expect((await f.service.status(f.coldkey)).status).toBe('approved');
   await f.service.webhook(eventRequest({...f.event,type:'applicantDeactivated',testMode:true,createdAtMs:'2026-11-01 10:15:00.000'}));
   expect((await f.service.status(f.coldkey)).status).toBe('approved');
@@ -89,6 +101,8 @@ test('two coldkeys racing with the same identity get one approved claim; the sam
   const num=randomUUID(), a=await fixture('production',wallet(),num), b=await fixture('production',wallet(),num);
   await Promise.all([signed(a.coldkey),signed(b.coldkey)]);
   await Promise.all([a.service.webhook(eventRequest(a.event)),b.service.webhook(eventRequest(b.event))]);
+  const activations = await Promise.allSettled([a.activate(),b.activate()]);
+  expect(activations.filter(a=>a.status==='fulfilled')).toHaveLength(1);
   const keys=[a.coldkey,b.coldkey]; const approved=await sql`SELECT coldkey FROM subnet_zdr_coldkeys WHERE coldkey=ANY(string_to_array(${keys.join(',')},',')) AND status='verified'`;
   expect(approved).toHaveLength(1); const winner=approved[0].coldkey===a.coldkey?a:b;
   winner.applicant.info.idDocs[0]!.number=randomUUID();
@@ -101,7 +115,7 @@ test('reviewer revocation and confirmed ban override positive callbacks and prev
   await f.service.webhook(eventRequest(f.event));
   expect((await sql`SELECT status FROM subnet_zdr_coldkeys WHERE coldkey=${f.coldkey}`)[0].status).toBe('revoked');
   await sql`INSERT INTO provider_identity_bans(coldkey,reviewed_by,reason) VALUES(${f.coldkey},'test','confirmed test finding')`;
-  await expect(f.service.start(f.coldkey)).rejects.toThrow('cannot start');
+  await expect(f.service.start(f.coldkey,f.event.externalUserId)).rejects.toThrow('cannot start');
 });
 
 test('match only approved OCR names, hold a mismatch, then recheck a newly signed correction',async()=>{
@@ -113,7 +127,7 @@ test('match only approved OCR names, hold a mismatch, then recheck a newly signe
   await sql`UPDATE provider_applications SET status='withdrawn' WHERE id=${first}`;
   const corrected=await signed(f.coldkey,'EXAMPLE, Álex');
   expect((await f.service.status(f.coldkey)).action).toBe('recheck');
-  expect((await f.service.recheck(f.coldkey)).status).toBe('approved');
+  expect((await f.service.recheck(f.coldkey)).action).toBe('activate');
   expect((await sql`SELECT reviewed_agreement_id FROM provider_sumsub_enrollments WHERE environment='production' AND coldkey=${f.coldkey}`)[0].reviewed_agreement_id).toBe(corrected);
 });
 test('sandbox agreement mismatch is visible without permission to replace an agreement',async()=>{
@@ -136,6 +150,114 @@ test('redelivery for a reviewed namesake reruns vendor checks; duplicate events 
   await sql`INSERT INTO provider_legacy_namesake_decisions(application_id,coldkey,applicant_id,document_set_digest,reviewed_by,evidence_reference)
     VALUES(${legacyId},${f.coldkey},${f.event.applicantId},${legacyDocumentSetDigest([docKey])},'test','test review')`;
   await f.service.webhook(eventRequest(f.event));
-  expect(f.calls()).toBeGreaterThan(originalCalls); expect((await f.service.status(f.coldkey)).status).toBe('approved');
+  expect(f.calls()).toBeGreaterThan(originalCalls); expect((await f.service.status(f.coldkey)).action).toBe('activate');
   const accepted=f.calls(); await f.service.webhook(eventRequest(f.event)); expect(f.calls()).toBe(accepted);
+});
+
+test('signed GREEN cannot override handoff signals or reuse a legacy hosted session',async()=>{
+  for (const [label,reason] of [
+    ['thirdPartyLinkAccess','external_link_review'],['riskySessionContinuation','session_continuation_review'],
+    ['distantIpLocations','distant_locations_review'],
+  ]) {
+    const f=await fixture(); await signed(f.coldkey); f.applicant.riskLabels.device=[label];
+    await f.service.webhook(eventRequest(f.event));
+    expect(await f.service.status(f.coldkey)).toMatchObject({status:'review',reason,action:null});
+    f.applicant.riskLabels.device=[];
+    await f.service.webhook(eventRequest({...f.event,createdAtMs:'2026-11-02 11:00:00'}));
+    await expect(f.activate()).rejects.toThrow('ready');
+  }
+  const f=await fixture(); await signed(f.coldkey); await sql`DELETE FROM provider_kyc_attempts WHERE id=${f.event.externalUserId}`;
+  await f.service.webhook(eventRequest(f.event));
+  expect(await f.service.status(f.coldkey)).toMatchObject({status:'review',reason:'unbound_verification'});
+});
+test('unavailable device evidence cannot grant, country change and VPN alone permit activation',async()=>{
+  const f=await fixture(); await signed(f.coldkey); f.applicant.riskLabels.device=null as any;
+  await expect(f.service.webhook(eventRequest(f.event))).rejects.toThrow('Verification service unavailable');
+  expect(await f.service.status(f.coldkey)).toMatchObject({status:'review',reason:'risk_evidence_unavailable'});
+  f.applicant.riskLabels.device=['vpnUsage']; f.applicant.ipCountry='CAN';
+  await f.service.webhook(eventRequest(f.event));
+  expect((await f.service.status(f.coldkey)).action).toBe('activate');
+  const [row]=await sql`SELECT applicant_ip_country,country_comparison FROM provider_kyc_attempts WHERE id=${f.event.externalUserId}`;
+  expect(row).toMatchObject({applicant_ip_country:'CA',country_comparison:'different'});
+  await f.activate(); await expect(f.activate()).rejects.toThrow('ready');
+});
+
+test('two independent strong indicators are held while VPN and hosting alone are contextual',async()=>{
+  const f=await fixture(); await signed(f.coldkey);
+  Object.assign(f.applicant.riskLabels,{device:['vpnUsage'],deviceCheck:['badBot'],crossCheck:['strongLinkToFraudulentApplicants']});
+  await f.service.webhook(eventRequest(f.event));
+  expect(await f.service.status(f.coldkey)).toMatchObject({status:'review',reason:'multiple_risk_signals_review',action:null});
+  const other=await fixture(); await signed(other.coldkey);
+  other.applicant.riskLabels.device=['vpnUsage','proxyUsage','hostingProviderUsage'];
+  await other.service.webhook(eventRequest(other.event));
+  expect((await other.service.status(other.coldkey)).action).toBe('activate');
+});
+test('a code-confirmed mobile verification can explain a different profile IP country',async()=>{
+  const f=await fixture(); await signed(f.coldkey);
+  f.applicant.ipCountry='CAN';
+  await sql`INSERT INTO provider_kyc_handoffs(attempt_id,qr_digest,desktop_session_digest,mobile_country,approved_at,token_count,last_token_at)
+    VALUES(${f.event.externalUserId},${randomUUID()},${randomUUID()},'CA',now(),1,now())`;
+  await f.service.webhook(eventRequest(f.event));
+  const [row]=await sql`SELECT country_comparison FROM provider_kyc_attempts WHERE id=${f.event.externalUserId}`;
+  expect(row.country_comparison).toBe('matched');
+});
+test('a delayed signed event for a replaced attempt cannot decide a new enrollment',async()=>{
+  const f=await fixture(); await signed(f.coldkey);
+  const next=randomUUID();
+  await sql`UPDATE provider_sumsub_enrollments SET external_user_id=${next} WHERE external_user_id=${f.event.externalUserId}`;
+  await sql`UPDATE provider_kyc_attempts SET id=${next} WHERE id=${f.event.externalUserId}`;
+  await f.service.webhook(eventRequest(f.event));
+  expect(f.calls()).toBe(0);
+  expect(await f.service.status(f.coldkey)).toMatchObject({status:'pending',action:null});
+  await expect(f.activate()).rejects.toThrow('ready');
+});
+test('blocked post-verification session cannot clear itself by webhook redelivery or agreement correction',async()=>{
+  const f=await fixture(); await signed(f.coldkey); await f.service.webhook(eventRequest(f.event)); await f.activate();
+  await sql`UPDATE provider_sumsub_enrollments SET status='review',reason='session_reverification_required' WHERE external_user_id=${f.event.externalUserId}`;
+  await sql`UPDATE subnet_zdr_coldkeys SET status='revoked',verification_source='sumsub:review' WHERE coldkey=${f.coldkey}`;
+  await signed(f.coldkey);
+  await f.service.webhook(eventRequest({...f.event,type:'applicantPending',createdAtMs:'2026-11-03 10:00:00'}));
+  await f.service.webhook(eventRequest({...f.event,createdAtMs:'2026-11-03 10:02:00'}));
+  expect(await f.service.status(f.coldkey)).toMatchObject({status:'review',reason:'session_reverification_required',action:null});
+  await expect(f.service.recheck(f.coldkey)).rejects.toThrow('corrected agreement');
+  await expect(f.activate()).rejects.toThrow('ready');
+  const [row]=await sql`SELECT status FROM subnet_zdr_coldkeys WHERE coldkey=${f.coldkey}`;
+  expect(row.status).toBe('revoked');
+});
+
+test('timestamped applicant risk snapshots may omit empty device groups and use their own attempt ID',async()=>{
+  const f=await fixture(); await signed(f.coldkey);
+  const attemptId=randomUUID();
+  Object.assign(f.applicant.review,{attemptId:randomUUID()});
+  Object.assign(f.applicant,{riskLabels:{attemptId,createdAt:'2026-11-01 10:11:12'}});
+  await f.service.webhook(eventRequest(f.event));
+  expect(await f.service.status(f.coldkey)).toMatchObject({reason:'awaiting_activation',action:'activate'});
+  Object.assign(f.applicant,{riskLabels:{attemptId,createdAt:'malformed'}});
+  await expect(f.service.webhook(eventRequest({...f.event,createdAtMs:'2026-11-03 10:00:00'}))).rejects.toThrow('Verification service unavailable');
+  expect(await f.service.status(f.coldkey)).toMatchObject({reason:'risk_evidence_unavailable',action:null});
+});
+test('network-context labels are recorded but cannot create a hold with a country change alone',async()=>{
+  const f=await fixture(); await signed(f.coldkey); f.applicant.ipCountry='CAN';
+  f.applicant.riskLabels.device=['vpnUsage','proxyUsage','hostingProviderUsage','madeUpProxy'];
+  await f.service.webhook(eventRequest(f.event));
+  expect((await f.service.status(f.coldkey)).action).toBe('activate');
+  const [row]=await sql`SELECT country_comparison,network_risk_labels,risk_observed_at FROM provider_kyc_attempts WHERE id=${f.event.externalUserId}`;
+  expect(row.country_comparison).toBe('different');
+  expect(row.network_risk_labels).toEqual(['vpnUsage','proxyUsage','hostingProviderUsage']);
+  expect(row.risk_observed_at).toBeTruthy();
+});
+test('a country mismatch across all approved sessions combines only with independent strong evidence',async()=>{
+  for (const [mobileCountry,expectedComparison,expectedReason] of [
+    ['GB','different','multiple_risk_signals_review'],['CA','matched','awaiting_activation'],[null,'unavailable','awaiting_activation'],
+  ] as const) {
+    const f=await fixture(); await signed(f.coldkey); f.applicant.ipCountry='CAN';
+    Object.assign(f.applicant.riskLabels,{deviceCheck:['antiDetectBrowser']});
+    await sql`INSERT INTO provider_kyc_handoffs(attempt_id,qr_digest,desktop_session_digest,mobile_country,approved_at,token_count,last_token_at)
+      VALUES(${f.event.externalUserId},${randomUUID()},${randomUUID()},${mobileCountry},now(),1,now())`;
+    await f.service.webhook(eventRequest(f.event));
+    expect((await f.service.status(f.coldkey)).reason).toBe(expectedReason);
+    const [row]=await sql`SELECT country_comparison,network_risk_labels FROM provider_kyc_attempts WHERE id=${f.event.externalUserId}`;
+    expect(row.country_comparison).toBe(expectedComparison);
+    expect(row.network_risk_labels).toEqual([]);
+  }
 });

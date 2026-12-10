@@ -2,6 +2,8 @@ import { decodeAddress, encodeAddress } from '@polkadot/util-crypto';
 import type { SQL } from 'bun';
 import { randomUUID } from 'node:crypto';
 import type { Mailer } from './crypto';
+import { createKycSessions, kycClient, sessionBinding as signedSessionBinding } from './kyc-sessions';
+import { kycHandoffRoute } from './kyc-handoff';
 import { createSumsub, type SumsubConfig } from './sumsub';
 import { individualOperator } from './identity-name';
 import { LoginLinks, Sessions, Vault, sha256hex, validHotkey } from './crypto';
@@ -85,13 +87,16 @@ export class Limiter {
 
 export function createApp(deps: Deps) {
   const operator = createOperator(deps);
-  const sumsub = createSumsub(deps.sql,deps.sumsub,deps.baseUrl);
-  const verificationLinks = new Limiter(6,600_000);
+  const sumsub = createSumsub(deps.sql,deps.sumsub);
+  const portalOrigin=new URL(deps.baseUrl).origin;
+  const environment=deps.sumsub?.environment;
+  const kyc=createKycSessions(deps.sql,environment,portalOrigin);
+  const verificationAttempts = new Limiter(6,600_000);
   const operatorLogin = new Limiter(60, 600_000), challengeBudget = new Limiter(120,60_000), operatorWrites = new Limiter(120, 600_000);
   const now = deps.now ?? (() => new Date());
   const writes = new Limiter(30, 3600_000), admin = new Limiter(20, 600_000);
-  // Behind our own Caddy: the last X-Forwarded-For hop is the one it added (earlier ones are client-supplied).
-  const ip = (r: Request) => (r.headers.get('x-forwarded-for') ?? '').split(',').map(h => h.trim()).filter(Boolean).at(-1) || 'unknown';
+  // New Caddy publishes the direct peer. On older deployments the last XFF hop is the one Caddy added.
+  const ip = (r: Request) => kycClient(r).ip || (r.headers.get('x-forwarded-for') ?? '').split(',').map(h => h.trim()).filter(Boolean).at(-1) || 'unknown';
 
   const audit = (actor: string, action: string, appId: string | null, detail: string, r: Request) =>
     deps.sql`INSERT INTO provider_audit(actor,action,application_id,detail,ip) VALUES(${actor},${action},${appId},${detail},${ip(r)})`;
@@ -243,6 +248,11 @@ export function createApp(deps: Deps) {
 
   /** Delete document ciphertext 30 days after a decision; withdraw applications left unreviewed for 60 days. */
   async function purgeExpired() {
+    await deps.sql`DELETE FROM provider_kyc_handoffs WHERE expires_at < now()-interval '30 days'`;
+    await deps.sql`DELETE FROM provider_kyc_activity WHERE observed_at < now()-interval '30 days'`;
+    await deps.sql`DELETE FROM provider_kyc_challenges WHERE expires_at<=now()`;
+    await deps.sql`UPDATE provider_kyc_attempts SET client_ip=NULL,browser=NULL,country=NULL,applicant_ip_country=NULL,network_risk_labels=NULL,risk_observed_at=NULL
+      WHERE created_at<now()-interval '30 days' AND (client_ip IS NOT NULL OR browser IS NOT NULL OR country IS NOT NULL OR applicant_ip_country IS NOT NULL OR risk_observed_at IS NOT NULL)`;
     await deps.sql`DELETE FROM provider_operator_challenges WHERE expires_at <= now()`;
     await deps.sql`DELETE FROM provider_operator_sessions WHERE expires_at <= now()`;
     await deps.sql`UPDATE provider_applications SET status='withdrawn', upload_token_sha256=NULL,
@@ -262,7 +272,7 @@ export function createApp(deps: Deps) {
   };
   const page = (file: string, csp: string) => new Response(Bun.file(`${deps.publicDir}/${file}`), {
     headers: { ...headers, 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-cache', 'content-security-policy': csp } });
-  const siteCsp = "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
+  const siteCsp = "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'; frame-src https://in.sumsub.com https://api.sumsub.com; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
   const adminCsp = "default-src 'self'; img-src 'self' blob: data:; frame-src 'self' blob:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 
   // Public gateway data for the miner guide (same-origin, so the portal CSP stays connect-src 'self').
@@ -284,6 +294,8 @@ export function createApp(deps: Deps) {
 
   async function handle(r: Request): Promise<Response> {
     const url = new URL(r.url), p = url.pathname, m = r.method;
+    const handoff=await kycHandoffRoute(r,{sql:deps.sql,origin:portalOrigin,actor:()=>operator.session(r),checkWrite:()=>operator.checkWrite(r),entryKey:deps.sumsub?.identityKey,sumsub,kyc,environment});
+    if (handoff) return handoff;
     if (m === 'POST' && p === '/api/sumsub/webhook') {
       await sumsub.webhook(r);
       return json({ok:true});
@@ -342,15 +354,29 @@ export function createApp(deps: Deps) {
       }
       if (m === 'DELETE' && p === '/api/operator/session') return json({ok:true},200,{'set-cookie':await operator.logout(r)});
       const actor = await operator.session(r);
+      if (environment && (p==='/api/operator' || m!=='GET')) await kyc.observe(actor,r);
       if (m==='POST' && p==='/api/operator/verification/recheck') {
-        if (!verificationLinks.take(actor.coldkey)) throw new HttpError(429,'Too many verification attempts. Try again later.');
+        if (!verificationAttempts.take(actor.coldkey)) throw new HttpError(429,'Too many verification attempts. Try again later.');
         return json(await sumsub.recheck(actor.coldkey));
       }
-      if (p === '/api/operator/verification') {
-        if (m === 'GET') return json(await sumsub.status(actor.coldkey));
-        if (m === 'POST') {
-          if (!verificationLinks.take(actor.coldkey)) throw new HttpError(429,'Too many verification links. Try again later.');
-          return json(await sumsub.start(actor.coldkey));
+      if (p === '/api/operator/verification' || p.startsWith('/api/operator/verification/')) {
+        const sessionBinding=signedSessionBinding(actor);
+        if (m==='GET' && p==='/api/operator/verification') {
+          const status=await sumsub.status(actor.coldkey);
+          return json({...status,action:status.action==='activate'?await kyc.activationAction(actor):status.action,sessionBinding});
+        }
+        if (m==='POST') {
+          const body=await r.json().catch(()=>null);
+          if (body?.sessionBinding!==sessionBinding) throw new HttpError(403,'Your wallet session changed. Sign in again.');
+          const status=await sumsub.status(actor.coldkey);
+          if (!status.available) throw new HttpError(403,'Verification is unavailable for this account.');
+          if (!verificationAttempts.take(actor.coldkey)) throw new HttpError(429,'Too many verification attempts. Try again later.');
+          if (p==='/api/operator/verification/challenge') return json(await kyc.challenge(actor,r,body.purpose));
+          if (p==='/api/operator/verification/activate') return json(await kyc.activate(actor,r,body,sumsub.activate));
+          if (p==='/api/operator/verification') {
+            const id=await kyc.token(actor,r,body);
+            return json(await sumsub.start(actor.coldkey,id));
+          }
         }
       }
       if (m === 'GET' && p === '/api/operator') return json(await operator.dashboard(actor.coldkey));

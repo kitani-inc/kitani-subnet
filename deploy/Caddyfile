@@ -64,5 +64,8 @@
 		Strict-Transport-Security "max-age=31536000"
 		-Server
 	}
-	reverse_proxy provider:8093
+	reverse_proxy provider:8093 {
+		# Always overwrite inbound peer claims before passing them to the private provider service.
+		header_up X-Kitani-Peer {http.request.remote.host}
+	}
 }

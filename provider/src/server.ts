@@ -23,12 +23,15 @@ const missing = await sql`SELECT t.rel, privilege FROM (VALUES
   ('subnet_zdr_coldkeys','SELECT INSERT UPDATE'),('subnet_zdr_providers','SELECT INSERT UPDATE'),
   ('provider_operator_challenges','SELECT INSERT DELETE'),('provider_operator_sessions','SELECT INSERT DELETE'),
   ('provider_operator_agreements','SELECT INSERT'),('provider_applications','SELECT INSERT UPDATE'),
+  ('provider_kyc_attempts','SELECT INSERT UPDATE DELETE'),('provider_kyc_challenges','SELECT INSERT UPDATE DELETE'),
+  ('provider_kyc_activity','SELECT INSERT DELETE'),('provider_kyc_handoffs','SELECT INSERT UPDATE DELETE'),
   ('provider_sumsub_enrollments','SELECT INSERT UPDATE'),('provider_sumsub_identity_claims','SELECT INSERT'),
   ('provider_identity_bans','SELECT INSERT'),('provider_documents','SELECT INSERT UPDATE'),('provider_audit','SELECT INSERT'),('subnet_checks','SELECT')
 ) AS t(rel,privileges) CROSS JOIN LATERAL unnest(string_to_array(t.privileges,' ')) AS p(privilege)
 WHERE NOT coalesce(has_table_privilege(current_user,to_regclass(t.rel),privilege),false)`;
 if (missing.length) throw new Error('Provider database schema or permissions missing: ' + missing.map((row: {rel:string;privilege:string}) => row.rel + ' ' + row.privilege).join(', '));
 await sql`SELECT public.kitani_legacy_document_match('', '[]'::jsonb), public.kitani_legacy_name_review('','','[]'::jsonb,'') LIMIT 0`;
+await sql`SELECT vpn_ack_version,country_comparison,activated_at FROM provider_kyc_attempts LIMIT 0`;
 await sql`SELECT reviewed_agreement_id FROM provider_sumsub_enrollments LIMIT 0`;
 await sql`SELECT a.coldkey,a.coldkey_signature,a.coldkey_message,z.coldkey,z.operator_blocked
   FROM provider_applications a,subnet_zdr_providers z LIMIT 0`;

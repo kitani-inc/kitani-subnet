@@ -1,3 +1,4 @@
+import { compareIpCountries } from './ip-country';
 import type { SQL } from 'bun';
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { signedSumsubRequest } from './sumsub-request';
@@ -35,12 +36,10 @@ export function sumsubClient(config: SumsubConfig, request: Requester = fetch) {
     return response.json().catch(() => { throw upstream(); });
   }
   return {
-    async link(id: string, returnUrl: string) {
-      const response = await api('POST','/resources/sdkIntegrations/levels/-/websdkLink',{levelName:config.level,userId:id,ttlInSecs:900,
-        redirect:{successUrl:returnUrl,rejectUrl:returnUrl}});
-      let url: URL; try { url = new URL(response.url); } catch { throw upstream(); }
-      if (url.protocol !== 'https:' || url.username || url.password || url.port || !['api.sumsub.com','in.sumsub.com'].includes(url.hostname)) throw upstream();
-      return url.href;
+    async token(id: string) {
+      const response = await api('POST','/resources/accessTokens/sdk',{userId:id,levelName:config.level,ttlInSecs:300});
+      if (response.userId !== id || typeof response.token !== 'string' || !response.token) throw upstream();
+      return response.token;
     },
     applicant:(id:string) => api('GET','/resources/applicants/'+encodeURIComponent(id)+'/one'),
     approvedDocs:(id:string) => api('GET','/resources/applicants/'+encodeURIComponent(id)+'/info/idDocs?forApprovedImages=true'),
@@ -69,8 +68,39 @@ async function eventBody(r: Request, secret: string) {
   let event; try { event = JSON.parse(raw.toString('utf8')); } catch { throw new HttpError(400,'Invalid event.'); }
   return {event,digest:createHash('sha256').update(raw).digest('hex')};
 }
-interface Decision { status: Status; reason: string; digests?: string[]; names?: string[] }
+interface Decision { status: Status; reason: string; digests?: string[]; names?: string[]; risk?: ProfileRisk }
 const hold = (reason:string): Decision => ({status:'review',reason});
+const routingHolds = new Set(['operator_requested_reverification','external_link_review','session_continuation_review','distant_locations_review','multiple_risk_signals_review','session_reverification_required']);
+interface ProfileRisk {country:unknown; network:string[]|null; strongSignals:number; holdReason:string|null}
+const networkIndicators = ['vpnUsage','proxyUsage','hostingProviderUsage','torUsage','relayUsage','mediumChanceResidentialProxy','highChanceResidentialProxy'];
+function profileRisk(labels:any,country:unknown):ProfileRisk {
+  const unavailable={country,network:null,strongSignals:0,holdReason:'risk_evidence_unavailable'};
+  if (!labels || typeof labels!=='object' || Array.isArray(labels)) return unavailable;
+  // Sumsub omits empty label groups in a timestamped risk snapshot. Without
+  // the snapshot we cannot distinguish omitted data from no labels reported.
+  if (labels.device===undefined && !(typeof labels.attemptId==='string' && labels.attemptId &&
+      typeof labels.createdAt==='string' && Number.isFinite(Date.parse(labels.createdAt)))) return unavailable;
+  const codes = new Set<string>();
+  for (const group of ['device','deviceCheck','crossCheck','selfie']) {
+    const values = labels[group];
+    if (values===undefined) continue;
+    if (!Array.isArray(values) || values.length>128 || !values.every(v=>typeof v==='string')) return unavailable;
+    for (const value of values) codes.add(value);
+  }
+  const signals=[
+    ['badBot','antiDetectBrowser','tampering'],
+    ['strongLinkToFraudulentApplicants','strongLinkToFraudulentApplicant','manyApplicantsSameDevice'],
+    ['thirdPartyInvolved','virtualCameraPresent','sameFaceWithDifferentData'],
+  ];
+  // Correlated labels in the same family contribute one independent signal.
+  const strongSignals=signals.filter(group=>group.some(code=>codes.has(code))).length;
+  let holdReason=null;
+  if (codes.has('thirdPartyLinkAccess')) holdReason='external_link_review';
+  else if (codes.has('riskySessionContinuation')) holdReason='session_continuation_review';
+  else if (codes.has('distantIpLocations')) holdReason='distant_locations_review';
+  else if (strongSignals>=2) holdReason='multiple_risk_signals_review';
+  return {country,network:networkIndicators.filter(code=>codes.has(code)),strongSignals,holdReason};
+}
 function documentDigests(documents: any[], config: SumsubConfig): string[] {
   if (!Array.isArray(documents) || documents.length > 20) return [];
   const digests = new Set<string>();
@@ -96,6 +126,13 @@ async function decision(config: SumsubConfig, client: ReturnType<typeof sumsubCl
   if (review.reviewResult?.reviewAnswer === 'RED') return {status:review.reviewResult.reviewRejectType === 'RETRY' ? 'retry':'rejected',reason:'review_red'};
   if (review.reviewResult?.reviewAnswer !== 'GREEN') return hold('review_incomplete');
   if (!agreement && config.environment==='production') return hold('agreement_required');
+  // Risk labels are a separate field on the signed API profile. A GREEN review
+  // and the rejection labels in its webhook do not establish device risk.
+  const risk = profileRisk(applicant.riskLabels,applicant.ipCountry);
+  if (risk.holdReason) return {...hold(risk.holdReason),risk};
+  return {...await documentDecision(config,client,id,agreement),risk};
+}
+async function documentDecision(config:SumsubConfig,client:ReturnType<typeof sumsubClient>,id:string,agreement?:AgreementSigner):Promise<Decision> {
   const approved = await client.approvedDocs(id);
   if (!Array.isArray(approved?.idDocs) || approved.idDocs.length > 20) return hold('missing_verified_document');
   const documents=approved.idDocs.filter((d:any)=>d && ['PASSPORT','ID_CARD','DRIVERS','RESIDENCE_PERMIT'].includes(d.idDocType));
@@ -132,7 +169,7 @@ async function reserveIdentity(tx: SQL, environment:Environment, coldkey:string,
     VALUES(${environment},${digest},${coldkey}) ON CONFLICT DO NOTHING`;
   return true;
 }
-export function createSumsub(sql:SQL, config:SumsubConfig | undefined, baseUrl:string, request?:Requester) {
+export function createSumsub(sql:SQL, config:SumsubConfig | undefined, request?:Requester) {
   const client = config && sumsubClient(config,request);
   const allowed = (coldkey:string) => !!config && (config.environment === 'production' || config.sandboxColdkeys.has(coldkey));
   async function status(coldkey:string) {
@@ -143,20 +180,20 @@ export function createSumsub(sql:SQL, config:SumsubConfig | undefined, baseUrl:s
       FROM (SELECT 1) one LEFT JOIN provider_sumsub_enrollments e ON e.coldkey=${coldkey} AND e.environment=${config.environment}
       LEFT JOIN subnet_zdr_coldkeys c ON c.coldkey=${coldkey}`;
     if (row.banned || row.revoked) return {environment:config.environment,status:'rejected',available:false,...empty};
-    const reason=['identity_name_mismatch','identity_name_unavailable','legacy_identity_review'].includes(row.reason) ? row.reason : null;
+    const reason=['identity_name_mismatch','identity_name_unavailable','legacy_identity_review','external_link_review','session_continuation_review','distant_locations_review','risk_evidence_unavailable','multiple_risk_signals_review','session_reverification_required','awaiting_activation','unbound_verification','operator_requested_reverification'].includes(row.reason) ? row.reason : null;
     const canCorrect=config.environment==='production' && row.status==='review' && reason==='identity_name_mismatch' && !!row.reviewed_agreement_id;
     const signed=canCorrect ? await currentAgreement(sql,coldkey) : undefined;
-    const action=signed ? (signed.application_id===row.reviewed_agreement_id ? 'correct_agreement' : 'recheck') : null;
+    const action=reason==='awaiting_activation' ? 'activate' : (reason==='unbound_verification' || reason==='operator_requested_reverification') && row.status==='review' ? 'restart' : signed ? (signed.application_id===row.reviewed_agreement_id ? 'correct_agreement' : 'recheck') : null;
     return {environment:config.environment,status:row.status ?? 'not_started',available:true,reason,action,application_id:action==='correct_agreement' ? row.reviewed_agreement_id : null};
   }
-  async function start(coldkey:string) {
+  async function start(coldkey:string,expectedExternalUserId:string) {
     if (!config || !client || !allowed(coldkey)) throw new HttpError(503,'Identity verification is unavailable for this account.');
     const state = await status(coldkey);
-    if (!state.available || state.status === 'rejected') throw new HttpError(403,'This account cannot start another verification.');
+    if (!state.available || !['not_started','pending','retry'].includes(state.status)) throw new HttpError(403,'This account cannot start another verification.');
     if (config.environment === 'production' && !await signedOperatorAgreement(sql,coldkey)) throw new HttpError(409,'Sign the ZDR Operator Agreement before starting verification.');
-    await sql`INSERT INTO provider_sumsub_enrollments(environment,coldkey) VALUES(${config.environment},${coldkey}) ON CONFLICT DO NOTHING`;
     const [row] = await sql`SELECT external_user_id FROM provider_sumsub_enrollments WHERE environment=${config.environment} AND coldkey=${coldkey}`;
-    return {url:await client.link(row.external_user_id,baseUrl+'/#account'),environment:config.environment};
+    if (!row || row.external_user_id!==expectedExternalUserId) throw new HttpError(409,'The verification attempt has changed.');
+    return {token:await client.token(expectedExternalUserId),environment:config.environment};
   }
   let activeWebhooks = 0;
   async function webhook(r:Request) {
@@ -190,8 +227,10 @@ export function createSumsub(sql:SQL, config:SumsubConfig | undefined, baseUrl:s
         const coldkey = owner.coldkey;
         // Agreement signing uses the same lock. A decision always applies to the proof it examined.
         await tx`SELECT pg_advisory_xact_lock(hashtextextended(${coldkey},0))`;
+        const [attempt] = await tx`SELECT id,country FROM provider_kyc_attempts WHERE environment=${config.environment}
+          AND coldkey=${coldkey} AND id=${event.externalUserId} FOR UPDATE`;
         const [row] = await tx`SELECT applicant_id,status,reason,reviewed_agreement_id,last_event_at,last_event_digest,updated_at FROM provider_sumsub_enrollments
-          WHERE environment=${config.environment} AND coldkey=${coldkey} FOR UPDATE`;
+          WHERE environment=${config.environment} AND coldkey=${coldkey} AND external_user_id=${event.externalUserId} FOR UPDATE`;
         if (!row || (date && row.last_event_at && new Date(row.last_event_at) > date)) return;
         if (digest && row.last_event_digest === digest) {
           if (row.reason!=='legacy_identity_review' || config.environment!=='production') return;
@@ -207,6 +246,7 @@ export function createSumsub(sql:SQL, config:SumsubConfig | undefined, baseUrl:s
         const [block] = await tx`SELECT public.kitani_coldkey_blocked(${coldkey}) AS banned`;
         let result: Decision;
         if (block.banned) result = hold('blocked');
+        else if (row.status==='review' && routingHolds.has(row.reason)) result=hold(row.reason);
         else if (erasedEvents.has(event.type)) result = hold('applicant_inactive');
         else {
           try { result = await decision(config,client,event.applicantId,event.externalUserId,agreement); }
@@ -214,6 +254,22 @@ export function createSumsub(sql:SQL, config:SumsubConfig | undefined, baseUrl:s
             if (!(error instanceof HttpError && error.status === 503)) throw error;
             result = hold('upstream_unavailable');
           }
+        }
+        if (attempt && result.risk) {
+          const {country,network,strongSignals}=result.risk;
+          const mobile:{mobile_country:string|null}[]=await tx`SELECT DISTINCT mobile_country FROM provider_kyc_handoffs WHERE attempt_id=${attempt.id}
+            AND approved_at IS NOT NULL AND token_count>0`;
+          const desktop=compareIpCountries(attempt.country,country);
+          const observations=[desktop,...mobile.map(phone=>compareIpCountries(phone.mobile_country,country))];
+          // A phone approved by the signed session can explain a country change.
+          // Unknown origin data cannot establish a mismatch across the devices.
+          let comparison='unavailable';
+          if (observations.some(item=>item.comparison==='matched')) comparison='matched';
+          else if (observations.every(item=>item.comparison==='different')) comparison='different';
+          await tx`UPDATE provider_kyc_attempts SET applicant_ip_country=${desktop.country},country_comparison=${comparison},
+            network_risk_labels=string_to_array(${network?.join(',') ?? null},','),risk_observed_at=now()
+            WHERE environment=${config.environment} AND coldkey=${coldkey} AND id=${event.externalUserId}`;
+          if (result.status==='approved' && comparison==='different' && strongSignals>0) result=hold('multiple_risk_signals_review');
         }
         // Persist a temporary hold and invite a redelivery if evidence is delayed.
         // Leaving its digest unset lets the identical signed event retry.
@@ -232,23 +288,16 @@ export function createSumsub(sql:SQL, config:SumsubConfig | undefined, baseUrl:s
             }
           }
         }
-        const needsRetry = result.reason === 'upstream_unavailable' || result.reason === 'duplicate_check_pending';
+        const needsRetry = ['upstream_unavailable','duplicate_check_pending','risk_evidence_unavailable'].includes(result.reason);
         if (correctingColdkey && needsRetry) throw upstream();
+        if (result.status === 'approved' && !attempt && row.status!=='approved') result=hold('unbound_verification');
         if (result.status === 'approved' && !await reserveIdentity(tx,config.environment,coldkey,result.digests!)) result=hold('identity_conflict');
-        if (live && result.status === 'approved') {
-          // Older hotkey-signed approved records derive their owner from the manual-review record.
-          // Preserve that proven binding before replacing its verification method.
-          await tx`UPDATE provider_applications a SET coldkey=${coldkey} FROM subnet_signed_operator_agreements s
-            WHERE a.id=s.application_id AND s.coldkey=${coldkey} AND a.coldkey IS NULL AND a.agreement_version IN ('v1','v2')`;
-          const [grant] = await tx`INSERT INTO subnet_zdr_coldkeys(coldkey,status,verification_method,verification_source)
-            VALUES(${coldkey},'verified','sumsub','sumsub:production') ON CONFLICT(coldkey) DO UPDATE SET
-            status='verified',verification_method='sumsub',verification_source='sumsub:production',verified_at=CASE WHEN subnet_zdr_coldkeys.verification_source='sumsub:production' THEN subnet_zdr_coldkeys.verified_at ELSE now() END,updated_at=now()
-            WHERE subnet_zdr_coldkeys.status='verified' OR subnet_zdr_coldkeys.verification_source='sumsub:review' RETURNING coldkey`;
-          if (!grant) result=hold('reviewer_revoked');
-          else await tx`UPDATE provider_applications SET status='approved',reviewed_at=now(),reviewed_by='sumsub:production',upload_token_sha256=NULL
-            WHERE id=${agreement!.application_id} AND coldkey=${coldkey} AND status IN ('awaiting_id','pending_review') AND agreement_version='v3'
-              AND coldkey_signature IS NOT NULL AND coldkey_message IS NOT NULL AND length(agreement_text)>0 AND length(agreement_sha256)=64`;
-        } else if (live) {
+        if (result.status==='approved') {
+          // An already active, continuously green enrollment stays active. Any
+          // interrupted or new verification must earn a fresh wallet signature.
+          if (row.status !== 'approved' || (live && agreement?.application_id!==row.reviewed_agreement_id)) result = hold(attempt ? 'awaiting_activation' : 'unbound_verification');
+        }
+        if (live && result.status !== 'approved') {
           // Preserve grandfathered manual approvals. Only an existing Sumsub grant can be suspended by an automated review.
           await tx`UPDATE subnet_zdr_coldkeys SET status='revoked',verification_source='sumsub:review',updated_at=now()
             WHERE coldkey=${coldkey} AND status='verified' AND verification_method='sumsub' AND verification_source='sumsub:production'`;
@@ -262,5 +311,36 @@ export function createSumsub(sql:SQL, config:SumsubConfig | undefined, baseUrl:s
       if (retry) throw upstream();
     } finally { activeWebhooks--; }
   }
-  return {status,start,webhook,recheck};
+  // Called only inside the transaction consuming a fresh activation challenge.
+  async function activate(tx:SQL,coldkey:string) {
+    if (!config || !allowed(coldkey)) throw new HttpError(403,'Verification is unavailable.');
+    await tx`SELECT pg_advisory_xact_lock(hashtextextended(${coldkey},0))`;
+    await tx`SELECT pg_advisory_xact_lock(hashtextextended(${coldkey},132))`;
+    const [row] = await tx`SELECT e.reviewed_agreement_id FROM provider_sumsub_enrollments e
+      JOIN provider_kyc_attempts a ON a.environment=e.environment AND a.coldkey=e.coldkey AND a.id=e.external_user_id
+      WHERE e.environment=${config.environment} AND e.coldkey=${coldkey} AND e.status='review'
+        AND e.reason='awaiting_activation' AND NOT public.kitani_coldkey_blocked(e.coldkey) FOR UPDATE OF e`;
+    if (!row) throw new HttpError(409,'No verification is ready for activation.');
+    if (config.environment==='production') {
+      const agreement = await currentAgreement(tx,coldkey);
+      if (!agreement || agreement.application_id !== row.reviewed_agreement_id) throw new HttpError(409,'The verified agreement has changed.');
+      // Older hotkey-signed approved records derive their owner from the manual-review record.
+      // Preserve that proven binding before replacing its verification method.
+      await tx`UPDATE provider_applications a SET coldkey=${coldkey} FROM subnet_signed_operator_agreements s
+        WHERE a.id=s.application_id AND s.coldkey=${coldkey} AND a.coldkey IS NULL AND a.agreement_version IN ('v1','v2')`;
+      const [grant] = await tx`INSERT INTO subnet_zdr_coldkeys(coldkey,status,verification_method,verification_source)
+        VALUES(${coldkey},'verified','sumsub','sumsub:production') ON CONFLICT(coldkey) DO UPDATE SET
+        status='verified',verification_method='sumsub',verification_source='sumsub:production',verified_at=CASE WHEN subnet_zdr_coldkeys.verification_source='sumsub:production' THEN subnet_zdr_coldkeys.verified_at ELSE now() END,updated_at=now()
+        WHERE subnet_zdr_coldkeys.status='verified' OR subnet_zdr_coldkeys.verification_source='sumsub:review' RETURNING coldkey`;
+      if (!grant) throw new HttpError(403,'Verification is unavailable.');
+      await tx`UPDATE provider_applications SET status='approved',reviewed_at=now(),reviewed_by='sumsub:production',upload_token_sha256=NULL
+        WHERE id=${agreement.application_id} AND coldkey=${coldkey} AND status IN ('awaiting_id','pending_review') AND agreement_version='v3'
+          AND coldkey_signature IS NOT NULL AND coldkey_message IS NOT NULL AND length(agreement_text)>0 AND length(agreement_sha256)=64`;
+
+    }
+    await tx`UPDATE provider_sumsub_enrollments SET status='approved',reason='coldkey_activated',updated_at=now()
+      WHERE environment=${config.environment} AND coldkey=${coldkey}`;
+    await tx`INSERT INTO provider_audit(actor,action,detail) VALUES('sumsub','identity_activated',${config.environment+' '+coldkey})`;
+  }
+  return {status,start,webhook,recheck,activate};
 }

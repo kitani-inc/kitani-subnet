@@ -31,6 +31,8 @@ beforeAll(async () => {
   await sql.unsafe(readFileSync(join(root, 'schema/105-sumsub.sql'), 'utf8'));
   await sql.unsafe(readFileSync(join(root, '../gateway/schema/106-verified-capacity.sql'), 'utf8'));
   await sql.unsafe(readFileSync(join(root, 'schema/107-legacy-identity.sql'), 'utf8'));
+  await sql.unsafe(readFileSync(join(root, 'schema/108-kyc-sessions.sql'), 'utf8'));
+  await sql.unsafe(readFileSync(join(root, 'schema/110-kyc-handoffs.sql'), 'utf8'));
   const key = randomBytes(32);
   app = createApp(deps = { sql, agreement: readFileSync(join(root, 'agreement/v3.md'), 'utf8'),
     managementAgreement: readFileSync(join(root,'agreement/coldkey-v1.md'),'utf8'),
@@ -42,7 +44,7 @@ beforeAll(async () => {
     gateway: async () => leaderboard, registered: async () => registered, publicDir: join(root, 'public') });
 });
 beforeEach(async () => {
-  await sql`TRUNCATE provider_legacy_name_reviews,provider_legacy_identity_refs,provider_legacy_namesake_decisions,provider_identity_bans,provider_sumsub_identity_claims,provider_sumsub_enrollments,provider_audit, provider_documents, provider_applications, subnet_zdr_legacy_migration, subnet_zdr_providers, subnet_zdr_coldkeys, provider_operator_agreements, provider_operator_sessions, provider_operator_challenges, subnet_checks`;
+  await sql`TRUNCATE provider_kyc_handoffs,provider_kyc_attempts,provider_kyc_activity,provider_kyc_challenges,provider_legacy_name_reviews,provider_legacy_identity_refs,provider_legacy_namesake_decisions,provider_identity_bans,provider_sumsub_identity_claims,provider_sumsub_enrollments,provider_audit, provider_documents, provider_applications, subnet_zdr_legacy_migration, subnet_zdr_providers, subnet_zdr_coldkeys, provider_operator_agreements, provider_operator_sessions, provider_operator_challenges, subnet_checks`;
   app = createApp(deps); owners.clear(); owners.set(hotkey,coldkey); owners.set(sibling,coldkey);
   leaderboard.miners = []; sent.length = 0; registered = true;
 });
@@ -387,4 +389,95 @@ test('wallet challenges are rate-limited and cannot be created cross-origin', as
   expect((await post('/api/operator/challenge',{coldkey},{...origin,origin:'https://elsewhere.test'})).status).toBe(403);
   for (let i=0;i<60;i++) expect((await post('/api/operator/challenge',{coldkey},origin)).status).toBe(200);
   expect((await post('/api/operator/challenge',{coldkey},origin)).status).toBe(429);
+});
+
+test('SDK issuance and renewal require the same signed, active coldkey session', async () => {
+  const first = await operatorCookie();
+  const {sessionBinding} = await (await call('/api/operator/verification',{headers:{cookie:first}})).json();
+  expect(sessionBinding).toMatch(/^[0-9a-f]{64}$/);
+  const endpoint = '/api/operator/verification';
+  expect((await post(endpoint,{sessionBinding},origin)).status).toBe(401);
+  const second = await operatorCookie();
+  expect((await post(endpoint,{sessionBinding},{...origin,cookie:second})).status).toBe(403);
+  expect((await post(endpoint,{sessionBinding},{...origin,cookie:first,origin:'https://example.org'})).status).toBe(403);
+  await call('/api/operator/session',{method:'DELETE',headers:{...origin,cookie:first}});
+  expect((await post(endpoint,{sessionBinding},{...origin,cookie:first})).status).toBe(401);
+});
+
+test('each KYC attempt and each activation require distinct wallet proofs, and all renewals stay bound to the attempt', async () => {
+  const {createKycSessions,kycClient,sessionBinding}=await import('../src/kyc-sessions');
+  const kyc=createKycSessions(sql,'sandbox','https://provider.test');
+  const actor=await proof(), other=await proof(), stranger=await proof(pair);
+  await sql`INSERT INTO provider_operator_sessions(digest,coldkey,message,signature,expires_at)
+    VALUES(${sha256hex('test session '+actor.message)},${coldkey},${actor.message},${actor.signature},now()+interval '1 hour')`;
+  const sign=(message:string)=>({message,vpnAcknowledged:true,signature:u8aToHex(sr25519Sign(new TextEncoder().encode(message),coldPair))});
+  const req=new Request('https://provider.test/api/operator/verification',{headers:{
+    'x-kitani-peer':'104.16.0.3','cf-ipcountry':'US','cf-connecting-ip':'203.0.113.7','user-agent':'Mozilla/5.0 Firefox/147.0'}});
+  expect(kycClient(req)).toMatchObject({ip:'203.0.113.7',country:'US'});
+  expect(kycClient(new Request(req,{headers:{'x-kitani-peer':'198.51.100.21','cf-ipcountry':'US','cf-connecting-ip':'203.0.113.7'}})))
+    .toMatchObject({ip:'198.51.100.21',country:null});
+  await expect(kyc.token(actor,req,{renew:true})).rejects.toHaveProperty('status',403);
+  const {message}=await kyc.challenge(actor,req,'start');
+  await expect(kyc.token(actor,req,sign(actor.message))).rejects.toHaveProperty('status',403);
+  await expect(kyc.token(other,req,sign(message))).rejects.toHaveProperty('status',403);
+  await expect(kyc.token(actor,req,{...sign(message),vpnAcknowledged:false})).rejects.toHaveProperty('status',400);
+  const responses=await Promise.allSettled([kyc.token(actor,req,sign(message)),kyc.token(actor,req,sign(message))]);
+  expect(responses.filter(x=>x.status==='fulfilled')).toHaveLength(1);
+  const id=(await kyc.requireActive(actor,req)).id;
+  const [row]=await sql`SELECT session_binding,country,host(client_ip) AS ip,vpn_ack_version FROM provider_kyc_attempts WHERE id=${id}`;
+  expect(row).toMatchObject({session_binding:sessionBinding(actor),country:'US',ip:'203.0.113.7',vpn_ack_version:'network-guidance-v1'});
+  await expect(kyc.token(other,req,{renew:true})).rejects.toHaveProperty('status',403);
+  await expect(kyc.token(stranger,req,{renew:true})).rejects.toHaveProperty('status',403);
+  await expect(kyc.token(actor,req,{renew:true})).rejects.toHaveProperty('status',429);
+  await sql`UPDATE provider_kyc_attempts SET last_token_at=now()-interval '5 minutes' WHERE id=${id}`;
+  expect(await kyc.token(actor,req,{renew:true})).toBe(id);
+  await expect(kyc.challenge(actor,req,'activate')).rejects.toHaveProperty('status',409);
+  await sql`UPDATE provider_sumsub_enrollments SET status='review',reason='awaiting_activation' WHERE external_user_id=${id}`;
+  const activate=sign((await kyc.challenge(actor,req,'activate')).message);
+  const grant=async()=>true;
+  await expect(kyc.activate(actor,req,sign(message),grant)).rejects.toHaveProperty('status',403);
+  await expect(kyc.activate(other,req,activate,grant)).rejects.toHaveProperty('status',403);
+  // Approval may arrive after login expiry. A new login cannot renew or reuse the old
+  // activation proof, but its fresh coldkey signature activates the same applicant.
+  await sql`UPDATE provider_operator_sessions SET expires_at=now() WHERE message=${actor.message}`;
+  await sql`UPDATE provider_kyc_attempts SET expires_at=now() WHERE id=${id}`;
+  expect(await kyc.activationAction(other)).toBe('activate');
+  await expect(kyc.token(other,req,{renew:true})).rejects.toHaveProperty('status',409);
+  await expect(kyc.activate(other,req,activate,grant)).rejects.toHaveProperty('status',403);
+  const fresh=sign((await kyc.challenge(other,req,'activate')).message);
+  expect(await kyc.activate(other,req,fresh,grant)).toEqual({ok:true});
+  await expect(kyc.activate(actor,req,activate,grant)).rejects.toHaveProperty('status',409);
+});
+
+test('post-KYC review requires a rapid combined country and browser change on the same signed session',async()=>{
+  const {createKycSessions,sessionBinding}=await import('../src/kyc-sessions');
+  const kyc=createKycSessions(sql,'production','https://provider.test'),actor=await proof();
+  const [e]=await sql`INSERT INTO provider_sumsub_enrollments(environment,coldkey,status) VALUES('production',${coldkey},'approved') RETURNING external_user_id`;
+  await sql`INSERT INTO provider_kyc_attempts(id,environment,coldkey,session_binding,expires_at,activated_at)
+    VALUES(${e.external_user_id},'production',${coldkey},${sessionBinding(actor)},now()+interval '1 hour',now())`;
+  const req=(browser:string,country:string,ip:string)=>new Request('https://provider.test/api/operator',{headers:{
+    'x-kitani-peer':'104.16.0.3','cf-ipcountry':country,'cf-connecting-ip':ip,'user-agent':browser}});
+  await kyc.observe(actor,req('Firefox/147.0','US','203.0.113.6'));
+  await kyc.observe(actor,req('Firefox/147.0','CA','198.51.100.21'));
+  expect((await sql`SELECT status FROM provider_sumsub_enrollments WHERE coldkey=${coldkey}`)[0].status).toBe('approved');
+  await expect(kyc.observe(actor,req('Chrome/145.0','BR','192.0.2.7'))).rejects.toHaveProperty('status',403);
+  expect((await sql`SELECT reason FROM provider_sumsub_enrollments WHERE coldkey=${coldkey}`)[0].reason).toBe('session_reverification_required');
+});
+
+test('paid-attempt budgets survive new sessions and application restarts; a held applicant cannot start over',async()=>{
+  const {createKycSessions}=await import('../src/kyc-sessions');
+  const req=new Request('https://provider.test/api/operator/verification',{headers:{'x-kitani-peer':'198.51.100.48'}});
+  async function begin() {
+    const kyc=createKycSessions(sql,'sandbox','https://provider.test');
+    const actor=await proof(),{message}=await kyc.challenge(actor,req,'start');
+    return kyc.token(actor,req,{message,vpnAcknowledged:true,signature:u8aToHex(sr25519Sign(new TextEncoder().encode(message),coldPair))});
+  }
+  await begin();
+  await sql`UPDATE provider_kyc_attempts SET expires_at=now()-interval '1 second' WHERE coldkey=${coldkey}`;
+  await begin();
+  await sql`UPDATE provider_kyc_attempts SET expires_at=now()-interval '1 second' WHERE coldkey=${coldkey}`;
+  await expect(begin()).rejects.toHaveProperty('status',429);
+  await sql`UPDATE provider_sumsub_enrollments SET status='review',reason='risky_session_continuation' WHERE coldkey=${coldkey}`;
+  await expect(begin()).rejects.toHaveProperty('status',409);
+  expect((await sql`SELECT count(*)::int AS n FROM provider_kyc_activity WHERE stage='started' AND coldkey=${coldkey}`)[0].n).toBe(2);
 });

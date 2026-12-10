@@ -2,7 +2,7 @@ import {test, expect} from 'bun:test';
 import {createApp, type Deps} from '../src/app';
 
 function fetchRoster(gateway: Deps['gateway']) {
-  const app = createApp({gateway} as Deps);
+  const app = createApp({gateway,baseUrl:'https://provider.test'} as Deps);
   return app.fetch(new Request('https://provider.test/api/roster'));
 }
 

@@ -175,3 +175,20 @@ ON CONFLICT DO NOTHING;
 ```
 
 Resend the latest reviewed webhook in the Sumsub dashboard. A matching new clearance allows that event to be processed again. The portal rechecks the live applicant, signed agreement, approved document, duplicate status and bans. A clearance cannot override matching document bytes, conflicting document identities, signer replacement or a permanent ban.
+
+### Session-bound ZDR verification and phone pairing
+
+Deploy the provider and the website mobile page together. Apply the database changes as the schema owner before restarting the provider. Run from the subnet repository with the existing provider role name and an owner connection supplied locally.
+
+```sh
+psql "$MIGRATION_DATABASE_URL" -v ON_ERROR_STOP=1 -f provider/schema/108-kyc-sessions.sql
+psql "$MIGRATION_DATABASE_URL" -v ON_ERROR_STOP=1 -f provider/schema/110-kyc-handoffs.sql
+psql "$MIGRATION_DATABASE_URL" -v ON_ERROR_STOP=1 -v provider_role="$PROVIDER_DB_ROLE" -f deploy/grant-kyc-sessions.sql
+```
+
+- Deploy the updated Caddy config. Only Caddy may reach the provider service port. It overwrites the direct-peer header, and the application trusts Cloudflare client headers only for a recognized Cloudflare peer.
+- Allow the embedded WebSDK on `provider.kitani.ai` and `kitani.ai` in Sumsub. Disable distant link opening and set **Switch to phone** to **Off** in the WebSDK appearance assigned to the level. Keep Device Intelligence capture disabled. The Kitani QR is the supported handoff.
+- Apply the mobile camera header exception described in the website repository's `ci/DEPLOYMENT.md`. Check the final public HTTPS response. A second restrictive proxy header blocks the camera even when the website emits the correct policy.
+- Smoke-test with a designated sandbox coldkey on a real desktop and phone. Verify the warning, initial signature, camera and liveness prompt, desktop approval code, final coldkey signature and receipt of a signed webhook. A phone must lose renewal access after desktop logout. Never use real identity documents for the sandbox check.
+- Review holds in the provider enrollment table using the existing restricted operations access. Recorded country disagreement is approximate. VPN, ordinary IP changes and a Telegram preview alone cannot establish outsourcing. Refer applicants with security holds to provider support. Do not clear a hold by editing a coldkey grant.
+- For an incident, disable new enrollment with the existing Sumsub integration configuration. Preserve the verification records and the new tables while investigating. Re-enabling the former standalone-link flow would remove the session guarantees.
