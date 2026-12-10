@@ -7,7 +7,7 @@
 <title>Kitani Providers</title>
 <meta name="description" content="Run a GPU for the Kitani API on Bittensor subnet 132: setup guide, your miner's status, and ZDR provider approval.">
 <link rel="preload" href="/inter-variable.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="stylesheet" href="/portal.css?v=coldkey1">
+<link rel="stylesheet" href="/portal.css?v=kyc-signing-2">
 <style>.mg-h2{margin:88px 0 18px;font-size:clamp(22px,2.4vw,30px);font-weight:550;letter-spacing:-.035em;line-height:1.15}.mg-launchline{max-width:880px}</style>
 </head>
 <body>
@@ -162,18 +162,22 @@
     </div>
   </template>
   <template id="z-proof-form">
-    <form class="mt-5 space-y-3">
-      <p class="text-sm text-muted">Sign this message with the coldkey shown. Keep this tab open until verification is complete.</p>
-      <details><summary class="cursor-pointer text-sm">View signing message</summary><pre data-message></pre></details>
-      <button data-wallet type="button" class="btn btn-primary">Sign with browser wallet</button>
+    <form class="signing-panel">
+      <p class="text-sm text-muted">Sign with your coldkey to continue. Keep this tab open until verification is complete.</p>
+      <details><summary>View signing message</summary><pre data-message></pre></details>
+      <div class="signing-actions">
+        <button data-wallet type="button" class="btn btn-primary">Sign with browser wallet</button>
+        <button data-cancel class="btn btn-secondary" type="button">Cancel</button>
+      </div>
       <details data-manual>
-        <summary class="cursor-pointer text-sm">Sign outside the browser</summary>
-        <p class="mt-3 text-sm text-muted">Run this on the computer that holds your coldkey. Replace <code>miner</code> with your wallet name.</p>
-        <pre data-command></pre>
-        <label class="label">Signature (hex)<input data-signature class="input font-mono" autocomplete="off" spellcheck="false" required></label>
-        <button class="btn btn-primary mt-3" type="submit">Submit signature</button>
+        <summary>Sign outside the browser</summary>
+        <div class="signing-manual">
+          <p class="text-sm text-muted">Run this command on the computer that holds your coldkey. Replace <code>miner</code> with your wallet name.</p>
+          <pre data-command></pre>
+          <label class="label">Signature (hex)<input data-signature class="input font-mono mt-2" autocomplete="off" spellcheck="false" required></label>
+          <button class="btn btn-primary justify-self-start" type="submit">Submit signature</button>
+        </div>
       </details>
-      <button data-cancel class="btn btn-secondary" type="button">Cancel</button>
       <p data-error class="err-text empty:hidden" role="alert"></p>
     </form>
   </template>
@@ -931,6 +935,11 @@
       return result.token;
     }
     try {
+      if (purpose === 'start') {
+        try { await import($('portal-module').src); } catch { throw Error('Verification could not load. Reload this page and try again.'); }
+        if (typeof window.launchKitaniVerification !== 'function') throw Error('Reload the provider dashboard to load the current verification form.');
+        ensureCurrent();
+      }
       const {message} = await privateRequest('/api/operator/verification/challenge', 'POST', {purpose, sessionBinding: attempt.binding});
       ensureCurrent();
       proof.append($('z-proof-form').content.cloneNode(true));
@@ -1031,6 +1040,6 @@
 <script>KitaniMinerGuide.mount({api:{leaderboard:'/api/subnet/leaderboard',capacity:'/api/subnet/capacity',
   lookup:hk=>'/api/subnet/capacity?hotkey='+encodeURIComponent(hk),hardware:hk=>'/api/subnet/hardware/'+encodeURIComponent(hk),
   economics:'/api/subnet/economics',account:hk=>'/api/account?hotkey='+encodeURIComponent(hk)}});</script>
-<script type="module" src="/portal-ui.js"></script>
+<script id="portal-module" type="module" src="/portal-ui.js?v=kyc-signing-2"></script>
 </body>
 </html>

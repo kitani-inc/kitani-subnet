@@ -295,3 +295,14 @@
   .zdr-switch span { transition: none; }
   .btn:not(:disabled):is(:hover,:active) { transform: none; }
 }
+
+.signing-panel, .signing-manual { display: grid; min-width: 0; gap: 1rem; grid-template-columns: minmax(0,1fr); }
+.signing-panel { margin-top: 1.25rem; }
+.signing-panel details { min-width: 0; border: 1px solid var(--color-line); border-radius: .625rem; }
+.signing-panel summary { padding: .75rem 1rem; cursor: pointer; font-weight: 500; }
+.signing-panel pre { min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; background: var(--color-field); border-radius: .375rem; padding: .875rem; font-size: .8rem; line-height: 1.6; }
+.signing-panel details > pre { margin: 0 1rem 1rem; }
+.signing-manual { padding: 0 1rem 1rem; }
+.signing-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .625rem; }
+.signing-panel .btn { min-height: 2.5rem; padding-inline: 1rem; }
+.signing-panel [hidden] { display: none; }
