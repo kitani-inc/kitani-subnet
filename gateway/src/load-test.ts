@@ -115,7 +115,7 @@ export type Proven = {hotkey: string; model: string; proven: number; units: numb
 /** Latest conclusive test per hotkey and model before `at` (and no older than LOAD.maxAgeMs). Settlement and planning both read this. */
 export async function provenAt(sql: SQL, at: number): Promise<Map<string, Proven>> {
   const rows = await sql`SELECT DISTINCT ON (hotkey,model) hotkey,model,proven,units::float8 units,ceiling_units::float8 ceiling,tested_at,hardware,reason,
-    (reason='output_mismatch' AND (levels->0->>'comparison_version') IS DISTINCT FROM '8') AS legacy_mismatch
+    (reason='output_mismatch' AND (levels->0->>'comparison_version') IS DISTINCT FROM '9') AS legacy_mismatch
     FROM subnet_load_tests WHERE conclusive AND tested_at<${new Date(at)} AND tested_at>=${new Date(at - LOAD.maxAgeMs)}
     ORDER BY hotkey,model,tested_at DESC`;
   return new Map(rows.map((r: any) => [`${r.hotkey}|${r.model}`, {hotkey: r.hotkey, model: r.model, proven: Number(r.proven), units: Number(r.units),
@@ -136,7 +136,8 @@ export interface LoadTestHub {
 }
 /** Re-runs a synthetic request elsewhere (Kitani reference, attested miner, or an unrelated peer) and returns its chunks; null when no referee is available. */
 export type ReplayBatch = {bodies: readonly Record<string, unknown>[]; offsets: readonly number[]; index: number};
-export type Referee = (model: string, body: Record<string, unknown>, exclude: ReadonlySet<string>, observed: Position[], candidate: string, batch?: ReplayBatch) => Promise<unknown[] | null | 'unconfirmed_peer_mismatch'>;
+export type AlignedReplay = {positions: Position[]; resumedAfter: number};
+export type Referee = (model: string, body: Record<string, unknown>, exclude: ReadonlySet<string>, observed: Position[], candidate: string, batch?: ReplayBatch) => Promise<unknown[] | AlignedReplay | null | 'unconfirmed_peer_mismatch'>;
 
 /** Both negative witnesses must match the candidate's verified GPU configuration. */
 export function comparableWitness(candidate: string | null | undefined, first: string | null | undefined, second: string | null | undefined) {
@@ -144,8 +145,8 @@ export function comparableWitness(candidate: string | null | undefined, first: s
 }
 // Classify only positions generated from the same preceding context. Full response
 // length alone says nothing about how many comparable positions a pair supplied.
-function comparisonEvidence(referee: Position[], observed: Position[]) {
-  const metrics = agreement(referee, observed, seededThresholds(DEFAULT_THRESHOLDS), -5);
+function comparisonEvidence(referee: Position[], observed: Position[], resumedAfter?: number) {
+  const metrics = agreement(referee, observed, seededThresholds(DEFAULT_THRESHOLDS), -5, resumedAfter);
   const verdict = referee.length < 8 || observed.length < 8 ? 'insufficient_comparison'
     : metrics.compared >= 8 ? (metrics.pass ? 'pass' : 'fail')
     : metrics.pass ? 'compatible_short_prefix'
@@ -160,6 +161,31 @@ export function supportsNegativeVerdict(chunks: unknown[], observed: Position[])
 
 export function supportsPositiveVerdict(chunks: unknown[], observed: Position[]) {
   return comparisonEvidence(positionsFromChunks(chunks).slice(0,12),observed).verdict === 'pass';
+}
+
+/** Resume a synthetic Qwen ledger on a proven in-distribution prefix.
+ * Only accept affirmative evidence. Unsupported templates and ambiguous tokenization stay inconclusive.
+ */
+export async function alignLoadReplay(first: unknown[], observed: Position[], batch: ReplayBatch,
+  ids: (text:string)=>readonly number[], replay: (batch:ReplayBatch)=>Promise<unknown[] | null>): Promise<AlignedReplay | null> {
+  const original = positionsFromChunks(first).slice(0,12);
+  const {metrics} = comparisonEvidence(original,observed);
+  const offset = metrics.compared;
+  if (!offset || offset >= 8 || metrics.outside || original[offset-1].token === observed[offset-1].token) return null;
+  const parts = observed.slice(0,offset).map(p=>p.token);
+  const prefix = parts.join('');
+  if (!/^[\x20-\x7e]{1,96}$/.test(prefix) || prefix !== prefix.trim() || /[<>]/.test(prefix)) return null;
+  const expected = parts.flatMap(part=>[...ids(part)]);
+  const combined = ids(prefix);
+  if (expected.length !== offset || combined.length !== offset || combined.some((id,i)=>id!==expected[i])) return null;
+  const body = batch.bodies[batch.index];
+  const continued = {...body, messages:[...(body.messages as object[]),{role:'assistant',content:prefix}],
+    add_generation_prompt:false,continue_final_message:true};
+  const bodies = batch.bodies.map((item,i)=>i===batch.index ? continued : item);
+  const next = await replay({...batch,bodies});
+  if (!next) return null;
+  const positions = [...original.slice(0,offset),...positionsFromChunks(next)].slice(0,12);
+  return comparisonEvidence(positions,observed,offset).verdict==='pass' ? {positions,resumedAfter:offset} : null;
 }
 
 /** Confirm a negative open-peer verdict independently. A split panel supplies no conclusive result. */
@@ -294,9 +320,10 @@ export class LoadTester {
     const chunks = await this.referee(target.model, sample.body, exclude, sample.positions, target.hotkey, sample.batch).catch(() => null);
     if (chunks === 'unconfirmed_peer_mismatch') return chunks;
     if (!chunks) return 'unavailable';
-    const trusted = positionsFromChunks(chunks).slice(0, 12);
-    const {metrics: m, verdict} = comparisonEvidence(trusted, sample.positions);
-    this.log({event: 'load_test_comparison', concurrency: sample.level, hotkey: target.hotkey, model: target.model, sample: (sample.body.messages as {content: string}[])[0].content.match(/reference ([a-f0-9]+)/)?.[1], compared: m.compared,
+    const aligned = Array.isArray(chunks) ? undefined : chunks;
+    const trusted = aligned?.positions ?? positionsFromChunks(chunks as unknown[]).slice(0,12);
+    const {metrics: m, verdict} = comparisonEvidence(trusted, sample.positions, aligned?.resumedAfter);
+    this.log({event: 'load_test_comparison', concurrency: sample.level, resumed_after: aligned?.resumedAfter, hotkey: target.hotkey, model: target.model, sample: (sample.body.messages as {content: string}[])[0].content.match(/reference ([a-f0-9]+)/)?.[1], compared: m.compared,
       candidate_tokens: sample.positions.slice(0, 12).map(x => x.token.slice(0, 80)), referee_tokens: trusted.map(x => x.token.slice(0, 80)),
       referee_positions: trusted.length, overlap: m.overlap, distance: m.distance, outside: m.outside, reason: m.reason});
     return verdict;
@@ -505,7 +532,7 @@ export class LoadTester {
         records.push(rec);
         await this.sql`INSERT INTO subnet_load_tests(hotkey,model,tested_at,conclusive,proven,units,ceiling_units,advertised,hardware,reason,output_check,levels,group_hotkeys)
           VALUES(${t.hotkey},${t.model},${new Date(this.now())},${conclusive},${proven},${units},${t.ceiling},${t.advertised},${t.hardware},${rec.reason},${output},
-          ${JSON.stringify(s.levels.map((level, i) => i === 0 && output === 'fail' ? {...level, comparison_version: 8} : level))}::text::jsonb,${JSON.stringify(keys)}::text::jsonb)`;
+          ${JSON.stringify(s.levels.map((level, i) => i === 0 && output === 'fail' ? {...level, comparison_version: 9} : level))}::text::jsonb,${JSON.stringify(keys)}::text::jsonb)`;
         const k = `${t.hotkey}|${t.model}`;
         this.next.set(k, conclusive ? this.now() + LOAD.retestMinMs + randomInt(LOAD.retestMaxMs - LOAD.retestMinMs) : this.now() + LOAD.inconclusiveRetryMs);
         if (conclusive) this.dueSince.delete(t.hotkey);

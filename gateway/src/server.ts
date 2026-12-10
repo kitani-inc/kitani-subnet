@@ -1,5 +1,5 @@
 import {moderateFreeBatch} from './free-moderation';
-import { CLASS_UNITS, DECODE_FLOORS, LOAD, LoadTester, comparableWitness, corroboratePeer, supportsPositiveVerdict, replayLoadBatch, hardwareKey, parseTable, type Referee } from './load-test';
+import { CLASS_UNITS, DECODE_FLOORS, LOAD, LoadTester, comparableWitness, corroboratePeer, supportsPositiveVerdict, alignLoadReplay, replayLoadBatch, hardwareKey, parseTable, type Referee } from './load-test';
 import { PaidRosters } from './paid-roster';
 import { PaidRostersV2, classKey, personMap } from './roster-v2';
 import { V2 } from './emissions-v2';
@@ -364,7 +364,7 @@ if (loadTable?.ok && process.env.KITANI_LOAD_TESTS !== 'off') {
       if (replaying || width > 8) return 'unconfirmed_peer_mismatch';
       replaying = true;
       try {
-        const replay = async (hotkey:string) => {
+        const replay = async (hotkey:string, request = batch) => {
           const live = hub.loadTestView();
           const peer = live.find(m=>m.hotkey===hotkey);
           if (!peer || peer.busy || peer.models.some(s=>s.active || s.holding) ||
@@ -374,7 +374,7 @@ if (loadTable?.ok && process.env.KITANI_LOAD_TESTS !== 'off') {
               hub.tierOf(m.hotkey)===hub.tierOf(hotkey) && !m.busy &&
               m.models.some(s=>s.id===model && s.verified && !s.holding && s.active<s.max))) return null;
           const hold = await hub.holdForCheck(hotkey,0);
-          try { return hold.idle ? await replayLoadBatch(hub,hotkey,batch) : null; }
+          try { return hold.idle ? await replayLoadBatch(hub,hotkey,request) : null; }
           finally { hold.release(); }
         };
         // A positive like-for-like replay resolves the idle/loaded disagreement. A
@@ -386,6 +386,11 @@ if (loadTable?.ok && process.env.KITANI_LOAD_TESTS !== 'off') {
         const firstChunks = await replay(first.hotkey);
         if (!firstChunks) return 'unconfirmed_peer_mismatch';
         console.info(JSON.stringify({event:'load_test_matched_referee',model,sample,candidate,hotkey:first.hotkey,concurrency:width}));
+        const ids = tokenizers.get(model)?.ids;
+        if (ids && model.startsWith('qwen/') && !supportsPositiveVerdict(firstChunks,observed)) {
+          const aligned = await alignLoadReplay(firstChunks,observed,batch,ids,request=>replay(first.hotkey,request));
+          if (aligned) return aligned;
+        }
         return await corroboratePeer(firstChunks,observed,async()=>{
           const witness=peers.find(m=>m.hotkey!==first.hotkey && identity(m.owner!)!==identity(first.owner!) && m.ip!==first.ip);
           return witness ? replay(witness.hotkey) : null;
