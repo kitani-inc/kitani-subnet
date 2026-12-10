@@ -210,3 +210,21 @@ The optional `public.kitani_network_prefixes` table accepts operator-provided IP
 In the provider review portal, open **Activity** and enter an exact account ID or coldkey. Results are newest first, 50 per page. A self-reported crawler agent describes the request. Correlation compares subsequent activity within the same signed attempt. Device and country changes are observations that require context, particularly for expected phone handoffs. Anonymous previews have no account timeline. Mark reviewed after inspecting the history. The hourly provider cleanup removes reviewed events within three days and all remaining events within 30 days under normal operation. Keep this service running and monitor purge errors. These deadlines apply to the activity table in the active database. Apply your backup expiry policy separately.
 
 Smoke test with a test account sign-in and an authenticated reviewer lookup. A known preview crawler on the pairing route should receive an empty 204 and no session cookie. Check that the account API role cannot select events and that production roles cannot write enrichment prefixes. To roll back, turn off account collection and roll the provider back before removing grants or tables. Preserve scheduled deletion of existing activity if the new provider process is removed.
+
+### Context-aware routing cutover
+
+Dispatch health is a process-local rolling window. Earlier gateway builds
+retained counts without recording whether an upstream 400 was specifically a
+context error. A gateway recreation starts fresh dispatch windows for all
+miners. Do not publish that reset as a per-error historical recomputation.
+Save before/after qualification and support counters as part of the deployment
+audit, with an empty sample shown as no observations. The new miner advertises
+the engine's context limit from its authenticated local model list, and reports
+typed context errors without forwarding upstream error bodies. A legacy Qwen
+3.8 client reporting an RTX 5090 uses a 37,632-token cap until it reports its
+actual engine limit. Other legacy clients may still have unknown limits.
+
+Load tests default to a 500 ms gap between request starts, configurable via
+`KITANI_LOAD_TEST_START_GAP_MS` (0–2000). Recorded level results include start
+offsets. All measured decode intervals must overlap to pass a concurrent
+level. Older output mismatches become due for retest on upgrade.

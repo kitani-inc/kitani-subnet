@@ -90,7 +90,7 @@ const quantile = (xs: number[], q: number) => {
   const s = [...xs].sort((a, b) => a - b);
   return s.length ? s[Math.min(s.length - 1, Math.max(0, Math.ceil(q * s.length) - 1))] : NaN;
 };
-export type LevelResult = {level: number; pass: boolean; reason?: string; completed: number; p95_ttft_ms: number | null; p10_decode_tps: number | null};
+export type LevelResult = {level: number; pass: boolean; reason?: string; completed: number; p95_ttft_ms: number | null; p10_decode_tps: number | null; start_offsets_ms?: number[]};
 /** One level: all N streams complete, p95 TTFT within the bar, and the 10th-percentile stream at or above the decode floor. */
 export function evaluateLevel(level: number, streams: readonly StreamResult[], barMs: number, floorTps: number): LevelResult {
   const done = streams.filter(s => s.ok);
@@ -115,7 +115,7 @@ export type Proven = {hotkey: string; model: string; proven: number; units: numb
 /** Latest conclusive test per hotkey and model before `at` (and no older than LOAD.maxAgeMs). Settlement and planning both read this. */
 export async function provenAt(sql: SQL, at: number): Promise<Map<string, Proven>> {
   const rows = await sql`SELECT DISTINCT ON (hotkey,model) hotkey,model,proven,units::float8 units,ceiling_units::float8 ceiling,tested_at,hardware,reason,
-    (reason='output_mismatch' AND (levels->0->>'comparison_version') IS DISTINCT FROM '5') AS legacy_mismatch
+    (reason='output_mismatch' AND (levels->0->>'comparison_version') IS DISTINCT FROM '6') AS legacy_mismatch
     FROM subnet_load_tests WHERE conclusive AND tested_at<${new Date(at)} AND tested_at>=${new Date(at - LOAD.maxAgeMs)}
     ORDER BY hotkey,model,tested_at DESC`;
   return new Map(rows.map((r: any) => [`${r.hotkey}|${r.model}`, {hotkey: r.hotkey, model: r.model, proven: Number(r.proven), units: Number(r.units),
@@ -182,7 +182,7 @@ type Sample = {body: Record<string, unknown>; positions: Position[]; level: numb
 
 const TOPICS = ['a lighthouse keeper', 'a deep-sea survey', 'a mountain rail line', 'an orbital greenhouse', 'a desert observatory',
   'a river delta town', 'a glacier research camp', 'a night market', 'a cargo airship', 'a coral reef census'];
-function syntheticBody(model: string) {
+function syntheticBody(model: string, tokenBudget: number = LOAD.maxTokens, staggered = false) {
   const tag = randomBytes(6).toString('hex');
   let content: string;
   if (model.startsWith('qwen/')) {
@@ -192,10 +192,11 @@ function syntheticBody(model: string) {
   } else {
     content = `Write a detailed, original short story about ${TOPICS[randomInt(TOPICS.length)]} (reference ${tag}). Use at least 300 words and vivid detail.`;
   }
-  return minerRequest({model, temperature: 0, top_p: 1, seed: 0, messages: [{role: 'user', content}]}, LOAD.maxTokens);
+  if (staggered) content += ' After the requested answer, continue with a detailed step-by-step explanation and several concrete worked examples.';
+  return minerRequest({model, temperature: 0, top_p: 1, seed: 0, messages: [{role: 'user', content}]}, tokenBudget);
 }
 
-async function runStream(hub: LoadTestHub, hotkey: string, body: Record<string, unknown>, signal: AbortSignal): Promise<StreamResult & {positions: Position[]}> {
+async function runStream(hub: LoadTestHub, hotkey: string, body: Record<string, unknown>, signal: AbortSignal): Promise<StreamResult & {positions: Position[]; decodeStart?: number; decodeEnd?: number}> {
   const start = performance.now();
   let first = -1, last = -1, tokens = 0, finished = false;
   const positions: Position[] = [];
@@ -218,7 +219,7 @@ async function runStream(hub: LoadTestHub, hotkey: string, body: Record<string, 
   }
   if (!finished) return {ok: false, ttftMs: Infinity, tokens, decodeTps: 0, positions, reason: 'unfinished'};
   if (tokens < LOAD.minTokens || !(last > first)) return {ok: false, ttftMs: first, tokens, decodeTps: 0, positions, reason: 'too_few_tokens'};
-  return {ok: true, ttftMs: first, tokens, decodeTps: (tokens - 1) / ((last - first) / 1000), positions};
+  return {ok: true, ttftMs: first, tokens, decodeTps: (tokens - 1) / ((last - first) / 1000), positions, decodeStart: start + first, decodeEnd: start + last};
 }
 
 export type LoadTestRecord = {hotkey: string; model: string; conclusive: boolean; proven: number; units: number; ceiling: number; advertised: number;
@@ -244,7 +245,7 @@ export class LoadTester {
   constructor(private sql: SQL, private hub: LoadTestHub, private referee: Referee,
     private hardware: (hotkey: string) => Promise<Hardware | undefined>,
     private o: {ceilings?: Readonly<Record<string, number>>; floors?: Readonly<Record<string, number>>; now?: () => number;
-      log?: (e: Record<string, unknown>) => void; persons?: () => ReadonlyMap<string, string>} = {}) {}
+      startGapMs?: number; log?: (e: Record<string, unknown>) => void; persons?: () => ReadonlyMap<string, string>} = {}) {}
 
   private now() { return (this.o.now ?? Date.now)(); }
   private log(e: Record<string, unknown>) { (this.o.log ?? (x => console.info(JSON.stringify(x))))(e); }
@@ -301,8 +302,13 @@ export class LoadTester {
     if (!due.length) return;
     const now = this.now();
     for (const t of due) if (!this.dueSince.has(t.hotkey)) this.dueSince.set(t.hotkey, now);
-    // Oldest due first, random among equals: re-tests are unannounced.
-    due.sort((a, b) => this.dueSince.get(a.hotkey)! - this.dueSince.get(b.hotkey)! || randomInt(3) - 1);
+    // Give prior correctness failures their first upgraded retest before regular due work.
+    // Once attempted, normal backoff and oldest-due ordering apply.
+    const priority = (t: Target) => {
+      const key = `${t.hotkey}|${t.model}`;
+      return !this.next.has(key) && this.latest.get(key)?.legacyMismatch ? 1 : 0;
+    };
+    due.sort((a, b) => priority(b) - priority(a) || this.dueSince.get(a.hotkey)! - this.dueSince.get(b.hotkey)! || randomInt(3) - 1);
     const persons = this.o.persons?.() ?? new Map<string, string>();
     const personOf = (m: LoadTestMiner | undefined) => m?.owner ? persons.get(m.owner) ?? m.owner : undefined;
     for (const first of due) {
@@ -360,25 +366,42 @@ export class LoadTester {
           if (!live.length) break;
           // Members that already stopped keep their proven load running, so the others are tested under the group's combined load.
           const background = group.map((_, i) => !live.includes(i) && provenLevel(state[i].levels) > 0 ? i : -1).filter(i => i >= 0);
-          const jobs = [...live, ...background].map(i => {
-            const level = live.includes(i) ? ladders[i][step] : provenLevel(state[i].levels);
-            return {i, level, bodies: Array.from({length: level}, () => syntheticBody(group[i].model))};
+          const gap = this.o.startGapMs ?? 500;
+          const levels = [...live, ...background].map(i => live.includes(i) ? ladders[i][step] : provenLevel(state[i].levels));
+          // The earliest stream needs enough work to still be decoding when the last one starts.
+          const spread = (levels.reduce((total, level) => total + level, 0) - 1) * gap;
+          const tokenBudget = Math.min(4096, LOAD.maxTokens + Math.ceil(spread * .15));
+          const jobs = [...live, ...background].map((i, n) => {
+            const level = levels[n];
+            return {i, level, bodies: Array.from({length: level}, () => syntheticBody(group[i].model, tokenBudget, spread > 0))};
           });
           // Round-robin start order: when members share hardware, contention lands on all of them, not on whoever started last.
           const order: {job: number; k: number}[] = [];
           for (let k = 0; k < Math.max(...jobs.map(j => j.level)); k++) jobs.forEach((j, n) => { if (k < j.level) order.push({job: n, k}); });
           const ctrl = new AbortController();
-          const timer = setTimeout(() => ctrl.abort(), LOAD.levelTimeoutMs);
+          const floor = Math.min(...jobs.map(j => (this.o.floors ?? DECODE_FLOORS)[group[j.i].model] ?? 12));
+          const timer = setTimeout(() => ctrl.abort(), Math.max(LOAD.levelTimeoutMs, tokenBudget * 1000 / floor + this.barMs) + spread);
+          const scheduledAt = performance.now();
           const watch = setInterval(() => { if (guards.some(g => !g?.uninterrupted())) ctrl.abort(); }, 100);
-          let results: (StreamResult & {positions: Position[]})[];
+          let results: (Awaited<ReturnType<typeof runStream>> & {offset: number})[];
           try {
-            results = await Promise.all(order.map(o => runStream(this.hub, group[jobs[o.job].i].hotkey, jobs[o.job].bodies[o.k], ctrl.signal)));
+            results = await Promise.all(order.map(async (o, index) => {
+              if (index && gap) await Bun.sleep(index * gap);
+              const offset = Math.round(performance.now() - scheduledAt);
+              if (ctrl.signal.aborted) return {ok:false, ttftMs:Infinity, tokens:0, decodeTps:0, positions:[], offset, reason:'aborted'};
+              return {...await runStream(this.hub, group[jobs[o.job].i].hotkey, jobs[o.job].bodies[o.k], ctrl.signal), offset};
+            }));
           } finally { clearTimeout(timer); clearInterval(watch); ctrl.abort(); }
           // Customer work or a disconnect during the level is missing evidence, not a failure.
           if (guards.some(g => !g?.uninterrupted())) { interrupted = true; break; }
           jobs.forEach((j, n) => {
-            const streams = order.map((o, x) => o.job === n ? results[x] : undefined).filter(Boolean) as (StreamResult & {positions: Position[]})[];
+            const streams = order.map((o, x) => o.job === n ? results[x] : undefined).filter(Boolean) as typeof results;
             const r = evaluateLevel(j.level, streams, this.barMs, (this.o.floors ?? DECODE_FLOORS)[group[j.i].model] ?? 12);
+            r.start_offsets_ms = streams.map(stream => stream.offset);
+            if (r.pass && j.level > 1 && Math.max(...streams.map(stream => stream.decodeStart!)) >= Math.min(...streams.map(stream => stream.decodeEnd!))) {
+              r.pass = false;
+              r.reason = 'decode_did_not_overlap';
+            }
             const st = state[j.i];
             if (!live.includes(j.i)) { if (!r.pass) st.levels.push({...r, reason: 'contended'}); return; }
             st.levels.push(r);
@@ -442,12 +465,12 @@ export class LoadTester {
         records.push(rec);
         await this.sql`INSERT INTO subnet_load_tests(hotkey,model,tested_at,conclusive,proven,units,ceiling_units,advertised,hardware,reason,output_check,levels,group_hotkeys)
           VALUES(${t.hotkey},${t.model},${new Date(this.now())},${conclusive},${proven},${units},${t.ceiling},${t.advertised},${t.hardware},${rec.reason},${output},
-          ${JSON.stringify(s.levels.map((level, i) => i === 0 && output === 'fail' ? {...level, comparison_version: 5} : level))}::text::jsonb,${JSON.stringify(keys)}::text::jsonb)`;
+          ${JSON.stringify(s.levels.map((level, i) => i === 0 && output === 'fail' ? {...level, comparison_version: 6} : level))}::text::jsonb,${JSON.stringify(keys)}::text::jsonb)`;
         const k = `${t.hotkey}|${t.model}`;
         this.next.set(k, conclusive ? this.now() + LOAD.retestMinMs + randomInt(LOAD.retestMaxMs - LOAD.retestMinMs) : this.now() + LOAD.inconclusiveRetryMs);
         if (conclusive) this.dueSince.delete(t.hotkey);
         this.log({event: 'load_test', hotkey: t.hotkey, model: t.model, conclusive, proven, units, ceiling: t.ceiling, reason: rec.reason, output_check: output,
-          levels: s.levels.map(l => `${l.level}:${l.pass ? 'ok' : l.reason}`), group: keys.length});
+          levels: s.levels.map(l => `${l.level}:${l.pass ? 'ok' : l.reason}`), start_offsets_ms: s.levels.map(l=>l.start_offsets_ms), group: keys.length});
       }
       await this.refresh();
       return records;

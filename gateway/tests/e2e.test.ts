@@ -485,10 +485,10 @@ test('verifier eligibility: 7 days of history and no failures in 30 days; failed
   expect(got).toEqual({ OLD: true, NEW: false, FLAGGED: false, REFORMED: true, FLAKY: true, NEVER: false, RETRIED: true });
 });
 
-test('context window: a request that cannot fit goes elsewhere (429); the default output is clamped', async () => {
+test('context window: an oversized request gets a 400; the default output is clamped', async () => {
   await join_(honest);
   await sql`UPDATE models SET context_length=100 WHERE id=${MODEL}`; (context as any).context.clear();
-  expect((await chat({ ...msg, max_tokens: 500 })).status).toBe(429);
+  expect((await chat({ ...msg, max_tokens: 500 })).status).toBe(400);
   const { max_tokens, ...noMax } = msg;
   const body = await (await chat(noMax)).json();
   expect(body.usage.prompt_tokens + body.usage.completion_tokens).toBeLessThanOrEqual(100);
@@ -1174,4 +1174,24 @@ test('moderation is internal, bounded and returns only a decision for each suppl
     const ok=await send(['hello']);
     expect(ok.status).toBe(200);expect(await ok.json()).toEqual({blocked:[false]});expect(calls).toBe(1);
   }finally{deps.moderateFreeBatch=undefined;}
+});
+
+test('per-miner context limits filter dispatch and reject an oversized request before dispatch', async () => {
+  const small = await join_({...honest, contextLimit:32});
+  const large = await join_({...honest, contextLimit:512});
+  const count = (m: typeof small.m) => m.events.filter((f: any) => f.type==='serve').length;
+  const initial = count(small.m);
+  expect((await chat({...msg, max_tokens:128})).status).toBe(200);
+  expect(count(small.m)).toBe(initial);
+  const largeCount = count(large.m);
+  const r = await chat({...msg, max_tokens:1024});
+  expect(r.status).toBe(400);
+  expect((await r.json()).error.code).toBe('context_length_exceeded');
+  expect(count(large.m)).toBe(largeCount);
+});
+test('a context rejection does not increase the dispatch fault rate', async () => {
+  const {m} = await join_({...honest, rejectOnTraffic:'400:context_length'});
+  const r = await chat(msg);
+  expect(r.status).toBe(400);
+  expect(hub.supportState(m.hotkey)?.models[0].recent_dispatch).toMatchObject({attempts:0, errors:0});
 });

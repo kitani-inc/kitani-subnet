@@ -378,7 +378,9 @@ if (loadTable?.ok && process.env.KITANI_LOAD_TESTS !== 'off') {
     const gpus = Array.isArray(r?.gpus) ? r.gpus as {uuid: string; class: string | null}[] : [];
     return gpus.length ? {key: hardwareKey(r.registered_at, gpus.map(g => String(g.uuid))), classes: gpus.map(g => g.class ?? null)} : undefined;
   };
-  loadTester = new LoadTester(sql, hub, referee, hardware, {ceilings, floors, persons: () => persons});
+  const startGapMs = Number(process.env.KITANI_LOAD_TEST_START_GAP_MS ?? 500);
+  if (!Number.isSafeInteger(startGapMs) || startGapMs < 0 || startGapMs > 2000) throw new Error('Invalid KITANI_LOAD_TEST_START_GAP_MS');
+  loadTester = new LoadTester(sql, hub, referee, hardware, {ceilings, floors, startGapMs, persons: () => persons});
   loadTester.barMs = v2Bar;
   loadTester.start();
   console.info(JSON.stringify({event:'load_tests',ceilings,floors,max_groups:LOAD.maxGroups,max_streams:LOAD.maxStreams}));

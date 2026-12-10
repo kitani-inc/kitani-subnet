@@ -98,7 +98,7 @@ interface Session {
  */
 /** The model server's HTTP status when a miner rejected a request as malformed (400, 413 or 422), else undefined. */
 export function clientRejection(error: unknown): string | undefined {
-  const m = /^miner_error:upstream_(400|413|422)$/.exec(error instanceof Error ? error.message : String(error ?? ''));
+  const m = /^miner_error:upstream_(400|413|422)(?::context_length)?$/.exec(error instanceof Error ? error.message : String(error ?? ''));
   return m?.[1];
 }
 
@@ -439,7 +439,22 @@ export class Hub {
     return v && this.now() - v.at < TTFT_TTL_MS ? v.ms : undefined;
   }
 
-  pick(model: string, tiers: ReadonlySet<Tier> = PRIVATE, exclude?: ReadonlySet<string>, allowed?: ReadonlySet<string>, key?: string, fastest = false, onEligible?: (hotkey:string)=>void, priority?: DispatchPriority): string | null {
+  contextLimit(hotkey: string, model: string) {
+    const hello = this.byHotkey.get(hotkey)?.hello;
+    const reported = hello?.models.find(m => m.id === model)?.max_model_len;
+    if (reported !== undefined) return reported;
+    // Older clients omit the engine limit. Use the observed deployment cap for Qwen 3.8 on 5090s.
+    if (model === 'qwen/qwen3.8-27b-uncensored' && hello?.gpu_class && gpuType(hello.gpu_class) === 'rtx5090') return 37_632;
+    return Infinity;
+  }
+
+  contextFits(model: string, tokens: number, tiers: ReadonlySet<Tier>, allowed?: ReadonlySet<string>, exclude?: ReadonlySet<string>) {
+    const candidates = [...this.byHotkey.values()].filter(s => s.state === 'serving' && !s.draining && s.models.get(model)?.verified &&
+      tiers.has(s.tier) && (!allowed || allowed.has(s.hello!.hotkey)) && !exclude?.has(s.hello!.hotkey) && !isBlockedMiner(s.hello!.hotkey,s.owner));
+    return candidates.length === 0 || candidates.some(s => this.contextLimit(s.hello!.hotkey, model) >= tokens);
+  }
+
+  pick(model: string, tiers: ReadonlySet<Tier> = PRIVATE, exclude?: ReadonlySet<string>, allowed?: ReadonlySet<string>, key?: string, fastest = false, onEligible?: (hotkey:string)=>void, priority?: DispatchPriority, contextTokens = 0): string | null {
     const costs = new Map<string,number>();
     const healthy: [string, number][] = [], degraded: [string, number][] = [];
     let audit: AbortController | undefined;
@@ -447,7 +462,7 @@ export class Hub {
     for (const s of this.byHotkey.values()) {
       const m = s.models.get(model);
       if (s.state !== 'serving' || s.draining || !m?.verified || m.holding || !tiers.has(s.tier) || exclude?.has(s.hello!.hotkey) || (allowed && !allowed.has(s.hello!.hotkey))) continue;
-      if (isBlockedMiner(s.hello!.hotkey, s.owner)) continue;
+      if (isBlockedMiner(s.hello!.hotkey, s.owner) || this.contextLimit(s.hello!.hotkey, model) < contextTokens) continue;
       if (priority && priority !== 'paid') {
         const tested = priority.free(s.hello!.hotkey, model);
         if (s.essayAudit || tested === false || (tested === undefined && m.max-m.active < Math.ceil(m.max/2))) continue;
@@ -475,7 +490,7 @@ export class Hub {
     if (!free.length && audit && (!priority || priority === 'paid')) {
       // The two reserved sessions may include the last free route for this customer's tier or ZDR policy.
       audit.abort('customer_needs_route');
-      return this.pick(model, tiers, exclude, allowed, key, fastest, onEligible, priority);
+      return this.pick(model, tiers, exclude, allowed, key, fastest, onEligible, priority, contextTokens);
     }
     for (const [hotkey] of free) onEligible?.(hotkey);
     if (key) {
@@ -645,7 +660,7 @@ export class Hub {
     if (!s) return null;
     return {version:s.hello?.version,serving:s.state==='serving',draining:!!s.draining,tier:s.tier,tee:this.teeVerified(hotkey),
       supportsGpuWork:s.hello?.gpu_work_v1 === true, supportsServingProbe:s.hello?.serving_probe_v1 === true,
-      models:[...s.models].map(([id,m])=>({id,verified:m.verified,holding:!!m.holding,max:m.max,active:m.active,customerStarts:m.customerStarts??0,recent_dispatch:this.routeHealth.summary(hotkey+"|"+id),normalized_ttft_ms:this.ttftOf(hotkey,id)??null}))};
+      models:[...s.models].map(([id,m])=>({id,verified:m.verified,holding:!!m.holding,max:m.max,active:m.active,customerStarts:m.customerStarts??0,recent_dispatch:this.routeHealth.summary(hotkey+"|"+id),qualification_dispatch:this.routeHealth.qualification(hotkey+"|"+id),effective_context:Number.isFinite(this.contextLimit(hotkey,id))?this.contextLimit(hotkey,id):null,normalized_ttft_ms:this.ttftOf(hotkey,id)??null}))};
   }
 
   sampleGpuWork() {
@@ -693,6 +708,11 @@ export class Hub {
       hotkey: s.hello!.hotkey, version: /^\d{1,4}\.\d{1,4}\.\d{1,4}$/.test(s.hello!.version) ? s.hello!.version : null, draining: !!s.draining, tier: s.tier, since: s.servingSince ?? null,
       models: [...s.models].filter(([, m]) => m.verified).map(([id]) => id).sort(),
       gpu: s.hello!.gpu_class ? gpuType(s.hello!.gpu_class) : null,
+      dispatch_qualification: Object.fromEntries([...s.models].filter(([, m]) => m.verified).map(([id]) => {
+        const {attempts, failed, failure_rate, deprioritized} = this.routeHealth.qualification(s.hello!.hotkey+'|'+id);
+        const limit = this.contextLimit(s.hello!.hotkey,id);
+        return [id,{attempts, failed, failure_rate, deprioritized, effective_context:Number.isFinite(limit)?limit:null}];
+      })),
       slots: Object.fromEntries([...s.models].filter(([, m]) => m.verified).map(([id, m]) => [id, { max: m.max, active: m.active }])) }));
   }
 

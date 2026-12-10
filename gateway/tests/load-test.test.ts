@@ -105,6 +105,7 @@ afterAll(async () => { await sql.end(); });
 class Fleet implements LoadTestHub {
   view: LoadTestMiner[] = [];
   machine = new Map<string, string>(); capacity = new Map<string, number>(); active = new Map<string, number>();
+  prefillWindowMs = 0; previousStart = -Infinity; serialize = false;
   cheap = new Set<string>(); interrupt?: string; holds: string[] = [];
   add(hotkey: string, o: {machine?: string; capacity: number; advertised?: number; ip?: string; owner?: string; busy?: boolean; model?: string}) {
     const m = o.machine ?? hotkey;
@@ -117,6 +118,10 @@ class Fleet implements LoadTestHub {
   capacityObservation(hotkey: string) { return {uninterrupted: () => this.interrupt !== hotkey}; }
   async *serveLoadTest(hotkey: string, body: Record<string, unknown>, signal: AbortSignal) {
     const m = this.machine.get(hotkey)!;
+    if (this.serialize) while (this.active.get(m)) await Bun.sleep(1);
+    const start = performance.now();
+    const packed = start - this.previousStart < this.prefillWindowMs;
+    this.previousStart = start;
     const now = (this.active.get(m) ?? 0) + 1; this.active.set(m, now);
     const slow = now > this.capacity.get(m)!;
     try {
@@ -124,7 +129,7 @@ class Fleet implements LoadTestHub {
       for (let i = 0; i < 30; i++) {
         if (signal.aborted) throw Error('cancelled');
         await Bun.sleep(slow ? 12 : 1);
-        const token = this.cheap.has(hotkey) ? `cheap${i}` : `t${tag}_${i}`;
+        const token = (packed || this.cheap.has(hotkey)) ? `cheap${i}` : `t${tag}_${i}`;
         yield {choices: [{delta: {content: token}, logprobs: {content: [{token, logprob: -0.1, top_logprobs: [{token, logprob: -0.1}, {token: 'alt', logprob: -3}]}]}}]};
       }
       yield {choices: [{delta: {}, finish_reason: 'length'}]};
@@ -139,7 +144,7 @@ const honestReferee = async (_model: string, body: Record<string, unknown>) => {
 const hw = (classes: string[]) => async (hotkey: string) => ({key: hardwareKey('2026-12-01T00:00:00Z', [hotkey + '-gpu']), classes});
 // Fast streams decode at ~1000 tok/s and slow ones at ~80; a 200 tok/s floor separates them.
 const tester = (fleet: Fleet, classes: string[], referee: Referee = honestReferee) =>
-  new LoadTester(sql, fleet, referee, hw(classes), {floors: {[QWEN]: 200, [GLM]: 200}, log: () => {}});
+  new LoadTester(sql, fleet, referee, hw(classes), {floors: {[QWEN]: 200, [GLM]: 200}, startGapMs: 0, log: () => {}});
 const target = (hotkey: string, ceiling: number, advertised = 64, model = QWEN) =>
   ({hotkey, model, advertised, ceiling, hardware: hardwareKey('2026-12-01T00:00:00Z', [hotkey + '-gpu'])});
 
@@ -192,6 +197,7 @@ test('only legacy mismatch results are due for an immediate re-test on upgrade',
   await versionFour.refresh();
   expect(versionFour.due('a', QWEN, row.hardware)).toBe(true);
   await sql`UPDATE subnet_load_tests SET levels='[{"level":1,"comparison_version":5}]'::jsonb`;
+  await sql`UPDATE subnet_load_tests SET levels='[{"level":1,"comparison_version":6}]'::jsonb`;
   const restarted = tester(fleet, ['rtx5090']);
   await restarted.refresh();
   expect(restarted.due('a', QWEN, row.hardware)).toBe(false);
@@ -325,7 +331,7 @@ test('scheduler: groups co-located hotkeys, skips busy miners, and never takes t
   await t.tick();
   await Bun.sleep(50);
   expect(fleet.holds).toEqual([]);                               // the only Qwen miner stays with customers
-  const overdue = new LoadTester(sql, fleet, honestReferee, hw(['rtx5090']), {floors: {[QWEN]: 200}, log: () => {}, now: () => Date.now() + LOAD.drainAfterMs});
+  const overdue = new LoadTester(sql, fleet, honestReferee, hw(['rtx5090']), {floors: {[QWEN]: 200}, startGapMs: 0, log: () => {}, now: () => Date.now() + LOAD.drainAfterMs});
   (overdue as any).dueSince.set('solo', Date.now() - 1);
   expect(overdue.due('solo', QWEN, 'x')).toBe(true);
   fleet.add('x1', {capacity: 4, ip: '10.0.0.9'}); fleet.add('x2', {capacity: 4, ip: '10.0.0.9'}); fleet.add('busy', {capacity: 4, busy: true});
@@ -336,4 +342,18 @@ test('scheduler: groups co-located hotkeys, skips busy miners, and never takes t
   const x1 = rows.find((r: any) => r.hotkey === 'x1');
   expect(x1 && [...x1.group_hotkeys].sort()).toEqual(['x1', 'x2']);
   expect(LOAD.retestMaxMs).toBeLessThanOrEqual(86_400_000);      // re-tested at least daily
+});
+
+test('staggering avoids shared prefill while still requiring overlapping decode', async () => {
+  const fleet = new Fleet();
+  fleet.add('a', {capacity:4, advertised:4});
+  fleet.prefillWindowMs = 3;
+  const make = () => new LoadTester(sql, fleet, honestReferee, hw(['rtx5090']), {startGapMs: 8, log: () => {}});
+  const [staggered] = await make().runGroup([target('a',1,4)]);
+  expect(staggered).toMatchObject({proven:4, conclusive:true, output_check:'pass'});
+  expect(staggered!.levels.at(-1)!.start_offsets_ms![3]).toBeGreaterThanOrEqual(20);
+  fleet.serialize = true;
+  const [serialized] = await make().runGroup([target('a',1,4)]);
+  expect(serialized!.proven).toBe(1);
+  expect(serialized!.levels.at(-1)?.reason).toBe('decode_did_not_overlap');
 });
