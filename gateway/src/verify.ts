@@ -139,7 +139,7 @@ export function positionsFromChunks(chunks: unknown[]): Position[] {
   return out;
 }
 
-export function compareProbe(reference: Position[], observed: Position[], tailFloor?: number) {
+export function compareProbe(reference: Position[], observed: Position[], tailFloor?: number, resumedAfter?: number) {
   let prefix = 0, overlapSum = 0, distSum = 0, distN = 0;
   const n = Math.min(reference.length, observed.length);
   for (let i = 0; i < n; i++) {
@@ -157,7 +157,7 @@ export function compareProbe(reference: Position[], observed: Position[], tailFl
     }
     overlapSum += union.size ? shared / union.size : 0;
     prefix++;
-    if (ref.token !== got.token) break;
+    if (ref.token !== got.token && i + 1 !== resumedAfter) break;
   }
   return { prefix, reachable: reference.length, overlapSum, distSum, distN };
 }
@@ -247,9 +247,9 @@ export interface Agreement { pass: boolean; compared: number; overlap: number; d
  * divergence: the miner's chosen token is in the verifier's top-5, and the two top-5 distributions
  * overlap with close log-probabilities. After a divergence the contexts differ, so comparison stops.
  */
-export function agreement(trusted: Position[], miner: Position[], t: Thresholds = DEFAULT_THRESHOLDS, tailFloor?: number): Agreement {
+export function agreement(trusted: Position[], miner: Position[], t: Thresholds = DEFAULT_THRESHOLDS, tailFloor?: number, resumedAfter?: number): Agreement {
   if (!trusted.length || !miner.length) return { pass: false, compared: 0, overlap: 0, distance: Infinity, outside: 0, reason: 'no_logprobs' };
-  const r = compareProbe(trusted, miner, tailFloor);
+  const r = compareProbe(trusted, miner, tailFloor, resumedAfter);
   let outside = 0;
   for (let i = 0; i < r.prefix; i++) if (!trusted[i].top.some(x => x.token === miner[i].token)) outside++;
   const overlap = r.overlapSum / r.prefix, distance = r.distN ? r.distSum / r.distN : Infinity;

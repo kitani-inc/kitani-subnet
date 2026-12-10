@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, beforeEach, expect, test } from 'bun:test';
 import {
-  CLASS_UNITS, LOAD, LoadTester, comparableWitness, corroboratePeer, supportsNegativeVerdict, replayLoadBatch, ceilingUnits, evaluateLevel, hardwareKey, ladder, parseTable, provenAt, provenLevel, provenUnits,
-  type LoadTestHub, type LoadTestMiner, type Referee, type StreamResult,
+  CLASS_UNITS, LOAD, LoadTester, comparableWitness, corroboratePeer, supportsNegativeVerdict, replayLoadBatch, alignLoadReplay, ceilingUnits, evaluateLevel, hardwareKey, ladder, parseTable, provenAt, provenLevel, provenUnits,
+  type LoadTestHub, type LoadTestMiner, type Referee, type ReplayBatch, type StreamResult,
 } from '../src/load-test';
 import { memberCap, planRosterV2, rosterScoresV2, sizeTargets, unitsFor, validateV2, type TierTarget, type V2Candidate } from '../src/emissions-v2';
 import { initializeTestDatabase, testDatabase } from './db';
@@ -206,6 +206,10 @@ test('only legacy mismatch results are due for an immediate re-test on upgrade',
   await versionSeven.refresh();
   expect(versionSeven.due('a', QWEN, row.hardware)).toBe(true);
   await sql`UPDATE subnet_load_tests SET levels='[{"level":1,"comparison_version":8}]'::jsonb`;
+  const versionEight = tester(fleet, ['rtx5090']);
+  await versionEight.refresh();
+  expect(versionEight.due('a', QWEN, row.hardware)).toBe(true);
+  await sql`UPDATE subnet_load_tests SET levels='[{"level":1,"comparison_version":9}]'::jsonb`;
   const restarted = tester(fleet, ['rtx5090']);
   await restarted.refresh();
   expect(restarted.due('a', QWEN, row.hardware)).toBe(false);
@@ -405,4 +409,26 @@ test('matched replay keeps sample index and rejects serialized witness streams',
   expect((observed?.[0] as any).choices[0].delta.content).toBe('t13_0');
   fleet.serialize=true;
   expect(await replayLoadBatch(fleet,'witness',batch)).toBeNull();
+});
+
+test('a shared assistant prefix resumes comparison without excusing out-of-distribution tokens',async()=>{
+  const observed=Array.from({length:12},(_,i)=>({
+    token:i===0?'[':String(i),
+    top:i===0?[{token:'[',logprob:-.75},{token:'{',logprob:-.75}]:[{token:String(i),logprob:-.1}],
+  }));
+  const chunk = (p:typeof observed[number])=>({choices:[{logprobs:{content:[{token:p.token,top_logprobs:p.top}]}}]});
+  const referee=observed.map((p,i)=>chunk(i===0?{...p,token:'{'}:p));
+  const body={model:QWEN,messages:[{role:'user',content:'Synthetic ledger'}]};
+  const batch={bodies:[body,body],offsets:[0,500],index:1};
+  const ids = (s:string)=>s==='[' ? [1] : [];
+  const replay=async (resumed:ReplayBatch)=>{
+    expect(resumed.bodies[0]).toBe(body);
+    expect(resumed.bodies[1]).toMatchObject({continue_final_message:true,add_generation_prompt:false,
+      messages:[body.messages[0],{role:'assistant',content:'['}]});
+    return observed.slice(1).map(chunk);
+  };
+  expect(await alignLoadReplay(referee,observed,batch,ids,replay)).toMatchObject({resumedAfter:1,positions:{length:12}});
+  expect(await alignLoadReplay(referee,observed,batch,()=>[1,2],replay)).toBeNull();
+  expect(await alignLoadReplay(referee,observed,batch,ids,async()=>null)).toBeNull();
+  expect(await alignLoadReplay(referee,[{...observed[0],token:'!'},...observed.slice(1)],batch,ids,replay)).toBeNull();
 });
