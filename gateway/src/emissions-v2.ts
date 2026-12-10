@@ -133,17 +133,24 @@ export type V2Candidate = {
   kyc?: 'verified' | 'pending' | 'none'; agreement?: boolean; sshHistoryDays?: number;
 };
 
-export function qualification(c: V2Candidate, barMs: number = V2.ttftBarMs): string | undefined {
+export function qualification(c: V2Candidate, barMs: number = V2.ttftBarMs, retainLowDemandZdr = false): string | undefined {
   if (!c.hotkey || !c.owner || !c.gpus.length || new Set(c.gpus).size !== c.gpus.length) return 'Register distinct verified GPUs.';
   if (c.unhealthy) return 'Recent dispatch failures above 1%.';
-  if (!(c.requests >= V2.minRequests)) return `Accumulating eligible requests (${c.requests}/${V2.minRequests}).`;
-  if (!(Number.isFinite(c.success) && c.success >= .99 && c.success <= 1)) return 'Completion below 99%.';
-  if (!(Number.isFinite(c.p95Seconds) && c.p95Seconds > 0 && c.p95Seconds <= 180)) return 'p95 completion time above 180 s.';
+  if (!retainLowDemandZdr && !(c.requests >= V2.minRequests)) return `Accumulating eligible requests (${c.requests}/${V2.minRequests}).`;
+  if ((!retainLowDemandZdr || c.requests > 0) && !(Number.isFinite(c.success) && c.success >= .99 && c.success <= 1)) return 'Completion below 99%.';
+  if ((!retainLowDemandZdr || c.requests > 0) && !(Number.isFinite(c.p95Seconds) && c.p95Seconds > 0 && c.p95Seconds <= 180)) return 'p95 completion time above 180 s.';
   if (!(Number.isSafeInteger(c.provenSlots) && c.provenSlots >= 1)) return 'Awaiting a passing gateway load test.';
   if (!(unitsOf(c) > 0)) return 'No unit ceiling for the verified GPU class.';
-  if (c.ttftP95Ms === null) return `Awaiting ${V2.minTimedSamples} timed responses for the latency bar.`;
+  if (c.ttftP95Ms === null) return retainLowDemandZdr && c.requests < V2.minRequests ? undefined : `Awaiting ${V2.minTimedSamples} timed responses for the latency bar.`;
   if (!(c.ttftP95Ms <= barMs)) return `p95 normalized TTFT ${Math.round(c.ttftP95Ms)} ms is above the ${barMs} ms bar.`;
   return undefined;
+}
+
+/** Retention only: new entrants and open seats must qualify through paid traffic. */
+export function retainsLowDemandZdr(c: V2Candidate, target: TierTarget | undefined, previous: V2Roster | undefined) {
+  return !!(c.zdr && target?.tier === 'zdr' && target.p99 === 0 &&
+    previous?.members.some(m => m.tier === 'zdr' && m.model === c.model && m.hotkey === c.hotkey &&
+      m.owner === c.owner && m.gpus.length === c.gpus.length && m.gpus.every(gpu => c.gpus.includes(gpu))));
 }
 
 const bucket = (x: number, scale: number) => Number.isFinite(x) ? Math.floor(Math.max(0, Math.min(1, x)) * scale + 1e-9) : 0;
@@ -193,16 +200,16 @@ export type V2Roster = {policy: typeof V2_POLICY; epoch: number; preparedAt: str
 export function planRosterV2(epoch: number, targets: readonly TierTarget[], candidates: readonly V2Candidate[],
   opts: {previous?: V2Roster; ready?: ReadonlySet<string>; barMs?: number; now?: number} = {}): V2Roster {
   if (!Number.isSafeInteger(epoch) || epoch <= 0) throw Error('invalid_roster_epoch');
-  const valid = candidates.filter(c => !qualification(c, opts.barMs));
+  const valid = (c: V2Candidate, t: TierTarget) => !qualification(c, opts.barMs, retainsLowDemandZdr(c,t,opts.previous));
   const usedKeys = new Set<string>(), usedGpus = new Set<string>(), members: V2Member[] = [];
   const free = (c: V2Candidate) => !usedKeys.has(c.hotkey) && !c.gpus.some(g => usedGpus.has(g));
   // ZDR first (it needs verified operators), then the scarcest model.
   const order = [...targets].sort((a, b) => (a.tier === b.tier ? 0 : a.tier === 'zdr' ? -1 : 1) ||
-    valid.filter(c => c.model === a.model && eligibleFor(c, a.tier)).length - valid.filter(c => c.model === b.model && eligibleFor(c, b.tier)).length ||
+    candidates.filter(c => c.model === a.model && eligibleFor(c, a.tier) && valid(c,a)).length - candidates.filter(c => c.model === b.model && eligibleFor(c, b.tier) && valid(c,b)).length ||
     a.model.localeCompare(b.model));
   for (const t of order) {
     const targetU = (t.primary + t.reserve) * t.gpuUnits, primaryU = t.primary * t.gpuUnits, cap = memberCap(t);
-    const pool = valid.filter(c => c.model === t.model && eligibleFor(c, t.tier) && free(c));
+    const pool = candidates.filter(c => c.model === t.model && eligibleFor(c, t.tier) && free(c) && valid(c,t));
     const was = new Set(opts.previous?.members.filter(m => m.model === t.model && m.tier === t.tier).map(m => m.hotkey));
     const held = new Map<string, number>();
     const take = (c: V2Candidate) => held.set(personOf(c), (held.get(personOf(c)) ?? 0) + 1);
@@ -210,7 +217,7 @@ export function planRosterV2(epoch: number, targets: readonly TierTarget[], cand
     // Units each chosen member is credited, in rank order: proven units, at most the member cap and what the group still needs.
     const fill = (list: V2Candidate[]) => {
       let cum = 0;
-      return byRank(list).map(c => { const u = Math.min(unitsOf(c), cap, Math.max(0, targetU - cum)); const at = cum; cum += u; return {c, u, at}; });
+      return byRank(list).map(c => { const limit = t.tier === 'zdr' && pool.length === 1 ? targetU : cap; const u = Math.min(unitsOf(c), limit, Math.max(0, targetU - cum)); const at = cum; cum += u; return {c, u, at}; });
     };
     const filled = (list: V2Candidate[]) => fill(list).reduce((n, x) => n + x.u, 0);
     const chosen: V2Candidate[] = [];
@@ -249,7 +256,7 @@ export function beatingNow(previous: V2Roster | undefined, candidates: readonly 
   const valid = candidates.filter(c => !qualification(c, barMs));
   for (const t of previous.targets) {
     const was = new Set(previous.members.filter(m => m.model === t.model && m.tier === t.tier).map(m => m.hotkey));
-    const incumbents = valid.filter(c => c.model === t.model && was.has(c.hotkey)).sort((a, b) => compareCandidates(a, b, t.slots));
+    const incumbents = candidates.filter(c => c.model === t.model && was.has(c.hotkey) && eligibleFor(c,t.tier) && !qualification(c,barMs,retainsLowDemandZdr(c,t,previous))).sort((a, b) => compareCandidates(a, b, t.slots));
     if (incumbents.reduce((n, c) => n + Math.min(unitsOf(c), memberCap(t)), 0) < (t.primary + t.reserve) * t.gpuUnits) continue; // a vacancy needs no challenge
     const weakest = incumbents[incumbents.length - 1];
     const assigned = new Set(previous.members.map(m => m.hotkey));
@@ -270,11 +277,17 @@ export function validateV2(plan: V2Roster) {
   if (plan.totalUnits !== targetUnits(plan.targets)) throw Error('invalid_paid_roster');
   const keys = new Set<string>(), gpus = new Set<string>();
   let filled = 0;
+  const groupSizes = new Map<string, number>();
+  for (const m of plan.members) {
+    const key = groupKey(m.model,m.tier);
+    groupSizes.set(key,(groupSizes.get(key) ?? 0) + 1);
+  }
   for (const m of plan.members) {
     const t = plan.targets.find(t => t.model === m.model && t.tier === m.tier);
     if (!t || !m.hotkey || !m.owner || !['primary', 'reserve'].includes(m.role) || !m.gpus.length || new Set(m.gpus).size !== m.gpus.length ||
       keys.has(m.hotkey) || m.gpus.some(g => !g || gpus.has(g)) || !(m.units > 0) || m.units !== step8(m.units) ||
-      m.units > Math.min(unitsFor(m.model, m.proven, m.ceiling), memberCap(t)) || m.slots !== slotsFor(t, m.units)) throw Error('invalid_paid_roster_member');
+      m.units > Math.min(unitsFor(m.model, m.proven, m.ceiling), t.tier === 'zdr' && m.role === 'primary' && groupSizes.get(groupKey(m.model,m.tier)) === 1
+        ? (t.primary + t.reserve) * t.gpuUnits : memberCap(t)) || m.slots !== slotsFor(t, m.units)) throw Error('invalid_paid_roster_member');
     keys.add(m.hotkey); m.gpus.forEach(g => gpus.add(g)); filled += m.units;
   }
   for (const t of plan.targets) {
