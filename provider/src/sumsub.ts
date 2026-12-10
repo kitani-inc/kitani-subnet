@@ -71,6 +71,8 @@ async function eventBody(r: Request, secret: string) {
 }
 interface Decision { status: Status; reason: string; digests?: string[]; names?: string[]; risk?: ProfileRisk }
 const hold = (reason:string): Decision => ({status:'review',reason});
+const supportReviewReasons = new Set(['external_link_review','session_continuation_review','distant_locations_review',
+  'multiple_risk_signals_review','session_reverification_required','duplicate_check_requires_review','identity_conflict','legacy_identity_review']);
 const routingHolds = new Set(['operator_requested_reverification','external_link_review','session_continuation_review','distant_locations_review','multiple_risk_signals_review','session_reverification_required']);
 interface ProfileRisk {advisories:string[]; country:unknown; network:string[]|null; strongSignals:number; holdReason:string|null}
 const networkIndicators = ['vpnUsage','proxyUsage','hostingProviderUsage','torUsage','relayUsage','mediumChanceResidentialProxy','highChanceResidentialProxy'];
@@ -125,24 +127,30 @@ async function currentAgreement(tx:SQL,coldkey:string): Promise<(AgreementSigner
 }
 // An upstream reviewer must already have approved this retry. Only the exact
 // prior applicant recorded when Kitani withdrew this coldkey's approval may match.
-async function priorRetryMatches(tx: SQL, coldkey: string, attempt: string, hits: any[], documents: any[],
+async function compatibleIdentity(tx: SQL, coldkey: string, attempt: string, hits: any[] | null, documents: any[],
   client: ReturnType<typeof sumsubClient>, labels: any): Promise<boolean> {
-  if (!labels || !Object.values(labels).every(value => !Array.isArray(value) || !value.length)) return false;
-  if (hits.length!==1 || !/^[a-z0-9]{24}$/.test(hits[0]?.applicantId ?? '')) return false;
-  const id=hits[0].applicantId;
+  // Null means Sumsub returned a clean similar-search result. A forced retry
+  // still has to establish identity continuity if the reviewer cleared the hit.
+  if (hits && hits.length!==1) return false;
   const [audit]=await tx`SELECT a.detail FROM provider_audit a JOIN provider_kyc_attempts t
     ON t.id=${attempt} AND t.environment='production' AND t.coldkey=${coldkey}
     WHERE a.action='requested_reverification' AND a.at<=t.created_at AND a.detail LIKE ${'%'+coldkey+'%'}
     ORDER BY a.at DESC,a.id DESC LIMIT 1`;
-  if (!audit) return false;
+  if (!audit) return hits===null;
   let record;
   try { record=JSON.parse(audit.detail); } catch { return false; }
   const prior=record?.priorEnrollment;
-  if (record?.batch!=='zdr-reverification-20261209-26' || record?.coldkey!==coldkey || prior?.coldkey!==coldkey || prior?.applicant_id!==id ||
+  const id=prior?.applicant_id;
+  if (record?.batch!=='zdr-reverification-20261209-26' && record?.reason!=='flagged_identity_reverification') return false;
+  if (!labels || !Object.entries(labels).every(([key,value]) =>
+    key==='createdAt' || key==='attemptId' || (Array.isArray(value) && value.length===0))) return false;
+  if (!/^[a-z0-9]{24}$/.test(id ?? '') || (hits && hits[0]?.applicantId!==id) ||
+    record.coldkey!==coldkey || prior.coldkey!==coldkey ||
     prior?.status!=='approved' || prior?.reason!=='review_green' || record.priorGrant?.status!=='verified' ||
     record.priorGrant.verification_source!=='sumsub:production') return false;
   const old=await client.applicant(id);
-  if (old?.id!==id || old.externalUserId!==prior.external_user_id || old.deleted || old.review?.reviewResult?.reviewAnswer!=='GREEN') return false;
+  if (old?.id!==id || old.externalUserId===attempt || old.externalUserId!==prior.external_user_id || old.type!=='individual' || old.deleted ||
+    old.review?.reviewStatus!=='completed' || old.review?.reviewResult?.reviewAnswer!=='GREEN') return false;
   const previous=(await client.approvedDocs(id))?.idDocs;
   if (!Array.isArray(previous) || previous.length!==1 || documents.length!==1) return false;
   const fields=['country','idDocType','number','dob','firstName','lastName'];
@@ -161,9 +169,9 @@ async function decision(config: SumsubConfig, client: ReturnType<typeof sumsubCl
   // and the rejection labels in its webhook do not establish device risk.
   const risk = profileRisk(applicant.riskLabels,applicant.ipCountry,paired);
   if (risk.holdReason) return {...hold(risk.holdReason),risk};
-  return {...await documentDecision(config,client,id,agreement, (hits,docs)=>config.environment==='production' ? priorRetryMatches(tx,coldkey,externalId,hits,docs,client,applicant.riskLabels) : Promise.resolve(false)),risk};
+  return {...await documentDecision(config,client,id,agreement, (hits,docs)=>config.environment==='production' ? compatibleIdentity(tx,coldkey,externalId,hits,docs,client,applicant.riskLabels) : Promise.resolve(hits===null)),risk};
 }
-async function documentDecision(config:SumsubConfig,client:ReturnType<typeof sumsubClient>,id:string,agreement:AgreementSigner|undefined,priorMatch:(hits:any[],docs:any[])=>Promise<boolean>):Promise<Decision> {
+async function documentDecision(config:SumsubConfig,client:ReturnType<typeof sumsubClient>,id:string,agreement:AgreementSigner|undefined,priorMatch:(hits:any[]|null,docs:any[])=>Promise<boolean>):Promise<Decision> {
   const approved = await client.approvedDocs(id);
   if (!Array.isArray(approved?.idDocs) || approved.idDocs.length > 20) return hold('missing_verified_document');
   const documents=approved.idDocs.filter((d:any)=>d && ['PASSPORT','ID_CARD','DRIVERS','RESIDENCE_PERMIT'].includes(d.idDocType));
@@ -185,9 +193,11 @@ async function documentDecision(config:SumsubConfig,client:ReturnType<typeof sum
     return check?.answer === 'GREEN' && (!check.checkType || check.checkType === 'SIMILAR_SEARCH')
       && (!detail?.answer || detail.answer === 'GREEN') && (hits == null || (Array.isArray(hits) && hits.length === 0));
   });
-  if (!clean) {
+  if (clean) {
+    if (!await priorMatch(null,documents)) return hold('duplicate_check_requires_review');
+  } else {
     const detail=checks[0]?.similarSearchInfo;
-    if (checks.length!==1 || (checks[0].checkType && checks[0].checkType!=='SIMILAR_SEARCH') ||
+    if (checks.length!==1 || !['RED','GREEN'].includes(checks[0]?.answer) || !['RED','GREEN'].includes(detail?.answer) || (checks[0].checkType && checks[0].checkType!=='SIMILAR_SEARCH') ||
         !Array.isArray(detail?.duplicateApplicantHits) || !await priorMatch(detail.duplicateApplicantHits,documents))
       return hold('duplicate_check_requires_review');
   }
@@ -209,7 +219,7 @@ export function createSumsub(sql:SQL, config:SumsubConfig | undefined, request?:
   const client = config && sumsubClient(config,request);
   const allowed = (coldkey:string) => !!config && (config.environment === 'production' || config.sandboxColdkeys.has(coldkey));
   async function status(coldkey:string) {
-    const empty={action:null,reason:null,application_id:null};
+    const empty={action:null,reason:null,application_id:null,support_review_required:false};
     if (!config || !allowed(coldkey)) return {environment:config?.environment ?? null,status:'not_started',available:false,...empty};
     const [row] = await sql`SELECT e.status,e.reason,e.reviewed_agreement_id,public.kitani_coldkey_blocked(${coldkey}) AS banned,
       (c.status='revoked' AND c.verification_source <> 'sumsub:review') AS revoked
@@ -220,7 +230,9 @@ export function createSumsub(sql:SQL, config:SumsubConfig | undefined, request?:
     const canCorrect=config.environment==='production' && row.status==='review' && reason==='identity_name_mismatch' && !!row.reviewed_agreement_id;
     const signed=canCorrect ? await currentAgreement(sql,coldkey) : undefined;
     const action=reason==='awaiting_activation' ? 'activate' : (reason==='unbound_verification' || reason==='operator_requested_reverification') && row.status==='review' ? 'restart' : signed ? (signed.application_id===row.reviewed_agreement_id ? 'correct_agreement' : 'recheck') : null;
-    return {environment:config.environment,status:row.status ?? 'not_started',available:true,reason,action,application_id:action==='correct_agreement' ? row.reviewed_agreement_id : null};
+    const supportReview = config.environment==='production' && (row.status==='rejected' ||
+      (row.status==='review' && supportReviewReasons.has(row.reason)));
+    return {environment:config.environment,status:row.status ?? 'not_started',available:true,reason,action,support_review_required:supportReview,application_id:action==='correct_agreement' ? row.reviewed_agreement_id : null};
   }
   async function start(coldkey:string,expectedExternalUserId:string) {
     if (!config || !client || !allowed(coldkey)) throw new HttpError(503,'Identity verification is unavailable for this account.');

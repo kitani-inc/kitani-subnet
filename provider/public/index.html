@@ -117,6 +117,7 @@
       <span id="operator-verification" class="badge"></span>
     </div>
     <p id="operator-hint" class="mt-2 text-sm text-muted"></p>
+    <a id="operator-support" class="link hidden" href="https://discord.gg/kitani" target="_blank" rel="noopener noreferrer">Open a support ticket on Discord</a>
     <p id="operator-eligibility" class="mt-2 text-sm text-ink-2"></p>
     <a id="operator-apply" class="btn btn-secondary mt-4 hidden" href="#zdr">Verify coldkey</a>
     <button id="operator-agreement" class="btn btn-secondary mt-4 hidden" type="button">Review hotkey management terms</button>
@@ -237,6 +238,7 @@
       <button id="z-4-next" class="btn btn-primary hidden" type="button">Start identity verification</button>
       <button id="z-correct" class="btn btn-primary hidden" type="button">Correct signed name</button>
       <button id="z-recheck" class="btn btn-primary hidden" type="button">Check corrected agreement</button>
+      <a id="z-support" class="btn btn-primary hidden" href="https://discord.gg/kitani" target="_blank" rel="noopener noreferrer">Open a support ticket on Discord</a>
       <button id="z-refresh" class="btn btn-secondary" type="button">Refresh status</button>
       <a class="btn btn-secondary" href="#account">Dashboard</a>
     </div>
@@ -505,6 +507,7 @@
     unverified: 'Verify with Sumsub and sign the ZDR Operator Agreement to qualify for uptime rewards and enable ZDR.',
     verified: 'Choose which registered hotkeys may serve ZDR requests. New hotkeys start off.',
   };
+  const flaggedMessage = 'Your identity verification was flagged for review. Open a Miner / Providers ticket and include your public coldkey. Keep ID photos and document numbers out of Discord.';
   function drawOperator() {
     const o = operator;
     $('wallet-entry').classList.toggle('hidden', !!o);
@@ -521,14 +524,16 @@
     const verified = o.verification_status === 'verified';
     const restricted = o.verification_status === 'revoked';
     const liveApproved = verified && o.live_sumsub_approved;
-    $('operator-verification').textContent = restricted ? 'Restricted' : liveApproved ? 'Sumsub verified' : verified ? 'Manually verified' : o.verification_status === 'under_review' ? 'Identity under review' : 'Unverified';
+    const flagged = o.verification?.support_review_required === true;
+    $('operator-support').classList.toggle('hidden', !flagged);
+    $('operator-verification').textContent = flagged ? 'Verification flagged' : restricted ? 'Restricted' : liveApproved ? 'Sumsub verified' : verified ? 'Manually verified' : o.verification_status === 'under_review' ? 'Identity under review' : 'Unverified';
     const hint = restricted ? verificationHints.revoked : liveApproved ? verificationHints.verified : verified ? verificationHints.manual : verificationHints[o.verification_status] || verificationHints.unverified;
     const statuses = {pending:'Verification in progress',review:'Under review',awaiting_activation:'Coldkey signature required',retry:'More information requested',rejected:'Declined',approved:'Approved'};
     const outcome = statuses[o.verification?.status];
     const latest = o.verification?.reason === 'legacy_identity_review' ? 'A previous manual verification may match. Use the original verified coldkey or contact support about a possible namesake. '
       : o.verification?.action === 'correct_agreement' ? 'The name on your signed agreement did not match your identity check. ' : outcome && !liveApproved && !restricted
       ? (o.verification.environment === 'sandbox' ? 'Sandbox verification: ' : 'Sumsub verification: ') + outcome + '. ' : '';
-    $('operator-hint').textContent = latest + hint;
+    $('operator-hint').textContent = flagged ? flaggedMessage : latest + hint;
     $('operator-eligibility').textContent = verified && o.zdr_agreement_signed ? 'Uptime eligibility: identity verified and ZDR agreement signed.'
       : verified ? 'Uptime eligibility: sign the ZDR Operator Agreement.'
       : o.zdr_agreement_signed && !restricted ? 'Uptime eligibility: agreement signed, identity verification required.' : '';
@@ -744,6 +749,9 @@
     $('z-verification-status').textContent = live ? (reasons[verification?.reason] || messages[state])
       : (manual && o?.zdr_agreement_signed ? 'Your existing verification and signed agreement qualify you for uptime rewards. ' : 'Your signed agreement is on file. ')
         + 'Live Sumsub verification is currently unavailable.';
+    const flagged = live && verification.support_review_required === true;
+    $('z-support').classList.toggle('hidden', !flagged);
+    if (flagged) $('z-verification-status').textContent = flaggedMessage;
     $('z-correct').classList.toggle('hidden', !live || !o?.miners.length || verification?.action !== 'correct_agreement');
     $('z-recheck').classList.toggle('hidden', !live || verification?.action !== 'recheck');
     const activation = verification?.action === 'activate';

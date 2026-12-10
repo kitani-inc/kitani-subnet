@@ -276,20 +276,39 @@ test('a country mismatch across all approved sessions combines only with indepen
 });
 
 test('only the exact forced prior approval can clear a self-match after a fresh GREEN',async()=>{
-  for(const scenario of ['clean','name','coldkey','signal','extra_hit','red']){
+  for(const scenario of ['clean','name','coldkey','signal','extra_hit','red','cleared_hit','cleared_name','cleared_signals','malformed_risk','unknown_risk','incomplete_check','future_flagged','unrelated_batch']){
     const f=await fixture(); await signed(f.coldkey);
     Object.assign(f.applicant.info.idDocs[0]!,{dob:'1990-01-01'});
     const old=structuredClone(f.applicant);old.id=randomBytes(12).toString('hex');old.externalUserId=randomUUID();
-    if(scenario==='name')old.info.idDocs[0]!.firstName='Other';
-    if(scenario==='signal')f.applicant.riskLabels.device=['multipleDevices'];
+    if(['name','cleared_name'].includes(scenario))old.info.idDocs[0]!.firstName='Other';
+    if(['signal','cleared_signals'].includes(scenario))f.applicant.riskLabels.device=['multipleDevices'];
     if(scenario==='red')f.applicant.review.reviewResult.reviewAnswer='RED';
+    if(scenario==='malformed_risk') Object.assign(f.applicant.riskLabels,{crossCheck:'damaged'});
+    if(scenario==='unknown_risk') Object.assign(f.applicant.riskLabels,{newCategory:{signal:true}});
     f.prior(old);
     const hits=[{applicantId:old.id}];if(scenario==='extra_hit')hits.push({applicantId:randomBytes(12).toString('hex')});
     f.duplicates({checks:[{answer:'RED',similarSearchInfo:{answer:'RED',duplicateApplicantHits:hits}}]});
-    const record={batch:'zdr-reverification-20261209-26',coldkey:f.coldkey,priorEnrollment:{coldkey:scenario==='coldkey'?wallet():f.coldkey,applicant_id:old.id,
+    if(scenario.startsWith('cleared_')) f.duplicates({checks:[{answer:'GREEN',checkType:'SIMILAR_SEARCH'}]});
+    if(scenario==='incomplete_check') f.duplicates({checks:[{similarSearchInfo:{duplicateApplicantHits:hits}}]});
+    const record={batch:scenario==='future_flagged'||scenario==='unrelated_batch'?'future-batch':'zdr-reverification-20261209-26',
+      reason:scenario==='future_flagged'?'flagged_identity_reverification':undefined,coldkey:f.coldkey,priorEnrollment:{coldkey:scenario==='coldkey'?wallet():f.coldkey,applicant_id:old.id,
       external_user_id:old.externalUserId,status:'approved',reason:'review_green'},priorGrant:{status:'verified',verification_source:'sumsub:production'}};
     await sql`INSERT INTO provider_audit(actor,action,at,detail) VALUES('reviewer','requested_reverification',now()-interval '1 minute',${JSON.stringify(record)})`;
-    await f.service.webhook(eventRequest(f.event));
-    expect((await f.service.status(f.coldkey)).action==='activate').toBe(scenario==='clean');
+    const decision=f.service.webhook(eventRequest(f.event));
+    if(scenario==='malformed_risk')await expect(decision).rejects.toThrow('Verification service unavailable');
+    else await decision;
+    expect((await f.service.status(f.coldkey)).action==='activate').toBe(['clean','cleared_hit','future_flagged'].includes(scenario));
+  }
+});
+
+test('owner status directs actionable reviews to support and preserves other next steps',async()=>{
+  const f=await fixture();
+  for (const [status,reason,expected] of [
+    ['review','external_link_review',true],['review','duplicate_check_requires_review',true],['rejected','review_red',true],
+    ['pending','review_in_progress',false],['review','awaiting_activation',false],['review','operator_requested_reverification',false],
+    ['retry','review_red',false],['review','risk_evidence_unavailable',false],['approved','review_green',false],
+  ] as const) {
+    await sql`UPDATE provider_sumsub_enrollments SET status=${status},reason=${reason} WHERE external_user_id=${f.event.externalUserId}`;
+    expect((await f.service.status(f.coldkey)).support_review_required).toBe(expected);
   }
 });
