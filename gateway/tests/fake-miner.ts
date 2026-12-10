@@ -50,7 +50,8 @@ export interface MinerBehaviour {
   padLogprobs?: number;              // send this many logprob entries per real token (inflating the count)
   flood?: number;                    // send this many extra chunks per request
   emptyOnTraffic?: boolean;          // end customer streams with no chunk at all
-  rejectOnTraffic?: number;          // answer customer traffic with this model-server HTTP status (vLLM 400/413/422)
+  contextLimit?: number;
+  rejectOnTraffic?: number | string;          // answer customer traffic with this model-server HTTP status (vLLM 400/413/422)
   junkOnTraffic?: boolean;           // malformed tool calls, junk logprob entries and a second choice on customer traffic
   scriptOnTraffic?: (body: any) => object[];   // send exactly these chunk payloads on customer traffic, then done           // return garbage logprobs for greedy logprob requests that are not fingerprint probes
 }
@@ -71,7 +72,7 @@ export async function connectMiner(url: string, models: string[], b: MinerBehavi
     if (f.type === 'challenge') {
       const work = b.gpuWorkDevices && f.features?.includes('gpu_work_v1')
         ? {gpu_work_v1: true, gpu_work_devices: b.gpuWorkDevices} : {};
-      const hello = { hotkey, session_key: sessionKey, ...work, models: models.map(id => ({ id, max_concurrency: b.slots ?? 4 })), tier: b.tier };
+      const hello = { hotkey, session_key: sessionKey, ...work, models: models.map(id => ({ id, max_concurrency: b.slots ?? 4, ...(b.contextLimit === undefined ? {} : {max_model_len:b.contextLimit}) })), tier: b.tier };
       const signed = { ...hello, tier: b.signedTier ?? b.tier };
       ws.send(JSON.stringify({ type: 'hello', ...hello, version: b.version ?? 'test', open_gpu_pilot: !!b.openGpuEvidence, ...(b.gpu ? { gpu_class: b.gpu } : {}),
         signature: u8aToHex(sr25519Sign(helloMessage(f.nonce, signed), pair)) }));

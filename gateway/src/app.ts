@@ -207,7 +207,9 @@ export async function chat(deps: AppDeps, request: Request, zdr=false, free=fals
     const linked = deps.hub.linkedHotkeys(avoid);
     if (linked.size && !exclude) deps.metrics?.inc('kitani_subnet_self_linked_skips_total');
     const skip = linked.size ? new Set([...linked, ...(exclude ?? [])]) : exclude;
-    return deps.hub.pick(body.model,tiers,skip,allowed,affinityKey(body, customer),fastest,window && !exclude ? hot=>count(hot,'eligible') : undefined, priority);
+    if (deps.hub.contextFits?.(body.model, contextTokens, tiers, allowed, linked) === false)
+      throw new ApiError(400, 'Prompt exceeds max context for this model.', 'context_length_exceeded');
+    return deps.hub.pick(body.model,tiers,skip,allowed,affinityKey(body, customer),fastest,window && !exclude ? hot=>count(hot,'eligible') : undefined, priority, contextTokens);
   };
   if (!deps.hub.models(tiers).includes(body.model)) throw unavailable(`No subnet miner serves ${body.model}.`);
   if (Number(body.n ?? 1) !== 1) throw new ApiError(422, 'n must be 1.');
@@ -227,7 +229,8 @@ export async function chat(deps: AppDeps, request: Request, zdr=false, free=fals
     throw unavailable('Free input token limit could not be satisfied.');
   }
   try { maxOutput = await deps.context.checkContext(body.model, inputTokens, maxOutput, explicit); }
-  catch { throw unavailable('Request does not fit the subnet context window.'); }
+  catch (error) { if (error instanceof ApiError && error.status === 400) throw error; throw unavailable('Request does not fit the subnet context window.'); }
+  const contextTokens = (band?.ceiling ?? inputTokens) + maxOutput;
   if (zdr && deps.supportWindow) deps.supportWindow.zdrPicks++;
   const picked = await pick();
   if (picked) count(picked,'picked');
@@ -262,6 +265,7 @@ export async function chat(deps: AppDeps, request: Request, zdr=false, free=fals
   // Otherwise (another miner serves it, or fails differently, or none is left) the rejection counts as a miner fault,
   // so a miner cannot dodge work by answering 400.
   let rejected: {hotkey: string; status: string} | undefined;
+  let contextRejections = 0;
   const charge = () => { if (rejected) deps.hub.dispatchFault(rejected.hotkey, body.model); rejected = undefined; };
   for (let attempt = 0; attempt < 3 && hotkey && !abort.signal.aborted; attempt++) {
     tried.add(hotkey); tier = deps.hub.tierOf(hotkey) ?? tier;
@@ -285,8 +289,16 @@ export async function chat(deps: AppDeps, request: Request, zdr=false, free=fals
       served = true;
       break;
     } catch (error) {
-      if (free) throw unavailable('Free subnet capacity is unavailable.');
       const status = clientRejection(error);
+      if (status === '400' && (String(error).endsWith('upstream_400:context_length') ||
+          contextTokens > (deps.hub.contextLimit?.(hotkey, body.model) ?? Infinity))) {
+        charge();
+        contextRejections++;
+        deps.metrics?.inc('kitani_subnet_context_rejections_total');
+        hotkey = await pick(tried);
+        continue;
+      }
+      if (free) throw unavailable('Free subnet capacity is unavailable.');
       if (status && rejected?.status === status) {
         rejected = undefined;
         deps.metrics?.inc('kitani_subnet_client_rejections_total', { status });
@@ -299,7 +311,10 @@ export async function chat(deps: AppDeps, request: Request, zdr=false, free=fals
     }
   }
   charge();
-  if (!served || !hotkey) throw unavailable('Subnet miners did not respond.');
+  if (!served || !hotkey) {
+    if (contextRejections && contextRejections === tried.size) throw new ApiError(400, 'Prompt exceeds max context for this model.', 'context_length_exceeded');
+    throw unavailable('Subnet miners did not respond.');
+  }
   count(hotkey,'served');
   const minerHotkey = hotkey;
 
@@ -427,7 +442,7 @@ export function leaderboard(deps: AppDeps) {
     const miners = [...hotkeys].map(hotkey => {
       const o = online.get(hotkey), s = served.get(hotkey), st = closed?.stats[hotkey];
       return { hotkey, uid: uids?.[hotkey] ?? null, online: !!o, miner_version: o?.version ?? null, draining: o?.draining ?? false, tier: o?.tier ?? null, models: o?.models ?? [], online_since: o?.since ?? null,
-        epoch_requests: s?.requests ?? 0, gpu: o?.gpu ?? null, slots: o?.slots ?? {},
+        epoch_requests: s?.requests ?? 0, gpu: o?.gpu ?? null, slots: o?.slots ?? {}, dispatch_qualification: o?.dispatch_qualification ?? {},
         last_weight: weight.get(hotkey) ?? 0, last_uptime: st?.uptime ?? null, last_gated: st?.gated ?? null,
         ...(deps.rostersV2 ? { v2: deps.rostersV2.brief(hotkey) } : {}) };
     }).sort((a, b) => b.last_weight - a.last_weight || b.epoch_requests - a.epoch_requests || a.hotkey.localeCompare(b.hotkey));

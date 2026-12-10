@@ -8,7 +8,7 @@ export class RouteHealth {
       if(bucket.hour<=currentHour-24)continue;
       attempts+=bucket.attempts; failed+=bucket.failed; timed+=bucket.timed; totalMs+=bucket.totalMs;
     }
-    return {service_ms:timed>=5?totalMs/timed:null,deprioritized:attempts>=20&&failed/attempts>.01};
+    return {attempts, failed, failure_rate:attempts?failed/attempts:null, service_ms:timed>=5?totalMs/timed:null,deprioritized:attempts>=20&&failed/attempts>.01};
   }
   private pairs = new Map<string, {at: number; timeout: boolean; error: boolean; tps?: number; serviceMs?: number}[]>();
   constructor(private now = Date.now) {}

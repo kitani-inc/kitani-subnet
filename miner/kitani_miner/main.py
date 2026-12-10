@@ -127,12 +127,27 @@ class Miner:
                 self.probes.pop(sid, None)
         task.add_done_callback(finished)
 
+    async def refresh_context_limits(self, http: httpx.AsyncClient):
+        try:
+            response = await http.get(self.upstream + "/v1/models", timeout=5)
+            response.raise_for_status()
+            limits = {model["id"]: model.get("max_model_len") for model in response.json()["data"]}
+            for model in self.models:
+                model.pop("max_model_len", None)
+                limit = limits.get(self.upstream_models.get(model["id"], model["id"]))
+                if type(limit) is int and 0 < limit <= 2**53 - 1:
+                    model["max_model_len"] = limit
+        except (httpx.HTTPError, ValueError, KeyError, TypeError):
+            for model in self.models:
+                model.pop("max_model_len", None)
+
     async def run_once(self):
         session_key = secrets.token_hex(32)
         self.admitted = asyncio.get_running_loop().create_future()
         extra = {"ssl": self.ssl} if self.ssl and self.url.startswith("wss://") else {}
         async with websockets.connect(self.url, max_size=4_000_000, ping_interval=30, **extra) as ws, \
                 httpx.AsyncClient(timeout=httpx.Timeout(600, connect=10), headers=self.headers, verify=self.upstream_verify) as http:
+            await self.refresh_context_limits(http)
             send_lock = asyncio.Lock()
 
             async def send(frame):
@@ -261,7 +276,17 @@ class Miner:
                 body = {**body, "model": self.upstream_models[body["model"]]}
             async with http.stream("POST", self.upstream + "/v1/chat/completions", json=body) as r:
                 if r.status_code != 200:
-                    await send({"type": "error", "id": sid, "message": f"upstream_{r.status_code}"})
+                    message = f"upstream_{r.status_code}"
+                    if r.status_code == 400:
+                        prefix = bytearray()
+                        async for part in r.aiter_bytes(chunk_size=4096):
+                            prefix.extend(part)
+                            if len(prefix) >= 8192:
+                                break
+                        detail = prefix.decode(errors="replace").lower()
+                        if any(marker in detail for marker in ("maximum context length", "max_model_len", "context_length_exceeded")):
+                            message += ":context_length"
+                    await send({"type": "error", "id": sid, "message": message})
                     return
                 async for line in r.aiter_lines():
                     if not line.startswith("data:"):
