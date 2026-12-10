@@ -188,6 +188,10 @@ test('only legacy mismatch results are due for an immediate re-test on upgrade',
   await upgraded.refresh();
   expect(upgraded.due('a', QWEN, row.hardware)).toBe(true);
   await sql`UPDATE subnet_load_tests SET levels='[{"level":1,"comparison_version":4}]'::jsonb`;
+  const versionFour = tester(fleet, ['rtx5090']);
+  await versionFour.refresh();
+  expect(versionFour.due('a', QWEN, row.hardware)).toBe(true);
+  await sql`UPDATE subnet_load_tests SET levels='[{"level":1,"comparison_version":5}]'::jsonb`;
   const restarted = tester(fleet, ['rtx5090']);
   await restarted.refresh();
   expect(restarted.due('a', QWEN, row.hardware)).toBe(false);
@@ -271,7 +275,9 @@ test('a disputed open-peer verdict records an inconclusive attempt and leaves pr
 test('an unchecked or entirely different hardware panel cannot corroborate a negative verdict', () => {
   expect(comparableWitness('rtxpro6000', null, 'rtxpro6000')).toBe(false);
   expect(comparableWitness('rtxpro6000', 'rtx5090', 'rtxpro5000')).toBe(false);
-  expect(comparableWitness('rtxpro6000', 'rtx5090', 'rtxpro6000')).toBe(true);
+  expect(comparableWitness('rtxpro6000', 'rtx5090', 'rtxpro6000')).toBe(false);
+  expect(comparableWitness('rtxpro6000', 'rtxpro6000', 'rtxpro6000')).toBe(true);
+  expect(comparableWitness('rtxpro6000,rtxpro6000', 'rtxpro6000', 'rtxpro6000')).toBe(false);
 });
 
 test('an open peer alone or a split pair cannot zero a miner; matching independent witnesses can', async () => {

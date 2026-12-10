@@ -1,5 +1,5 @@
 import {moderateFreeBatch} from './free-moderation';
-import { CLASS_UNITS, DECODE_FLOORS, LOAD, LoadTester, comparableWitness, corroboratePeer, hardwareKey, parseTable, type Referee } from './load-test';
+import { CLASS_UNITS, DECODE_FLOORS, LOAD, LoadTester, comparableWitness, corroboratePeer, supportsNegativeVerdict, hardwareKey, parseTable, type Referee } from './load-test';
 import { PaidRosters } from './paid-roster';
 import { PaidRostersV2, classKey, personMap } from './roster-v2';
 import { V2 } from './emissions-v2';
@@ -332,7 +332,9 @@ if (loadTable?.ok && process.env.KITANI_LOAD_TESTS !== 'off') {
     const sample = (body.messages as {content: string}[])[0].content.match(/reference ([a-f0-9]+)/)?.[1];
     if (reference) {
       console.info(JSON.stringify({event: 'load_test_referee', model, sample, source: 'reference_url'}));
-      return reference(body);
+      // The shared reference has no verified like-for-like GPU configuration.
+      const chunks = await reference(body).catch(() => null);
+      if (chunks && !supportsNegativeVerdict(chunks, observed)) return chunks;
     }
     const sessions = hub.loadTestView();
     const identity = (owner: string) => persons.get(owner) ?? owner;
@@ -342,21 +344,22 @@ if (loadTable?.ok && process.env.KITANI_LOAD_TESTS !== 'off') {
     const ips = new Set(tested.map(m => m.ip));
     const free = sessions.filter(m => !exclude.has(m.hotkey) && m.owner && m.ip && !owners.has(identity(m.owner)) && !ips.has(m.ip) &&
       m.models.some(s => s.id === model && s.verified && !s.holding && s.max - s.active >= 2));
-    const pick = free.find(m => hub.teeVerified(m.hotkey)) ?? free[Math.floor(Math.random() * free.length)];
-    const attested = pick && hub.teeVerified(pick.hotkey);
-    console.info(JSON.stringify({event: 'load_test_referee', model, sample, source: pick ?
-      (attested ? 'attested_miner' : 'peer_owner') : 'unavailable', hotkey: pick?.hotkey}));
-    if (!pick) return null;
+    if (!free.length) return null;
+    const keys = [candidate, ...free.map(m => m.hotkey)];
+    const rows = await sql`SELECT h.hotkey, r.gpus FROM subnet_hardware_hosts h
+      JOIN LATERAL (SELECT ok,checked_at,gpus FROM subnet_hardware_results WHERE hotkey=h.hotkey AND mode='active'
+        ORDER BY checked_at DESC LIMIT 1) r ON r.ok AND r.checked_at>=greatest(h.registered_at,now()-interval '24 hours')
+      WHERE h.hotkey IN (SELECT jsonb_array_elements_text(${JSON.stringify(keys)}::text::jsonb))`;
+    const classes = new Map<string,string|null>(rows.map((r: any) => [r.hotkey, classKey(r.gpus)]));
+    const candidateClass = classes.get(candidate);
+    const matching = free.filter(m => candidateClass && classes.get(m.hotkey) === candidateClass);
+    const pool = matching.length ? matching : free;
+    const pick = pool.find(m => hub.teeVerified(m.hotkey)) ?? pool[Math.floor(Math.random() * pool.length)]!;
+    console.info(JSON.stringify({event: 'load_test_referee', model, sample,
+      source: hub.teeVerified(pick.hotkey) ? 'attested_miner' : 'peer_owner', hotkey: pick.hotkey}));
     const chunks = await hub.collect(pick.hotkey, body, 12);
-    if (attested) return chunks;
     return corroboratePeer(chunks, observed, async () => {
-      const alternatives = free.filter(m => identity(m.owner!) !== identity(pick.owner!) && m.ip !== pick.ip);
-      const keys = [candidate, pick.hotkey, ...alternatives.map(m => m.hotkey)];
-      const rows = await sql`SELECT h.hotkey, r.gpus FROM subnet_hardware_hosts h
-        JOIN LATERAL (SELECT ok,checked_at,gpus FROM subnet_hardware_results WHERE hotkey=h.hotkey AND mode='active'
-          ORDER BY checked_at DESC LIMIT 1) r ON r.ok AND r.checked_at>=greatest(h.registered_at,now()-interval '24 hours')
-        WHERE h.hotkey IN (SELECT jsonb_array_elements_text(${JSON.stringify(keys)}::text::jsonb))`;
-      const classes = new Map<string,string|null>(rows.map((r: any) => [r.hotkey, classKey(r.gpus)]));
+      const alternatives = matching.filter(m => identity(m.owner!) !== identity(pick.owner!) && m.ip !== pick.ip);
       const candidates = alternatives.filter(m => comparableWitness(classes.get(candidate), classes.get(pick.hotkey), classes.get(m.hotkey)));
       const witness = candidates[Math.floor(Math.random() * candidates.length)];
       const witnessChunks = witness ? await hub.collect(witness.hotkey, body, 12).catch(() => null) : null;
