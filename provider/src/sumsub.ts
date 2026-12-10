@@ -123,7 +123,33 @@ async function currentAgreement(tx:SQL,coldkey:string): Promise<(AgreementSigner
     ORDER BY s.signed_at DESC,s.application_id DESC LIMIT 1`;
   return row;
 }
-async function decision(config: SumsubConfig, client: ReturnType<typeof sumsubClient>, id:string, externalId:string, paired:boolean, agreement?:AgreementSigner): Promise<Decision> {
+// An upstream reviewer must already have approved this retry. Only the exact
+// prior applicant recorded when Kitani withdrew this coldkey's approval may match.
+async function priorRetryMatches(tx: SQL, coldkey: string, attempt: string, hits: any[], documents: any[],
+  client: ReturnType<typeof sumsubClient>, labels: any): Promise<boolean> {
+  if (!labels || !Object.values(labels).every(value => !Array.isArray(value) || !value.length)) return false;
+  if (hits.length!==1 || !/^[a-z0-9]{24}$/.test(hits[0]?.applicantId ?? '')) return false;
+  const id=hits[0].applicantId;
+  const [audit]=await tx`SELECT a.detail FROM provider_audit a JOIN provider_kyc_attempts t
+    ON t.id=${attempt} AND t.environment='production' AND t.coldkey=${coldkey}
+    WHERE a.action='requested_reverification' AND a.at<=t.created_at AND a.detail LIKE ${'%'+coldkey+'%'}
+    ORDER BY a.at DESC,a.id DESC LIMIT 1`;
+  if (!audit) return false;
+  let record;
+  try { record=JSON.parse(audit.detail); } catch { return false; }
+  const prior=record?.priorEnrollment;
+  if (record?.batch!=='zdr-reverification-20261209-26' || record?.coldkey!==coldkey || prior?.coldkey!==coldkey || prior?.applicant_id!==id ||
+    prior?.status!=='approved' || prior?.reason!=='review_green' || record.priorGrant?.status!=='verified' ||
+    record.priorGrant.verification_source!=='sumsub:production') return false;
+  const old=await client.applicant(id);
+  if (old?.id!==id || old.externalUserId!==prior.external_user_id || old.deleted || old.review?.reviewResult?.reviewAnswer!=='GREEN') return false;
+  const previous=(await client.approvedDocs(id))?.idDocs;
+  if (!Array.isArray(previous) || previous.length!==1 || documents.length!==1) return false;
+  const fields=['country','idDocType','number','dob','firstName','lastName'];
+  return fields.every(f=>typeof documents[0][f]==='string' && documents[0][f].trim() && documents[0][f]===previous[0]?.[f]) &&
+    (documents[0].middleName??'')===(previous[0]?.middleName??'');
+}
+async function decision(config: SumsubConfig, client: ReturnType<typeof sumsubClient>, id:string, externalId:string, paired:boolean, tx:SQL, coldkey:string, agreement?:AgreementSigner): Promise<Decision> {
   const applicant = await client.applicant(id);
   if (applicant?.id !== id || applicant.externalUserId !== externalId || applicant.type !== 'individual' || applicant.deleted === true || applicant.review?.levelName !== config.level) return hold('applicant_mismatch');
   const review = applicant.review;
@@ -135,9 +161,9 @@ async function decision(config: SumsubConfig, client: ReturnType<typeof sumsubCl
   // and the rejection labels in its webhook do not establish device risk.
   const risk = profileRisk(applicant.riskLabels,applicant.ipCountry,paired);
   if (risk.holdReason) return {...hold(risk.holdReason),risk};
-  return {...await documentDecision(config,client,id,agreement),risk};
+  return {...await documentDecision(config,client,id,agreement, (hits,docs)=>config.environment==='production' ? priorRetryMatches(tx,coldkey,externalId,hits,docs,client,applicant.riskLabels) : Promise.resolve(false)),risk};
 }
-async function documentDecision(config:SumsubConfig,client:ReturnType<typeof sumsubClient>,id:string,agreement?:AgreementSigner):Promise<Decision> {
+async function documentDecision(config:SumsubConfig,client:ReturnType<typeof sumsubClient>,id:string,agreement:AgreementSigner|undefined,priorMatch:(hits:any[],docs:any[])=>Promise<boolean>):Promise<Decision> {
   const approved = await client.approvedDocs(id);
   if (!Array.isArray(approved?.idDocs) || approved.idDocs.length > 20) return hold('missing_verified_document');
   const documents=approved.idDocs.filter((d:any)=>d && ['PASSPORT','ID_CARD','DRIVERS','RESIDENCE_PERMIT'].includes(d.idDocType));
@@ -159,7 +185,12 @@ async function documentDecision(config:SumsubConfig,client:ReturnType<typeof sum
     return check?.answer === 'GREEN' && (!check.checkType || check.checkType === 'SIMILAR_SEARCH')
       && (!detail?.answer || detail.answer === 'GREEN') && (hits == null || (Array.isArray(hits) && hits.length === 0));
   });
-  if (!clean) return hold('duplicate_check_requires_review');
+  if (!clean) {
+    const detail=checks[0]?.similarSearchInfo;
+    if (checks.length!==1 || (checks[0].checkType && checks[0].checkType!=='SIMILAR_SEARCH') ||
+        !Array.isArray(detail?.duplicateApplicantHits) || !await priorMatch(detail.duplicateApplicantHits,documents))
+      return hold('duplicate_check_requires_review');
+  }
   return {status:'approved',reason:'review_green',digests,names};
 }
 
@@ -258,7 +289,7 @@ export function createSumsub(sql:SQL, config:SumsubConfig | undefined, request?:
         else if (row.status==='review' && routingHolds.has(row.reason)) result=hold(row.reason);
         else if (erasedEvents.has(event.type)) result = hold('applicant_inactive');
         else {
-          try { result = await decision(config,client,event.applicantId,event.externalUserId,mobile.length>0,agreement); }
+          try { result = await decision(config,client,event.applicantId,event.externalUserId,mobile.length>0,tx,coldkey,agreement); }
           catch (error) {
             if (!(error instanceof HttpError && error.status === 503)) throw error;
             result = hold('upstream_unavailable');

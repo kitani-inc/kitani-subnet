@@ -36,6 +36,7 @@ async function fixture(environment:SumsubConfig['environment']='production', col
     identityKey:key,sandboxColdkeys:new Set([coldkey])};
   const applicant = {id,externalUserId:external,ipCountry:'USA',riskLabels:{device:[] as string[]},type:'individual',review:{levelName:'id-and-liveness',reviewStatus:'completed',reviewResult:{reviewAnswer:'GREEN'}},
     fixedInfo:{firstName:'Self',lastName:'Entered'}, info:{idDocs:[{number,country:'USA',idDocType:'PASSPORT',firstName:'Alex',lastName:'Example'}]}};
+  let previous:any;
   let duplicateResult:any = {checks:[{answer:'GREEN',similarSearchInfo:{answer:'GREEN',duplicateApplicantHits:[]}}]};
   let calls=0;
   const service=createSumsub(sql,config,async (url,init)=>{
@@ -46,6 +47,7 @@ async function fixture(environment:SumsubConfig['environment']='production', col
       expect(JSON.parse(body)).toEqual({userId:external,levelName:config.level,ttlInSecs:300});
       return Response.json({token:'synthetic-sdk-token',userId:external});
     }
+    if (previous && u.pathname.includes('/'+previous.id+'/')) return Response.json(u.pathname.endsWith('/info/idDocs')?previous.info:previous);
     if (u.pathname.endsWith('/info/idDocs')) {expect(u.searchParams.get('forApprovedImages')).toBe('true'); return Response.json({idDocs:applicant.info.idDocs});}
     return Response.json(u.pathname.includes('/checks/') ? duplicateResult : applicant);
   });
@@ -54,7 +56,7 @@ async function fixture(environment:SumsubConfig['environment']='production', col
   await sql`INSERT INTO provider_kyc_attempts(id,environment,coldkey,session_binding,expires_at,country)
     VALUES(${external},${environment},${coldkey},${'0'.repeat(64)},now()+interval '30 minutes','US')`;
   const activate = () => sql.begin(tx=>service.activate(tx,coldkey));
-  return {service,event,activate,coldkey,applicant,calls:()=>calls,duplicates:(d:any)=>{duplicateResult=d;}};
+  return {service,event,activate,coldkey,applicant,prior:(p:any)=>{previous=p;},calls:()=>calls,duplicates:(d:any)=>{duplicateResult=d;}};
 }
 
 test('environment, coldkey session and allowed sandbox accounts bound before issuing an embedded SDK token', async () => {
@@ -270,5 +272,24 @@ test('a country mismatch across all approved sessions combines only with indepen
     const [row]=await sql`SELECT country_comparison,network_risk_labels FROM provider_kyc_attempts WHERE id=${f.event.externalUserId}`;
     expect(row.country_comparison).toBe(expectedComparison);
     expect(row.network_risk_labels).toEqual([]);
+  }
+});
+
+test('only the exact forced prior approval can clear a self-match after a fresh GREEN',async()=>{
+  for(const scenario of ['clean','name','coldkey','signal','extra_hit','red']){
+    const f=await fixture(); await signed(f.coldkey);
+    Object.assign(f.applicant.info.idDocs[0]!,{dob:'1990-01-01'});
+    const old=structuredClone(f.applicant);old.id=randomBytes(12).toString('hex');old.externalUserId=randomUUID();
+    if(scenario==='name')old.info.idDocs[0]!.firstName='Other';
+    if(scenario==='signal')f.applicant.riskLabels.device=['multipleDevices'];
+    if(scenario==='red')f.applicant.review.reviewResult.reviewAnswer='RED';
+    f.prior(old);
+    const hits=[{applicantId:old.id}];if(scenario==='extra_hit')hits.push({applicantId:randomBytes(12).toString('hex')});
+    f.duplicates({checks:[{answer:'RED',similarSearchInfo:{answer:'RED',duplicateApplicantHits:hits}}]});
+    const record={batch:'zdr-reverification-20261209-26',coldkey:f.coldkey,priorEnrollment:{coldkey:scenario==='coldkey'?wallet():f.coldkey,applicant_id:old.id,
+      external_user_id:old.externalUserId,status:'approved',reason:'review_green'},priorGrant:{status:'verified',verification_source:'sumsub:production'}};
+    await sql`INSERT INTO provider_audit(actor,action,at,detail) VALUES('reviewer','requested_reverification',now()-interval '1 minute',${JSON.stringify(record)})`;
+    await f.service.webhook(eventRequest(f.event));
+    expect((await f.service.status(f.coldkey)).action==='activate').toBe(scenario==='clean');
   }
 });
