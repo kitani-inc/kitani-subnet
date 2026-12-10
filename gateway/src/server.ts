@@ -1,5 +1,5 @@
 import {moderateFreeBatch} from './free-moderation';
-import { CLASS_UNITS, DECODE_FLOORS, LOAD, LoadTester, comparableWitness, corroboratePeer, supportsNegativeVerdict, hardwareKey, parseTable, type Referee } from './load-test';
+import { CLASS_UNITS, DECODE_FLOORS, LOAD, LoadTester, comparableWitness, corroboratePeer, supportsPositiveVerdict, replayLoadBatch, hardwareKey, parseTable, type Referee } from './load-test';
 import { PaidRosters } from './paid-roster';
 import { PaidRostersV2, classKey, personMap } from './roster-v2';
 import { V2 } from './emissions-v2';
@@ -328,13 +328,14 @@ if (loadTable?.ok && process.env.KITANI_LOAD_TESTS !== 'off') {
   const refreshPersons = () => personMap(sql).then(p => { persons = p; }).catch(() => {});
   await refreshPersons(); setInterval(() => void refreshPersons(), 600_000).unref();
   // Referee for sampled outputs: the Kitani reference endpoint, else an attested miner, else an unrelated idle peer.
-  const referee: Referee = async (model, body, exclude, observed, candidate) => {
+  let replaying = false;
+  const referee: Referee = async (model, body, exclude, observed, candidate, batch) => {
     const sample = (body.messages as {content: string}[])[0].content.match(/reference ([a-f0-9]+)/)?.[1];
     if (reference) {
       console.info(JSON.stringify({event: 'load_test_referee', model, sample, source: 'reference_url'}));
       // The shared reference has no verified like-for-like GPU configuration.
       const chunks = await reference(body).catch(() => null);
-      if (chunks && !supportsNegativeVerdict(chunks, observed)) return chunks;
+      if (chunks && supportsPositiveVerdict(chunks, observed)) return chunks;
     }
     const sessions = hub.loadTestView();
     const identity = (owner: string) => persons.get(owner) ?? owner;
@@ -358,6 +359,39 @@ if (loadTable?.ok && process.env.KITANI_LOAD_TESTS !== 'off') {
     console.info(JSON.stringify({event: 'load_test_referee', model, sample,
       source: hub.teeVerified(pick.hotkey) ? 'attested_miner' : 'peer_owner', hotkey: pick.hotkey}));
     const chunks = await hub.collect(pick.hotkey, body, 12);
+    if (batch && batch.bodies.length > 1 && !supportsPositiveVerdict(chunks,observed)) {
+      const width = batch.bodies.length;
+      if (replaying || width > 8) return 'unconfirmed_peer_mismatch';
+      replaying = true;
+      try {
+        const replay = async (hotkey:string) => {
+          const live = hub.loadTestView();
+          const peer = live.find(m=>m.hotkey===hotkey);
+          if (!peer || peer.busy || peer.models.some(s=>s.active || s.holding) ||
+              !peer.models.some(s=>s.id===model && s.verified && s.max>=width)) return null;
+          // Keep another admitted route free in the witness tier. Never drain live requests for a replay.
+          if (!live.some(m=>m.hotkey!==hotkey && !exclude.has(m.hotkey) &&
+              hub.tierOf(m.hotkey)===hub.tierOf(hotkey) && !m.busy &&
+              m.models.some(s=>s.id===model && s.verified && !s.holding && s.active<s.max))) return null;
+          const hold = await hub.holdForCheck(hotkey,0);
+          try { return hold.idle ? await replayLoadBatch(hub,hotkey,batch) : null; }
+          finally { hold.release(); }
+        };
+        // A positive like-for-like replay resolves the idle/loaded disagreement. A
+        // negative needs a second independent, like-for-like loaded witness.
+        const peers = matching.filter(m=>!m.busy && !m.models.some(s=>s.active || s.holding) &&
+          m.models.some(s=>s.id===model && s.max>=width));
+        const first = peers.find(m=>m.hotkey===pick.hotkey) ?? peers[0];
+        if (!first) return 'unconfirmed_peer_mismatch';
+        const firstChunks = await replay(first.hotkey);
+        if (!firstChunks) return 'unconfirmed_peer_mismatch';
+        console.info(JSON.stringify({event:'load_test_matched_referee',model,sample,candidate,hotkey:first.hotkey,concurrency:width}));
+        return await corroboratePeer(firstChunks,observed,async()=>{
+          const witness=peers.find(m=>m.hotkey!==first.hotkey && identity(m.owner!)!==identity(first.owner!) && m.ip!==first.ip);
+          return witness ? replay(witness.hotkey) : null;
+        });
+      } finally { replaying = false; }
+    }
     return corroboratePeer(chunks, observed, async () => {
       const alternatives = matching.filter(m => identity(m.owner!) !== identity(pick.owner!) && m.ip !== pick.ip);
       const candidates = alternatives.filter(m => comparableWitness(classes.get(candidate), classes.get(pick.hotkey), classes.get(m.hotkey)));

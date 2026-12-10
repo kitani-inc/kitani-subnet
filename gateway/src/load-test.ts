@@ -115,7 +115,7 @@ export type Proven = {hotkey: string; model: string; proven: number; units: numb
 /** Latest conclusive test per hotkey and model before `at` (and no older than LOAD.maxAgeMs). Settlement and planning both read this. */
 export async function provenAt(sql: SQL, at: number): Promise<Map<string, Proven>> {
   const rows = await sql`SELECT DISTINCT ON (hotkey,model) hotkey,model,proven,units::float8 units,ceiling_units::float8 ceiling,tested_at,hardware,reason,
-    (reason='output_mismatch' AND (levels->0->>'comparison_version') IS DISTINCT FROM '7') AS legacy_mismatch
+    (reason='output_mismatch' AND (levels->0->>'comparison_version') IS DISTINCT FROM '8') AS legacy_mismatch
     FROM subnet_load_tests WHERE conclusive AND tested_at<${new Date(at)} AND tested_at>=${new Date(at - LOAD.maxAgeMs)}
     ORDER BY hotkey,model,tested_at DESC`;
   return new Map(rows.map((r: any) => [`${r.hotkey}|${r.model}`, {hotkey: r.hotkey, model: r.model, proven: Number(r.proven), units: Number(r.units),
@@ -135,7 +135,8 @@ export interface LoadTestHub {
   capacityObservation(hotkey: string): {uninterrupted(): boolean} | undefined;
 }
 /** Re-runs a synthetic request elsewhere (Kitani reference, attested miner, or an unrelated peer) and returns its chunks; null when no referee is available. */
-export type Referee = (model: string, body: Record<string, unknown>, exclude: ReadonlySet<string>, observed: Position[], candidate: string) => Promise<unknown[] | null | 'unconfirmed_peer_mismatch'>;
+export type ReplayBatch = {bodies: readonly Record<string, unknown>[]; offsets: readonly number[]; index: number};
+export type Referee = (model: string, body: Record<string, unknown>, exclude: ReadonlySet<string>, observed: Position[], candidate: string, batch?: ReplayBatch) => Promise<unknown[] | null | 'unconfirmed_peer_mismatch'>;
 
 /** Both negative witnesses must match the candidate's verified GPU configuration. */
 export function comparableWitness(candidate: string | null | undefined, first: string | null | undefined, second: string | null | undefined) {
@@ -155,6 +156,10 @@ function comparisonEvidence(referee: Position[], observed: Position[]) {
 export function supportsNegativeVerdict(chunks: unknown[], observed: Position[]) {
   const {verdict} = comparisonEvidence(positionsFromChunks(chunks).slice(0, 12), observed);
   return verdict === 'fail' || verdict === 'early_outside_top5';
+}
+
+export function supportsPositiveVerdict(chunks: unknown[], observed: Position[]) {
+  return comparisonEvidence(positionsFromChunks(chunks).slice(0,12),observed).verdict === 'pass';
 }
 
 /** Confirm a negative open-peer verdict independently. A split panel supplies no conclusive result. */
@@ -178,7 +183,7 @@ export async function corroboratePeer(first: unknown[], observed: Position[], ne
 export type Hardware = {key: string; classes: (string | null)[]};
 
 type Target = {hotkey: string; model: string; advertised: number; ceiling: number; hardware: string};
-type Sample = {body: Record<string, unknown>; positions: Position[]; level: number};
+type Sample = {body: Record<string, unknown>; positions: Position[]; level: number; batch: ReplayBatch};
 
 const TOPICS = ['a lighthouse keeper', 'a deep-sea survey', 'a mountain rail line', 'an orbital greenhouse', 'a desert observatory',
   'a river delta town', 'a glacier research camp', 'a night market', 'a cargo airship', 'a coral reef census'];
@@ -196,12 +201,13 @@ function syntheticBody(model: string, tokenBudget: number = LOAD.maxTokens, stag
   return minerRequest({model, temperature: 0, top_p: 1, seed: 0, messages: [{role: 'user', content}]}, tokenBudget);
 }
 
-async function runStream(hub: LoadTestHub, hotkey: string, body: Record<string, unknown>, signal: AbortSignal): Promise<StreamResult & {positions: Position[]; decodeStart?: number; decodeEnd?: number}> {
+async function runStream(hub: LoadTestHub, hotkey: string, body: Record<string, unknown>, signal: AbortSignal, observe?: (chunk:unknown)=>void): Promise<StreamResult & {positions: Position[]; decodeStart?: number; decodeEnd?: number}> {
   const start = performance.now();
   let first = -1, last = -1, tokens = 0, finished = false;
   const positions: Position[] = [];
   try {
     for await (const frame of hub.serveLoadTest(hotkey, body, signal)) {
+      observe?.(frame);
       const got = chunkPositions(frame);
       const c = (frame as {choices?: {delta?: Record<string, unknown>; finish_reason?: string}[]}).choices?.[0];
       const d = c?.delta;
@@ -220,6 +226,32 @@ async function runStream(hub: LoadTestHub, hotkey: string, body: Record<string, 
   if (!finished) return {ok: false, ttftMs: Infinity, tokens, decodeTps: 0, positions, reason: 'unfinished'};
   if (tokens < LOAD.minTokens || !(last > first)) return {ok: false, ttftMs: first, tokens, decodeTps: 0, positions, reason: 'too_few_tokens'};
   return {ok: true, ttftMs: first, tokens, decodeTps: (tokens - 1) / ((last - first) / 1000), positions, decodeStart: start + first, decodeEnd: start + last};
+}
+
+/** Replay only on a held, idle witness using the original local batch and start offsets. */
+export async function replayLoadBatch(hub: LoadTestHub, hotkey: string, batch: ReplayBatch) {
+  const guard = hub.capacityObservation(hotkey);
+  if (!guard?.uninterrupted()) return null;
+  const controller = new AbortController();
+  const chunks: unknown[] = [];
+  let positions = 0;
+  const timer = setTimeout(() => controller.abort(), LOAD.levelTimeoutMs);
+  const watcher = setInterval(() => { if (!guard.uninterrupted()) controller.abort(); },100);
+  try {
+    const results = await Promise.all(batch.bodies.map(async (body,index) => {
+      const delay = batch.offsets[index] - batch.offsets[0];
+      if (delay > 0) await Bun.sleep(delay);
+      if (controller.signal.aborted) return null;
+      return runStream(hub,hotkey,body,controller.signal,index===batch.index ? frame => {
+        if (positions >= 12) return;
+        const entries = chunkPositions(frame).length;
+        if (entries) { chunks.push(frame); positions += entries; }
+      } : undefined);
+    }));
+    if (!guard.uninterrupted() || controller.signal.aborted || positions < 8 ||
+        results.some(r=>!r?.ok) || Math.max(...results.map(r=>r!.decodeStart!)) >= Math.min(...results.map(r=>r!.decodeEnd!))) return null;
+    return chunks;
+  } finally { clearTimeout(timer); clearInterval(watcher); controller.abort(); }
 }
 
 export type LoadTestRecord = {hotkey: string; model: string; conclusive: boolean; proven: number; units: number; ceiling: number; advertised: number;
@@ -259,7 +291,7 @@ export class LoadTester {
 
   async refresh() { this.latest = await provenAt(this.sql, this.now() + 1); }
   private async compareSample(target: Target, sample: Sample, exclude: Set<string>) {
-    const chunks = await this.referee(target.model, sample.body, exclude, sample.positions, target.hotkey).catch(() => null);
+    const chunks = await this.referee(target.model, sample.body, exclude, sample.positions, target.hotkey, sample.batch).catch(() => null);
     if (chunks === 'unconfirmed_peer_mismatch') return chunks;
     if (!chunks) return 'unavailable';
     const trusted = positionsFromChunks(chunks).slice(0, 12);
@@ -417,7 +449,7 @@ export class LoadTester {
             if (ok.length) {
               const take = (): Sample => {
                 const [pick] = ok.splice(randomInt(ok.length), 1);
-                return {body: j.bodies[pick.k], positions: pick.x.positions, level: j.level};
+                return {body: j.bodies[pick.k], positions: pick.x.positions, level: j.level, batch:{bodies:j.bodies,offsets:streams.map(x=>x.offset),index:pick.k}};
               };
               const primary = take();
               st.samples.push({...primary, reserve: ok.length ? take() : undefined});
@@ -473,7 +505,7 @@ export class LoadTester {
         records.push(rec);
         await this.sql`INSERT INTO subnet_load_tests(hotkey,model,tested_at,conclusive,proven,units,ceiling_units,advertised,hardware,reason,output_check,levels,group_hotkeys)
           VALUES(${t.hotkey},${t.model},${new Date(this.now())},${conclusive},${proven},${units},${t.ceiling},${t.advertised},${t.hardware},${rec.reason},${output},
-          ${JSON.stringify(s.levels.map((level, i) => i === 0 && output === 'fail' ? {...level, comparison_version: 7} : level))}::text::jsonb,${JSON.stringify(keys)}::text::jsonb)`;
+          ${JSON.stringify(s.levels.map((level, i) => i === 0 && output === 'fail' ? {...level, comparison_version: 8} : level))}::text::jsonb,${JSON.stringify(keys)}::text::jsonb)`;
         const k = `${t.hotkey}|${t.model}`;
         this.next.set(k, conclusive ? this.now() + LOAD.retestMinMs + randomInt(LOAD.retestMaxMs - LOAD.retestMinMs) : this.now() + LOAD.inconclusiveRetryMs);
         if (conclusive) this.dueSince.delete(t.hotkey);
