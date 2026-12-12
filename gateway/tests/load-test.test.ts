@@ -366,7 +366,8 @@ test('staggering avoids shared prefill while still requiring overlapping decode'
   expect(staggered!.levels.at(-1)!.start_offsets_ms![3]).toBeGreaterThanOrEqual(20);
   fleet.serialize = true;
   const [serialized] = await make().runGroup([target('a',1,4)]);
-  expect(serialized!.proven).toBe(1);
+  expect(serialized).toMatchObject({proven:1,conclusive:false});
+  expect((await provenAt(sql,Date.now()+1000)).get('a|'+QWEN)?.proven).toBe(4);
   expect(serialized!.levels.at(-1)?.reason).toBe('decode_did_not_overlap');
 });
 

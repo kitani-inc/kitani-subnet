@@ -90,7 +90,7 @@ const quantile = (xs: number[], q: number) => {
   const s = [...xs].sort((a, b) => a - b);
   return s.length ? s[Math.min(s.length - 1, Math.max(0, Math.ceil(q * s.length) - 1))] : NaN;
 };
-export type LevelResult = {level: number; pass: boolean; reason?: string; completed: number; p95_ttft_ms: number | null; p10_decode_tps: number | null; start_offsets_ms?: number[]};
+export type LevelResult = {level: number; pass: boolean; reason?: string; completed: number; p95_ttft_ms: number | null; p10_decode_tps: number | null; start_offsets_ms?: number[]; planned_offsets_ms?: number[]};
 /** One level: all N streams complete, p95 TTFT within the bar, and the 10th-percentile stream at or above the decode floor. */
 export function evaluateLevel(level: number, streams: readonly StreamResult[], barMs: number, floorTps: number): LevelResult {
   const done = streams.filter(s => s.ok);
@@ -131,7 +131,7 @@ export type LoadTestMiner = {hotkey: string; ip?: string; owner?: string; models
 export interface LoadTestHub {
   loadTestView(): LoadTestMiner[];
   holdForCheck(hotkey: string, waitMs: number): Promise<{idle: boolean; release(): void}>;
-  serveLoadTest(hotkey: string, body: Record<string, unknown>, signal: AbortSignal): AsyncIterable<unknown>;
+  serveLoadTest(hotkey: string, body: Record<string, unknown>, signal: AbortSignal, onSend?: (at:number)=>void): AsyncIterable<unknown>;
   capacityObservation(hotkey: string): {uninterrupted(): boolean} | undefined;
 }
 /** Re-runs a synthetic request elsewhere (Kitani reference, attested miner, or an unrelated peer) and returns its chunks; null when no referee is available. */
@@ -227,12 +227,12 @@ function syntheticBody(model: string, tokenBudget: number = LOAD.maxTokens, stag
   return minerRequest({model, temperature: 0, top_p: 1, seed: 0, messages: [{role: 'user', content}]}, tokenBudget);
 }
 
-async function runStream(hub: LoadTestHub, hotkey: string, body: Record<string, unknown>, signal: AbortSignal, observe?: (chunk:unknown)=>void): Promise<StreamResult & {positions: Position[]; decodeStart?: number; decodeEnd?: number}> {
-  const start = performance.now();
+async function runStream(hub: LoadTestHub, hotkey: string, body: Record<string, unknown>, signal: AbortSignal, observe?: (chunk:unknown)=>void, onSend?: (at:number)=>void): Promise<StreamResult & {positions: Position[]; decodeStart?: number; decodeEnd?: number}> {
+  let start = performance.now();
   let first = -1, last = -1, tokens = 0, finished = false;
   const positions: Position[] = [];
   try {
-    for await (const frame of hub.serveLoadTest(hotkey, body, signal)) {
+    for await (const frame of hub.serveLoadTest(hotkey, body, signal, at=>{start=at;onSend?.(at);})) {
       observe?.(frame);
       const got = chunkPositions(frame);
       const c = (frame as {choices?: {delta?: Record<string, unknown>; finish_reason?: string}[]}).choices?.[0];
@@ -454,9 +454,11 @@ export class LoadTester {
           try {
             results = await Promise.all(order.map(async (o, index) => {
               if (index && gap) await Bun.sleep(index * gap);
-              const offset = Math.round(performance.now() - scheduledAt);
+              let offset = Math.round(performance.now() - scheduledAt);
               if (ctrl.signal.aborted) return {ok:false, ttftMs:Infinity, tokens:0, decodeTps:0, positions:[], offset, reason:'aborted'};
-              return {...await runStream(this.hub, group[jobs[o.job].i].hotkey, jobs[o.job].bodies[o.k], ctrl.signal), offset};
+              const result = await runStream(this.hub, group[jobs[o.job].i].hotkey, jobs[o.job].bodies[o.k], ctrl.signal,undefined,
+                at=>{offset=Math.round(at-scheduledAt);});
+              return {...result,offset};
             }));
           } finally { clearTimeout(timer); clearInterval(watch); ctrl.abort(); }
           // Customer work or a disconnect during the level is missing evidence, not a failure.
@@ -465,12 +467,13 @@ export class LoadTester {
             const streams = order.map((o, x) => o.job === n ? results[x] : undefined).filter(Boolean) as typeof results;
             const r = evaluateLevel(j.level, streams, this.barMs, (this.o.floors ?? DECODE_FLOORS)[group[j.i].model] ?? 12);
             r.start_offsets_ms = streams.map(stream => stream.offset);
+            r.planned_offsets_ms = order.flatMap((o,k)=>o.job===n?[k*gap]:[]);
             if (r.pass && j.level > 1 && Math.max(...streams.map(stream => stream.decodeStart!)) >= Math.min(...streams.map(stream => stream.decodeEnd!))) {
               r.pass = false;
               r.reason = 'decode_did_not_overlap';
             }
             const st = state[j.i];
-            if (!live.includes(j.i)) { if (!r.pass) st.levels.push({...r, reason: 'contended'}); return; }
+            if (!live.includes(j.i)) { if (!r.pass) st.levels.push({...r, reason: r.reason==='decode_did_not_overlap' ? r.reason : 'contended'}); return; }
             st.levels.push(r);
             const ok = streams.map((x, k) => ({x, k})).filter(y => y.x.ok && y.x.positions.length >= 8);
             if (ok.length) {
@@ -490,7 +493,12 @@ export class LoadTester {
         const s = state[i];
         let proven = provenLevel(s.levels);
         let output: LoadTestRecord['output_check'] = 'skipped', reason: string | null = s.levels.find(l => !l.pass)?.reason ?? null;
-        let conclusive = !interrupted;
+        // Lack of overlapping decode cannot isolate a dispatch delay, short output,
+        // or a serialized worker. It proves no new level and cannot erase a
+        // previous conclusive result. The normal inconclusive retry is 30 min.
+        const overlapMissing = s.levels.some(l=>l.reason==='decode_did_not_overlap');
+        let conclusive = !interrupted && !overlapMissing;
+        if (overlapMissing) reason = 'decode_did_not_overlap';
         if (conclusive && proven > 0) {
           // Two sampled outputs: one from the highest passed level, one at random. Both must agree with the referee.
           const top = s.samples.filter(x => x.level === proven), rest = s.samples.filter(x => x.level <= proven);
@@ -537,7 +545,7 @@ export class LoadTester {
         this.next.set(k, conclusive ? this.now() + LOAD.retestMinMs + randomInt(LOAD.retestMaxMs - LOAD.retestMinMs) : this.now() + LOAD.inconclusiveRetryMs);
         if (conclusive) this.dueSince.delete(t.hotkey);
         this.log({event: 'load_test', hotkey: t.hotkey, model: t.model, conclusive, proven, units, ceiling: t.ceiling, reason: rec.reason, output_check: output,
-          levels: s.levels.map(l => `${l.level}:${l.pass ? 'ok' : l.reason}`), start_offsets_ms: s.levels.map(l=>l.start_offsets_ms), group: keys.length});
+          levels: s.levels.map(l => `${l.level}:${l.pass ? 'ok' : l.reason}`), start_offsets_ms: s.levels.map(l=>l.start_offsets_ms), planned_offsets_ms: s.levels.map(l=>l.planned_offsets_ms), group: keys.length});
       }
       await this.refresh();
       return records;
