@@ -550,8 +550,11 @@ test('v2 settlement: self-traffic earns $0, one customer counts at most 25%, pen
   for (const h of ['m1', 'm2']) await sql`INSERT INTO subnet_load_tests(hotkey,model,tested_at,conclusive,proven,units,ceiling_units,advertised,hardware,output_check,levels,group_hotkeys)
     VALUES(${h},${QWEN},${new Date(epoch * ms - 3600000)},true,4,1,1,4,'hw','pass','[]'::jsonb,'[]'::jsonb)`;
   for (const n of [epoch, epoch + 1]) await sql`INSERT INTO subnet_reward_quotes VALUES(${n},100000000,${new Date(n * ms - 1000)},100,20)`;
-  // m2 was offline in the previous signed epoch, so its credit this epoch is pending.
-  await sql`INSERT INTO subnet_epochs(epoch,payload,signature) VALUES(${epoch - 1},${JSON.stringify({stats: {m1: {uptime: 1, gated: false}}})},'x')`;
+  // A single uncorroborated disagreement gated m2 in a past signed epoch.
+  const signedPayload = JSON.stringify({stats: {m1: {uptime: 1, gated: false}, m2: {uptime: 1, gated: true}}});
+  await sql`INSERT INTO subnet_epochs(epoch,payload,signature) VALUES(${epoch - 1},${signedPayload},'x')`;
+  const [failed] = await sql`INSERT INTO subnet_checks(hotkey,epoch,kind,ok,model,detail)
+    VALUES('m2',${epoch - 1},'verifier',false,${QWEN},'disagreed_with_majority') RETURNING id`;
   const checks = [['m1', A], ['m2', B], ['t1', '5' + 'e'.repeat(47)], ['t2', '5' + 'f'.repeat(47)], ['t3', '5' + 'g'.repeat(47)]]
     .map(([hotkey, owner]) => ({hotkey, kind: 'liveness', ok: true, detail: 'miner_version=0.2.5;readiness_v1=' + owner + ',100'}));
   const stats = Object.fromEntries(checks.map(c => [c.hotkey, {uptime: 1, gated: false}]));
@@ -578,6 +581,13 @@ test('v2 settlement: self-traffic earns $0, one customer counts at most 25%, pen
   expect([...await sql`SELECT hotkey,pending_micro_usd::int p FROM subnet_capacity_vesting WHERE epoch=${epoch}`]).toEqual([{hotkey: 'm2', p: 37500000}]);
   const [t1] = await sql`SELECT gross_cash::int g,usage_value::int u FROM subnet_reward_accounts WHERE epoch=${epoch} AND hotkey='t1'`;
   expect(t1).toEqual({g: 40000000, u: 6250000});             // refunds are priced at the fraction actually credited
+  const preview = () => rewardSettlement(sql, epoch, ms, 'burn', stats, false, countVersionSamples(checks), {from: epoch - 5, checks},
+    ['v2-self'], undefined, undefined, undefined, undefined, epoch);
+  await sql`INSERT INTO subnet_verifier_reviews(check_id,reason,restore_vesting) VALUES(${failed.id},'No corroborating evidence',true)`;
+  expect((await preview()).summary).toMatchObject({capacity_pending_micro_usd: 0});
+  expect((await sql`SELECT payload,signature FROM subnet_epochs WHERE epoch=${epoch - 1}`)[0]).toEqual({payload: signedPayload, signature: 'x'});
+  await sql`INSERT INTO subnet_checks(hotkey,epoch,kind,ok,model,detail) VALUES('m2',${epoch - 1},'verify',false,${QWEN},'spread_mismatch')`;
+  expect((await preview()).summary).toMatchObject({capacity_pending_micro_usd: 37500000});
   // Next epoch, no new assignment: the published one carries forward. m2 has an outage and loses only its pending credit.
   await sql`INSERT INTO subnet_epochs(epoch,payload,signature) VALUES(${epoch},${JSON.stringify({scoring: 'capacity_v3', stats})},'x')`;
   const next = await settle(epoch + 1, {...stats, m2: {uptime: .5, gated: false}});
@@ -737,4 +747,16 @@ test('v2 evidence carry-over from the database: same class, new test at or above
   expect(eligible.some(c=>c.hotkey===cases[0][0] || c.hotkey===cases[1][0])).toBe(false);
   expect(progress.get(cases[0][0])).toContain('failed verification');
   expect(progress.get(cases[1][0])).toContain('failed verification');
+
+  const hotkey = cases[2][0];
+  const [disagreement] = await sql`INSERT INTO subnet_checks(hotkey,epoch,kind,ok,model,detail,created_at)
+    VALUES(${hotkey},1,'verifier',false,${QWEN},'disagreed_with_majority',${new Date(now-H/2)}) RETURNING id`;
+  const candidates = () => rosterCandidatesV2(sql, live, now, new Map(), {livenessSeconds:300,wallets:[]});
+  const epochs = new Epochs(sql, '22'.repeat(32), 132, 360, 'burn', () => now);
+  expect((await candidates()).some(c => c.hotkey === hotkey)).toBe(false);
+  expect(await epochs.eligible(hotkey, 0)).toBe(false);
+  await sql`INSERT INTO subnet_verifier_reviews(check_id,reason) VALUES(${disagreement.id},'No corroborating evidence')`;
+  expect((await candidates()).some(c => c.hotkey === hotkey)).toBe(true);
+  expect(await epochs.eligible(hotkey, 0)).toBe(true);
+  expect((await sql`SELECT ok FROM subnet_checks WHERE id=${disagreement.id}`)[0].ok).toBe(false);
 });

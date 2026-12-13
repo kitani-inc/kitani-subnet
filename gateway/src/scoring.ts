@@ -171,8 +171,9 @@ export class Epochs {
   // SpotStore: spot-check verifiers must be long-running with a clean record.
   async eligible(hotkey: string, minAgeMs = 7 * 86_400_000, lookbackMs = 30 * 86_400_000) {
     const [row] = await this.sql`SELECT MIN(created_at) AS first_seen,
-        COUNT(*) FILTER (WHERE NOT ok AND kind <> 'liveness' AND COALESCE(detail,'') NOT LIKE 'admission:%' AND created_at > ${new Date(this.now() - lookbackMs)})::int AS failures
-      FROM subnet_checks WHERE hotkey=${hotkey}`;
+        COUNT(*) FILTER (WHERE NOT ok AND kind <> 'liveness' AND COALESCE(detail,'') NOT LIKE 'admission:%' AND created_at > ${new Date(this.now() - lookbackMs)}
+          AND NOT EXISTS (SELECT 1 FROM subnet_verifier_reviews r WHERE r.check_id=c.id AND c.kind='verifier' AND c.detail='disagreed_with_majority'))::int AS failures
+      FROM subnet_checks c WHERE hotkey=${hotkey}`;
     return !!row?.first_seen && new Date(row.first_seen).getTime() <= this.now() - minAgeMs && Number(row.failures) === 0;
   }
   async record(hotkey: string, kind: 'spot' | 'verifier', ok: boolean, model: string, detail?: string) {
@@ -188,7 +189,8 @@ export class Epochs {
     const [existing] = await this.sql`SELECT payload,signature FROM subnet_epochs WHERE epoch=${epoch}`;
     if (existing) return { payload: existing.payload as string, signature: existing.signature as string };
     const checks = await this.sql`SELECT hotkey,CASE WHEN detail LIKE 'admission:%' THEN 'admission' ELSE kind END AS kind,ok,capacity_identity_eligible,CASE WHEN kind='liveness' THEN detail END AS detail
-      FROM subnet_checks WHERE epoch=${epoch}`;
+      FROM subnet_checks c WHERE epoch=${epoch}
+      AND NOT EXISTS (SELECT 1 FROM subnet_verifier_reviews r WHERE r.check_id=c.id AND c.kind='verifier' AND c.detail='disagreed_with_majority' AND NOT c.ok)`;
     if (this.hardwareRequired && epoch >= this.hardwareRequired.from) {
       const epochMs = this.epochBlocks * 12_000;
       const passed = await this.hardwareRequired.passed(new Date(epoch * epochMs - 24 * 3600_000), new Date((epoch + 1) * epochMs));

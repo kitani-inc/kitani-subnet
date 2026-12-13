@@ -445,6 +445,31 @@ test('spot checks catch a miner that runs the real model only for known probes',
   const weights = JSON.parse((await epochs.latest()).payload).weights.map((w: any) => w.hotkey);
   expect(weights).not.toContain(cheater.hotkey);
 });
+test('spot replays skip busy miners and yield the last available slot to paid traffic', async () => {
+  const {m: origin} = await join_(open);
+  const behavior = {...honest, slots: 1, stall: false};
+  const {m: peer} = await join_(behavior);
+  hub['o'].allowSameIpPeers = true;
+  behavior.stall = true;
+  const prompt = 'spot replay fixture';
+  const replayBody = {...msg, messages: [{role: 'user', content: prompt}]};
+  const abort = new AbortController();
+  const active = hub.serve(peer.hotkey, msg, abort.signal).next().catch(() => undefined);
+  try {
+    expect(hub.peers(MODEL, origin.hotkey, 'open', true)).not.toContain(peer.hotkey);
+    expect(await hub.collectIdlePeer(peer.hotkey, origin.hotkey, 'open', replayBody, 5)).toEqual([]);
+  } finally {
+    abort.abort();
+    await active;
+  }
+  const replays = () => peer.events.filter(f => f.type === 'serve' && f.body.messages[0].content === prompt);
+  const replay = hub.collectIdlePeer(peer.hotkey, origin.hotkey, 'open', replayBody, 5).catch(() => []);
+  for (let i = 0; i < 60 && !replays().length; i++) await Bun.sleep(5);
+  expect(replays()).toHaveLength(1);
+  behavior.stall = false;
+  expect((await chat(msg, INTERNAL, 'private')).status).toBe(200);
+  expect(await replay).toEqual([]);
+});
 test('a miner that leaves out logprobs on customer traffic is gated and loses the model', async () => {
   const { m: dodger } = await join_({ ...open, omitLogprobsOnTraffic: true });
   expect(dodger.events.at(-1).type).toBe('admit');                       // probes get logprobs
