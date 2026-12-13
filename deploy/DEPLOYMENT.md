@@ -65,6 +65,13 @@ and `/v1/subnet/epochs/latest` older than two epochs.
 TLS on :8443, no TEE, no chain), then tests a Python miner over `wss://`, completions over `https://`,
 that `/metrics` is not public, and a graceful drain.
 
+### Spot verifier reviews
+
+Apply `gateway/schema/111-verifier-reviews.sql` as the database owner before deploying the gateway.
+An operator may append a review for an exact `disagreed_with_majority` verifier check ID after reviewing the evidence.
+Set `restore_vesting` only when the signed uptime and contemporaneous hardware, ban and integrity records establish that this was the only reason for the gate.
+The review affects future eligibility and vesting calculations. Signed epochs, settled payouts and published rosters are retained.
+
 ### Operator capacity audits
 
 With automatic pair checks enabled, the gateway container exposes a private Unix

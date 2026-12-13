@@ -86,6 +86,7 @@ interface Session {
   ip: string; tier: Tier; owner?: string;
   draining?: boolean; ordinaryStarts?: number;
   essayAudit?: { controller: AbortController; pauseRouting: boolean };
+  spotReplay?: AbortController;
   observers?: Set<{meter: PassivePair; active: () => number; stop: (reason:string)=>void; signal: AbortSignal}>;
   nextStreamHold?: number;
   hello?: Hello; attestedAt?: number; verdict?: Verdict; servingSince?: number;
@@ -125,6 +126,7 @@ export class Hub {
     if (!s) return;
     for (const watch of s.observers ?? []) watch.stop('session_changed');
     s.essayAudit?.controller.abort('session_changed');
+    s.spotReplay?.abort('session_changed');
     this.o.gpuWorkPilot?.interrupt(socket);
     s.state = 'closed';
     this.sessions.delete(socket);
@@ -149,6 +151,7 @@ export class Hub {
         if (s.state === 'serving') {
           for (const watch of s.observers ?? []) watch.stop('miner_draining');
           s.essayAudit?.controller.abort('miner_draining');
+          s.spotReplay?.abort('miner_draining');
           this.o.gpuWorkPilot?.interrupt(socket);
           s.draining = true;
           this.reportDrain(s);
@@ -747,6 +750,7 @@ export class Hub {
   async holdForCheck(hotkey: string, waitMs: number): Promise<{ idle: boolean; release(): void }> {
     const s = this.byHotkey.get(hotkey);
     if (!s) return { idle: false, release() {} };
+    s.spotReplay?.abort('check_started');
     const slots = [...s.models.values()].filter(m => !m.holding);
     for (const m of slots) m.holding = true;
     const until = this.now() + waitMs;
@@ -762,12 +766,34 @@ export class Hub {
 
   /** Other serving miners that could re-run a request for `model`: never the miner itself or anyone
    *  on the same IP. A private-tier request is only ever re-run inside another TEE. */
-  peers(model: string, exclude: string, requestTier: Tier): string[] {
+  peers(model: string, exclude: string, requestTier: Tier, idleOnly = false): string[] {
     const self = this.byHotkey.get(exclude);
     if (!self) return [];
     return [...this.byHotkey.values()].filter(s => s.state === 'serving' && !s.draining && this.ownerOf(s.hello!.hotkey) !== this.ownerOf(exclude)
       && s.models.get(model)?.verified && (this.o.allowSameIpPeers || !self?.ip || s.ip !== self.ip)
+      && (!idleOnly || this.spotIdle(s))
       && (requestTier === 'open' || s.tier === 'private')).map(s => s.hello!.hotkey);
+  }
+
+  private spotIdle(s: Session) {
+    return !s.spotReplay && !s.essayAudit && [...s.models.values()].every(m => !m.active && !m.holding);
+  }
+
+  /** A spot replay must start idle and yields to other work, including paid traffic on the last route. */
+  async collectIdlePeer(hotkey: string, origin: string, tier: Tier, body: Frame, positions: number): Promise<unknown[]> {
+    const peer = this.byHotkey.get(hotkey);
+    if (!peer || !this.peers(body.model, origin, tier, true).includes(hotkey) || isBlockedMiner(hotkey, peer.owner)) return [];
+    const replay = new AbortController();
+    peer.spotReplay = replay;
+    const deadline = setTimeout(() => replay.abort(), this.o.requestTimeoutMs ?? 120_000);
+    try {
+      // Use the existing preemptible slot so a paid dispatch can reclaim a one-slot miner.
+      const chunks = await this.collectFrom(peer, body, positions, replay.signal, {free: () => true});
+      return replay.signal.aborted ? [] : chunks;
+    } finally {
+      clearTimeout(deadline);
+      delete peer.spotReplay;
+    }
   }
 
   /** Run a request on a specific miner and collect its chunks (probes, spot checks), stopping (and
@@ -775,9 +801,13 @@ export class Hub {
   async collect(hotkey: string, body: Frame, positions = Infinity): Promise<unknown[]> {
     const s = this.byHotkey.get(hotkey);
     if (!s || s.state !== 'serving') throw new Error('miner_unavailable');
+    return this.collectFrom(s, body, positions);
+  }
+
+  private async collectFrom(s: Session, body: Frame, positions: number, signal?: AbortSignal, priority?: DispatchPriority) {
     const chunks: unknown[] = [];
     let seen = 0;
-    for await (const c of this.run(s, body)) { chunks.push(c); seen += chunkPositions(c).length; if (seen >= positions) break; }
+    for await (const c of this.run(s, body, signal, undefined, false, priority)) { chunks.push(c); seen += chunkPositions(c).length; if (seen >= positions) break; }
     return chunks;
   }
 
@@ -828,6 +858,8 @@ export class Hub {
       const eligible = free(s.hello!.hotkey, body.model);
       if (s.essayAudit || slot.holding || eligible === false || (eligible === undefined && slot.max-slot.active < Math.ceil(slot.max/2))) throw new Error('free_capacity_unavailable');
     }
+    const spotReplay = s.spotReplay !== undefined && s.spotReplay.signal === signal;
+    if (!spotReplay) s.spotReplay?.abort('other_work_started');
     if (priority === 'paid' && slot.active === slot.max) slot.freeWork?.values().next().value?.();
     if (slot.active >= slot.max - (capacityProbe === true ? 1 : 0)) throw new Error('miner_busy');
     // A customer already selected before the hold, or a scheduled integrity check, gets priority.
@@ -857,7 +889,8 @@ export class Hub {
       st.chunks.length = 0; st.sizes.length = 0; st.error = 'free_preempted'; onAbort();
     };
     if (free) (slot.freeWork ??= new Set()).add(preempt);
-    signal?.addEventListener('abort', onAbort, { once: true });
+    const abort = spotReplay ? preempt : onAbort;
+    signal?.addEventListener('abort', abort, { once: true });
     const timeout = this.o.requestTimeoutMs ?? 120_000;
     const sent = performance.now();
     let firstAt = 0, lastAt = 0, firstTokens = 0, finished = false;
@@ -906,7 +939,7 @@ export class Hub {
         this.routeHealth.record(st.hotkey + '|' + body.model, timeout, !!error, tps, normalized);
         }
       }
-      signal?.removeEventListener('abort', onAbort);
+      signal?.removeEventListener('abort', abort);
       clearTimeout(st.idle); clearTimeout(deadline);
       if (!st.done) cancel();  // consumer stopped early
       this.streams.delete(id); slot.freeWork?.delete(preempt); if (!released) slot.active--; this.reportDrain(s);

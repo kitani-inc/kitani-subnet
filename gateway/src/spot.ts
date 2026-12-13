@@ -6,18 +6,18 @@ import { agreement, MIN_SPOT_POSITIONS, DEFAULT_THRESHOLDS, greedy, minerRequest
  * Spot checks: a random share of real requests is re-run by another miner (a "verifier") and the
  * token distributions compared. Verifiers are long-running miners with a clean record, chosen by the
  * gateway at random; they never pick their work, never check themselves or a miner on their IP, and
- * never learn whose reply they are checking. One verifier's verdict never penalises anyone:
+ * never learn whose reply they are checking. Verifiers start idle and competing work cancels
+ * their replay. A mismatch is retried on the same verifier when idle:
  *
  *   miner ≈ verifier 1                       → miner ok, verifier 1 credited
- *   miner ≠ v1, miner ≈ verifier 2           → v1 marked dishonest, miner ok
- *   miner ≠ v1, miner ≠ v2, reference given  → the reference (a Kitani-run GPU) decides who lied
+ *   miner ≠ v1, miner ≈ verifier 2           → miner ok; v1 gates only if an independent reference corroborates
+ *   miner ≠ v1, miner ≠ v2, reference given  → compare against the Kitani-run reference
  *   miner ≠ v1, miner ≠ v2, v1 ≈ v2, no ref  → two independent verifiers agree: miner caught
  *   otherwise, no reference                  → recorded as unconfirmed, no penalty
  *   no eligible verifier, reference given    → the reference checks the miner directly
  *
  * Verifiers get the request the miner got (same fields, same limits) re-run greedily (temperature 0), and the
- * gateway stops reading after a few tokens, so a re-run looks like any other greedy customer request. Greedy
- * re-runs agree with each other token for token, so two verifiers' agreement means something.
+ * gateway stops reading after a few tokens, so a re-run looks like any other greedy customer request.
  *
  * Comparisons use the model's calibrated cross-GPU limits (honest miners on other cards drift further than
  * the defaults allow). A match over fewer than MIN_COMPARED positions (the miner sampled away from the greedy
@@ -68,7 +68,7 @@ export class SpotChecker {
     // Draw owners first so extra keys cannot multiply verifier assignments
     // or supply both votes against another miner.
     const groups = new Map<string, string[]>();
-    for (const peer of this.o.hub.peers(model, miner, tier)) {
+    for (const peer of this.o.hub.peers(model, miner, tier, true)) {
       const owner = this.o.hub.ownerOf(peer);
       const keys = groups.get(owner);
       if (keys) keys.push(peer);
@@ -94,8 +94,11 @@ export class SpotChecker {
     return out;
   }
 
-  private async run(hotkey: string, body: Record<string, unknown>, positions: number) {
-    try { const p = positionsFromChunks(await this.o.hub.collect(hotkey, body, positions)); return p.length ? p : null; } catch { return null; }
+  private async run(hotkey: string, origin: string, tier: Tier, body: Record<string, unknown>, positions: number) {
+    try {
+      const result = positionsFromChunks(await this.o.hub.collectIdlePeer(hotkey, origin, tier, body, positions));
+      return result.length ? result : null;
+    } catch { return null; }
   }
 
   /** The model's calibrated cross-GPU limits (as for seeded references), not the same-GPU defaults. */
@@ -128,7 +131,7 @@ export class SpotChecker {
     // Known-answer task: grade a verifier against the fingerprint instead of checking the miner.
     if (verifiers.length && fp && this.random() < this.o.knownAnswerRate) {
       const v = verifiers[0], probe = fp.probes[Math.floor(this.random() * fp.probes.length)];
-      const got = await this.run(v, probeBody(fp, probe), fp.max_tokens);
+      const got = await this.run(v, miner, tier, probeBody(fp, probe), fp.max_tokens);
       if (!got || got.length < probe.positions.length) return 'unconfirmed';
       const score = scoreAny(fp, new Map([[probe.id, got]]), [probe.id]);
       if (!score.pass && score.reason !== 'spread_mismatch') return 'unconfirmed';
@@ -138,18 +141,29 @@ export class SpotChecker {
       return ok ? 'known_answer_passed' : 'known_answer_failed';
     }
     const [v1, v2] = verifiers, rerun = greedy(request);
-    const r1 = v1 ? await this.run(v1, rerun, tokens) : null, j1 = this.judge(model, r1, observed);
+    const replay = async (verifier: string | undefined) => {
+      if (!verifier) return null;
+      const sample = await this.run(verifier, miner, tier, rerun, tokens);
+      if (this.judge(model, sample, observed) !== 'fail') return sample;
+      const retry = await this.run(verifier, miner, tier, rerun, tokens);
+      this.o.log?.({spot: 'idle_verifier_retry', model, verifier, verdict: this.judge(model, retry, observed) ?? 'unavailable'});
+      return retry;
+    };
+    const r1 = await replay(v1), j1 = this.judge(model, r1, observed);
     if (j1 === 'pass') {
       await this.o.store.record(miner, 'spot', true, model);
       await this.o.store.credit(v1, model);
       return 'agreed';
     }
     // v1 disagreed (or failed, or there is none): escalate. A verifier that does not answer is not credited, not punished.
-    const r2 = v2 ? await this.run(v2, rerun, tokens) : null, j2 = this.judge(model, r2, observed);
+    const r2 = await replay(v2), j2 = this.judge(model, r2, observed);
     if (j2 === 'pass') {
       await this.o.store.record(miner, 'spot', true, model);
-      if (j1 === 'fail') await this.o.store.record(v1, 'verifier', false, model, 'disagreed_with_majority');
       await this.o.store.credit(v2, model);
+      if (j1 !== 'fail' || !r1) return 'agreed';
+      const ref = await this.referee(request, tokens);
+      if (this.judge(model, ref, observed) !== 'pass' || this.judge(model, ref, r1) !== 'fail') return 'inconclusive';
+      await this.o.store.record(v1, 'verifier', false, model, 'contradicted_by_reference');
       return 'verifier_lied';
     }
     const ref = await this.referee(request, tokens), jr = this.judge(model, ref, observed);
@@ -169,8 +183,13 @@ export class SpotChecker {
     if (jr === 'short') return 'inconclusive';
     if (jr === 'pass') {
       await this.o.store.record(miner, 'spot', true, model, 'reference_cleared');
-      for (const [v, j] of [[v1, j1], [v2, j2]] as const) if (v && j === 'fail') await this.o.store.record(v, 'verifier', false, model, 'contradicted_by_reference');
-      return j1 === 'fail' || j2 === 'fail' ? 'verifier_lied' : 'reference_agreed';
+      let contradicted = false;
+      for (const [v, j, sample] of [[v1, j1, r1], [v2, j2, r2]] as const) {
+        if (!v || j !== 'fail' || !sample || this.judge(model, ref, sample) !== 'fail') continue;
+        await this.o.store.record(v, 'verifier', false, model, 'contradicted_by_reference');
+        contradicted = true;
+      }
+      return contradicted ? 'verifier_lied' : 'reference_agreed';
     }
     await this.o.store.record(miner, 'spot', false, model, 'reference_confirmed_mismatch');
     for (const [v, r] of [[v1, r1], [v2, r2]] as const) if (v && r && this.judge(model, ref, r) === 'pass') await this.o.store.credit(v, model);

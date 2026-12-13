@@ -114,7 +114,8 @@ export async function rosterCandidates(sql:SQL,live:readonly {hotkey:string;owne
   ), h AS (SELECT DISTINCT ON(hotkey) hotkey,ok,checked_at,gpus FROM subnet_hardware_results WHERE mode='active' ORDER BY hotkey,checked_at DESC)
   SELECT k.hotkey,h.gpus,r.registered_at,h.ok,h.checked_at,l.hotkey IS NOT NULL AS live,l.capacity_identity_eligible,
     EXISTS(SELECT 1 FROM subnet_checks c WHERE c.hotkey=k.hotkey AND NOT c.ok AND c.kind NOT IN('liveness','admission')
-      AND coalesce(c.detail,'') NOT LIKE 'admission:%' AND c.created_at>=${new Date(now-86400000)}) AS recent_failure
+      AND coalesce(c.detail,'') NOT LIKE 'admission:%' AND c.created_at>=${new Date(now-86400000)}
+      AND NOT EXISTS (SELECT 1 FROM subnet_verifier_reviews r WHERE r.check_id=c.id AND c.kind='verifier' AND c.detail='disagreed_with_majority')) AS recent_failure
   FROM candidates k LEFT JOIN l USING(hotkey) LEFT JOIN h USING(hotkey) LEFT JOIN subnet_hardware_hosts r USING(hotkey)`;
   const out:RosterCandidate[]=[];
   for(const row of rows) {
