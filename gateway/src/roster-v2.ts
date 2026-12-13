@@ -31,6 +31,27 @@ export async function rosterForEpoch(sql: SQL, epoch: number, epochMs: number, f
   return row ? validateV2(row.plan as V2Roster) : undefined;
 }
 
+/** Newest first, with gaps preserved. Reviewed gates affect vesting without altering signed epochs. */
+export async function readVestingHistory(sql: SQL, epoch: number, lookback: number) {
+  const start = epoch - lookback;
+  const signed = new Map<number, Record<string, {uptime: number; gated: boolean}>>();
+  for (const r of await sql`SELECT epoch,payload FROM subnet_epochs WHERE epoch>=${start} AND epoch<${epoch}`)
+    signed.set(Number(r.epoch), JSON.parse(String(r.payload)).stats ?? {});
+  for (const r of await sql`SELECT c.epoch,c.hotkey FROM subnet_verifier_reviews r JOIN subnet_checks c ON c.id=r.check_id
+    WHERE r.restore_vesting AND c.kind='verifier' AND NOT c.ok AND c.detail='disagreed_with_majority'
+      AND c.epoch>=${start} AND c.epoch<${epoch}
+      AND NOT EXISTS (
+        SELECT 1 FROM subnet_checks bad WHERE bad.epoch=c.epoch AND bad.hotkey=c.hotkey AND NOT bad.ok
+          AND bad.kind NOT IN ('liveness','admission') AND coalesce(bad.detail,'') NOT LIKE 'admission:%'
+          AND NOT EXISTS (SELECT 1 FROM subnet_verifier_reviews other WHERE other.check_id=bad.id AND other.restore_vesting
+            AND bad.kind='verifier' AND bad.detail='disagreed_with_majority')
+      )`) {
+    const stat = signed.get(Number(r.epoch))?.[r.hotkey];
+    if (stat?.gated) stat.gated = false;
+  }
+  return Array.from({length: lookback}, (_, i) => signed.get(epoch - 1 - i) ?? null);
+}
+
 /**
  * Coldkey -> one person (one Sumsub identity). Uses the gateway's subnet_verified_persons map, then the
  * enrollment's Sumsub applicant if the provider schema exposes one; otherwise the coldkey stands alone.
@@ -130,7 +151,8 @@ export async function rosterCandidatesV2(sql: SQL, live: readonly Live[], now: n
       (SELECT coalesce(bool_or(c.kind<>'verifier' OR c.detail IS DISTINCT FROM 'known_answer_failed'),false)
         OR count(*) FILTER (WHERE c.kind='verifier' AND c.detail='known_answer_failed')>=2
         FROM subnet_checks c WHERE c.hotkey=${miner.hotkey} AND NOT c.ok AND c.kind NOT IN('liveness','admission')
-          AND coalesce(c.detail,'') NOT LIKE 'admission:%' AND c.created_at>=${new Date(now - DAY_MS)}) recent_failure,
+          AND coalesce(c.detail,'') NOT LIKE 'admission:%' AND c.created_at>=${new Date(now - DAY_MS)}
+          AND NOT EXISTS (SELECT 1 FROM subnet_verifier_reviews r WHERE r.check_id=c.id AND c.kind='verifier' AND c.detail='disagreed_with_majority')) recent_failure,
       (SELECT count(*) FILTER(WHERE l.ok)::int FROM subnet_checks l WHERE l.hotkey=${miner.hotkey} AND l.kind='liveness' AND l.created_at>=${new Date(now - WEEK_MS)}) up,
       (SELECT count(*) FILTER(WHERE x.ok)::float8/nullif(count(*),0) FROM subnet_hardware_results x WHERE x.hotkey=${miner.hotkey} AND x.mode='active' AND x.checked_at>=${new Date(now - WEEK_MS)}) ssh,
       (SELECT floor(extract(epoch FROM ${new Date(now)}::timestamptz-min(x.checked_at))/86400)::int FROM subnet_hardware_results x WHERE x.hotkey=${miner.hotkey} AND x.mode='active' AND x.ok) ssh_days,
@@ -286,10 +308,7 @@ export class PaidRostersV2 {
       this.quote = quote ? {tao_usd: Number(quote.tao_usd), daily_miner_tao: Number(quote.daily_miner_tao), quoted_at: new Date(quote.quoted_at).toISOString()} : undefined;
       // Vesting progress for the preview: outage-free streak over the signed epochs, newest first.
       const vest = epochsFor(V2.vestMs, this.epochMs);
-      const signed = new Map<number, Record<string, {uptime: number; gated: boolean}>>();
-      for (const r of await this.sql`SELECT epoch,payload FROM subnet_epochs WHERE epoch>=${epoch - vest - 1} AND epoch<${epoch}`)
-        signed.set(Number(r.epoch), JSON.parse(String(r.payload)).stats ?? {});
-      const history = Array.from({length: vest + 1}, (_, i) => signed.get(epoch - 1 - i) ?? null);
+      const history = await readVestingHistory(this.sql, epoch, vest + 1);
       const first = history.findIndex(h => h !== null);
       this.streaks = new Map(candidates.map(c => [c.hotkey, first < 0 ? 0 : cleanStreak(c.hotkey, history[first]!, history.slice(first + 1, first + vest))]));
       if (await exists(this.sql, 'subnet_funding_events')) {

@@ -67,6 +67,12 @@ catch(e:any){
 
 // Fail before taking traffic if the deployment has not installed the signed-agreement snapshot.
 await sql`SELECT capacity_identity_eligible FROM subnet_checks LIMIT 0`;
+try { await sql`SELECT check_id,restore_vesting FROM subnet_verifier_reviews LIMIT 0`; }
+catch (e: any) {
+  if (e?.errno !== '42P01') throw e;
+  try { await sql.unsafe(await Bun.file(join(import.meta.dir, '../schema/111-verifier-reviews.sql')).text()); }
+  catch (cause) { throw new Error('Apply gateway/schema/111-verifier-reviews.sql before running this gateway', {cause}); }
+}
 const [identityTrigger] = await sql`SELECT 1 FROM pg_trigger WHERE tgrelid='subnet_checks'::regclass
   AND tgname='subnet_snapshot_capacity_identity' AND tgenabled IN ('O','A')`;
 if (!identityTrigger) throw Error('Apply gateway/schema/106-verified-capacity.sql before running this gateway');

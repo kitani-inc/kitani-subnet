@@ -25,10 +25,10 @@ test('agreement: no logprobs fails', () => {
   expect(agreement(gen('real'), []).pass).toBe(false);
 });
 
-// A hub stand-in: each hotkey "runs" a seed; collect returns OpenAI chunks with logprobs.
+// A hub stand-in: each hotkey "runs" a seed and returns OpenAI chunks with logprobs.
 function fakeHub(seeds: Record<string, string | null>, peers: string[]) {
   const calls: string[] = [];
-  return { calls, ownerOf: (h:string) => h, peers: () => [...peers], collect: async (h: string, body: any, positions: number) => {
+  return { calls, ownerOf: (h:string) => h, peers: () => [...peers], collectIdlePeer: async (h: string, _origin: string, _tier: string, body: any, positions: number) => {
     calls.push(h);
     const seed = seeds[h];
     if (seed === null) throw new Error('down');
@@ -54,13 +54,36 @@ test('honest miner, honest verifier: agreed, verifier credited', async () => {
   expect(await make(hub, s.store).check('m', req, 'M', 'open', gen('real'))).toBe('agreed');
   expect(s.records).toEqual([['M', 'spot', true, undefined]]); expect(s.credits).toHaveLength(1);
 });
-test('lying verifier is outvoted by the second verifier', async () => {
+test('a repeated disagreement with an agreeing second verifier is inconclusive without a reference', async () => {
   const hub = fakeHub({ V1: 'garbage', V2: 'real' }, ['V1', 'V2']), s = fakeStore();
   const c = make(hub, s.store); (c as any).random = () => 0.99;   // shuffle keeps order: V1 first
-  expect(await c.check('m', req, 'M', 'open', gen('real'))).toBe('verifier_lied');
-  expect(s.records).toContainEqual(['V1', 'verifier', false, 'disagreed_with_majority']);
-  expect(s.records).toContainEqual(['M', 'spot', true, undefined]);
+  expect(await c.check('m', req, 'M', 'open', gen('real'))).toBe('inconclusive');
+  expect(hub.calls).toEqual(['V1', 'V1', 'V2']);
+  expect(s.records).toEqual([['M', 'spot', true, undefined]]);
   expect(s.credits).toEqual(['V2']);
+});
+test('a repeated verifier mismatch can gate when the reference independently contradicts the retry', async () => {
+  const hub = fakeHub({ V1: 'garbage', V2: 'real' }, ['V1', 'V2']), s = fakeStore();
+  const c = make(hub, s.store, 'real'); (c as any).random = () => 0.99;
+  expect(await c.check('m', req, 'M', 'open', gen('real'))).toBe('verifier_lied');
+  expect(hub.calls).toEqual(['V1', 'V1', 'V2']);
+  expect(s.records).toEqual([['M', 'spot', true, undefined], ['V1', 'verifier', false, 'contradicted_by_reference']]);
+  expect(s.credits).toEqual(['V2']);
+});
+test('a mismatch that passes or loses idle capacity on retry cannot gate a verifier', async () => {
+  for (const retry of ['real', null]) {
+    const seeds = { V1: 'garbage' as string | null, V2: 'real' };
+    const hub = fakeHub(seeds, ['V1', 'V2']), s = fakeStore();
+    const collect = hub.collectIdlePeer;
+    hub.collectIdlePeer = async (hotkey: string, ...args: unknown[]) => {
+      if (hotkey === 'V1' && hub.calls.includes('V1')) seeds.V1 = retry;
+      return collect(hotkey, ...args);
+    };
+    const c = make(hub, s.store, 'real'); (c as any).random = () => 0.99;
+    expect(await c.check('m', req, 'M', 'open', gen('real'))).toBe('agreed');
+    expect(hub.calls).toEqual(retry ? ['V1', 'V1'] : ['V1', 'V1', 'V2']);
+    expect(s.records).toEqual([['M', 'spot', true, undefined]]);
+  }
 });
 test('cheating miner: both verifiers disagree, reference confirms, miner gated', async () => {
   const hub = fakeHub({ V1: 'real', V2: 'real' }, ['V1', 'V2']), s = fakeStore();
@@ -107,12 +130,12 @@ test('known-answer tasks grade verifiers against the fingerprint', async () => {
 test('a verifier that is down is skipped, not punished', async () => {
   const hub = fakeHub({ V1: null, V2: 'real' }, ['V1', 'V2']), s = fakeStore();
   const c = make(hub, s.store); (c as any).random = () => 0.99;
-  expect(await c.check('m', req, 'M', 'open', gen('real'))).toBe('verifier_lied');
+  expect(await c.check('m', req, 'M', 'open', gen('real'))).toBe('agreed');
   expect(s.records.some(r => r[0] === 'V1')).toBe(false);
 });
 test('the verifier re-runs the miner\'s request greedily, and is read only for the compared tokens', async () => {
   let seen: any, limit = 0;
-  const hub = { ownerOf: (h:string) => h, peers: () => ['V1'], collect: async (_: string, b: any, n: number) => { seen = b; limit = n; return asChunks(gen('real')); } } as any;
+  const hub = { ownerOf: (h:string) => h, peers: () => ['V1'], collectIdlePeer: async (_: string, _origin: string, _tier: string, b: any, n: number) => { seen = b; limit = n; return asChunks(gen('real')); } } as any;
   const minerGot = minerRequest({ ...req, model: 'm', user: 'cust-123', metadata: { x: 1 }, seed: 7, top_p: 0.9, presence_penalty: 0.5 }, 4096);
   await make(hub, fakeStore().store).check('m', minerGot, 'M', 'open', gen('real'));
   const { seed: _s, top_p: _p, ...same } = minerGot as any;
@@ -168,7 +191,7 @@ test('Qwen4 customer requests and verifier replays use the pinned runtime effort
 test('an unavailable or truncated known-answer response records neither a gate nor credit', async () => {
   for (const response of [null, [], asChunks(gen('real', 2))]) {
     const hub = fakeHub({ V1: null }, ['V1']);
-    if (response) hub.collect = async () => response;
+    if (response) hub.collectIdlePeer = async () => response;
     const s = fakeStore();
     expect(await make(hub, s.store, undefined, 1).check('m', req, 'M', 'open', gen('real'))).toBe('unconfirmed');
     expect(s.records).toEqual([]);
@@ -189,7 +212,8 @@ test('two hotkeys with one chain owner cannot supply a two-verifier mismatch',as
   hub.ownerOf = () => 'one-owner';
   const s = fakeStore();
   expect(await make(hub,s.store).check('m',req,'M','open',gen('real'))).toBe('unconfirmed');
-  expect(hub.calls).toHaveLength(1);
+  expect(hub.calls).toHaveLength(2);
+  expect(new Set(hub.calls).size).toBe(1);
   expect(s.records).toEqual([]);
 });
 

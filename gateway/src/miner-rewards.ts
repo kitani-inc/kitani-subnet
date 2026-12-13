@@ -9,7 +9,7 @@ import { readinessShares } from './reward-readiness';
 import { fullWindowRates, transitionCapacity, type RewardWindowRow } from './reward-transition';
 import { allocateV2, cleanStreak, epochsFor, rosterScoresV2, V2, V2_POLICY } from './emissions-v2';
 import { provenAt } from './load-test';
-import { rosterForEpoch } from './roster-v2';
+import { readVestingHistory, rosterForEpoch } from './roster-v2';
 import { customerLimit } from './customer-cap';
 
 export interface RewardInput {
@@ -482,10 +482,7 @@ async function settleV2(sql: SQL, epoch: number, epochMs: number, owner: string,
   for (const r of await sql`SELECT hotkey,pending_micro_usd FROM subnet_capacity_vesting
       WHERE epoch=(SELECT max(epoch) FROM subnet_capacity_vesting WHERE epoch<${epoch}) AND pending_micro_usd>0`)
     pending.set(r.hotkey, BigInt(r.pending_micro_usd));
-  const signed = new Map<number, Record<string, {uptime: number; gated: boolean}>>();
-  for (const r of await sql`SELECT epoch,payload FROM subnet_epochs WHERE epoch>=${epoch - vestEpochs} AND epoch<${epoch}`)
-    signed.set(Number(r.epoch), (JSON.parse(String(r.payload)).stats ?? {}));
-  const history = Array.from({length: vestEpochs - 1}, (_, i) => signed.get(epoch - 1 - i) ?? null);
+  const history = await readVestingHistory(sql, epoch, vestEpochs - 1);
   const streaks = new Map<string, number>();
   const streak = (h: string) => { let n = streaks.get(h); if (n === undefined) streaks.set(h, n = cleanStreak(h, stats, history)); return n; };
   const result = allocateV2({pool: BigInt(quote.pool_micro_usd), owner, scale, scores, inputs, samples, identity, pending, streak, vestEpochs});
