@@ -267,8 +267,11 @@ export class PaidRostersV2 {
       const {candidates, demand} = await this.sql.begin(async tx => {
         await tx`SET LOCAL statement_timeout='20s'`;
         const live = this.live(), wallets = await minerWallets(tx as unknown as SQL, live, now);
-        return {candidates: await rosterCandidatesV2(tx as unknown as SQL, live, now, progress, {livenessSeconds: this.o.livenessSeconds, persons, wallets, ceilings: this.o.ceilings}),
-          demand: await tierDemand(tx as unknown as SQL, now, wallets)};
+        const candidates = await rosterCandidatesV2(tx as unknown as SQL, live, now, progress,
+          {livenessSeconds: this.o.livenessSeconds, persons, wallets, ceilings: this.o.ceilings});
+        // The fleet-wide demand query scans a full week of funded jobs.
+        await tx`SET LOCAL statement_timeout='45s'`;
+        return {candidates, demand: await tierDemand(tx as unknown as SQL, now, wallets)};
       });
       for (const c of candidates) {
         const q = this.quality?.(c.hotkey, c.model);
