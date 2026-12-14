@@ -250,9 +250,28 @@ old level counts only post-move evidence until a later test reaches the old leve
 rotation is unchanged. The hotkey lookup shows `progress.evidence_since` and
 `progress.carried_from_previous_hardware` for each model.
 
-Miners still collecting evidence receive qualification traffic: every 20th ordinary routing decision for a
-model goes to a healthy, unassigned miner that is still below 100 requests or 20 timed responses. These
-opportunities rotate across owners and then hotkeys. That traffic earns the normal traffic reward.
+From SN132 epoch 416036 (December 14, 2026 at 19:12 UTC), the gateway targets
+5% of the last hour's qualifying paid completions per model and tier for unseated
+miners, rising to 10% where assigned units fall short of the target. The prior
+rule offered every twentieth ordinary paid selection. The minimum stays at
+100 requests in seven days and 20 timing samples. These are targets, not quotas.
+
+Only net-funded, completed, charged work without a known miner wallet link counts
+toward the hourly target. Unseated overflow counts too. Positive sparse demand
+rounds up to at least one opportunity. If behind, the gateway offers at most one
+trial every five fresh eligible decisions, or the next opportunity after a minute
+of inactivity. Existing conversations, fastest routing, customer restrictions,
+ZDR permissions and health filters still take precedence.
+
+The gateway ranks operators by projected completions per observed online hour,
+then ranks their hotkeys the same way. Linked identities share one turn, with
+coldkey fallback when unlinked. Successful liveness intervals overlap only once
+for an operator. Settled history survives restarts and disconnections. Pending
+picks are provisional until the next refresh. Missing or stale evidence pauses
+special routing. The dashboard projects time to 100 from the past day's pace,
+without predicting expiry of earlier evidence or future demand. Concentration
+(fewer than three paying accounts or over half from one in a day) is monitored
+in aggregate only. No payout rule or miner software changes.
 
 ## Ranking
 

@@ -1,3 +1,6 @@
+import { QualificationController } from './qualification-controller';
+import { loadQualificationEvidence } from './qualification-evidence';
+
 import type { SQL } from 'bun';
 import { isBlockedMiner } from './miner-bans';
 import {
@@ -89,15 +92,23 @@ async function weeklyEvidence(sql: SQL, now: number, wallets: string[], windows:
       SELECT s.job_id,s.hotkey,s.created_at,s.model,coalesce(s.zdr,false) zdr,s.normalized_ttft_ms ttft,s.region
       FROM subnet_served s JOIN funded_jobs USING(job_id) WHERE s.created_at>=${from}
     ), paid AS MATERIALIZED (
-      SELECT s.hotkey,s.model,s.zdr,s.created_at,s.ttft,s.region,j.status,
+      SELECT s.hotkey,s.model,s.zdr,s.created_at,s.ttft,s.region,j.status,k.user_id,
         coalesce(nullif(j.claimed_at,''),j.created_at)::timestamptz started,nullif(j.completed_at,'')::timestamptz ended
       FROM served s JOIN jobs j ON j.id=s.job_id JOIN api_keys k ON k.id=j.api_key_id
       WHERE j.charged_cost_usd>0 AND ${linkedFilter(sql, wallets)}
     ), j AS MATERIALIZED (
       SELECT p.* FROM paid p JOIN jsonb_to_recordset(${JSON.stringify(windows)}::text::jsonb)
         AS w(hotkey text,model text,since timestamptz) USING(hotkey,model) WHERE p.created_at>=w.since
+    ), by_customer AS (
+      SELECT hotkey,model,user_id,count(*)::int n FROM j
+      WHERE status='completed' AND created_at>=${new Date(now-DAY_MS)}
+      GROUP BY hotkey,model,user_id
+    ), daily AS (
+      SELECT hotkey,model,sum(n)::int day_completed,count(user_id)::int customers,max(n) largest
+      FROM by_customer GROUP BY hotkey,model
     ), stats AS (
-      SELECT hotkey,model,count(*)::int requests,count(*) FILTER(WHERE status='completed')::float8/count(*) success,
+      SELECT hotkey,model,max(created_at) FILTER(WHERE status='completed') last_completed,
+        count(*)::int attempts,count(*) FILTER(WHERE status='completed')::int requests,count(*) FILTER(WHERE status='completed')::float8/count(*) success,
         percentile_cont(.95) WITHIN GROUP(ORDER BY extract(epoch FROM ended-started)) p95,
         count(ttft) FILTER(WHERE region='US')::int us_n,
         percentile_cont(.95) WITHIN GROUP(ORDER BY ttft) FILTER(WHERE region='US') us_p95,
@@ -126,7 +137,7 @@ async function weeklyEvidence(sql: SQL, now: number, wallets: string[], windows:
       SELECT model,zdr,max(active)::int peak,coalesce(max(active) FILTER(WHERE above>interval '7 days' * 0.01),0)::int p99
       FROM distribution GROUP BY model,zdr
     )
-    SELECT 'evidence' kind,to_jsonb(e) data FROM (SELECT stats.*,peaks.peak FROM stats LEFT JOIN peaks USING(hotkey,model)) e
+    SELECT 'evidence' kind,to_jsonb(e) data FROM (SELECT stats.*,peaks.peak,daily.day_completed,daily.customers,daily.largest FROM stats LEFT JOIN peaks USING(hotkey,model) LEFT JOIN daily USING(hotkey,model)) e
     UNION ALL SELECT 'demand',to_jsonb(demand) FROM demand`;
   const evidence = new Map<string, any>(), measured = new Map<string, {p99:number; peak:number}>();
   for (const {kind,data} of rows) {
@@ -184,7 +195,7 @@ export async function carriedEvidence(sql: SQL, hotkey: string, gpus: unknown, r
  * Open positions need no identity verification. ZDR positions need production Sumsub and a signed agreement.
  */
 export async function rosterCandidatesV2(sql: SQL, live: readonly Live[], now: number, progress: Map<string, string>,
-  o: {demand?: Demand[]; livenessSeconds: number; persons?: ReadonlyMap<string, string>; wallets?: string[]; ceilings?: Readonly<Record<string, number>>}): Promise<V2Candidate[]> {
+  o: {completedOnly?:boolean; demand?: Demand[]; livenessSeconds: number; persons?: ReadonlyMap<string, string>; wallets?: string[]; ceilings?: Readonly<Record<string, number>>}): Promise<V2Candidate[]> {
   const miners = live.filter(m => !isBlockedMiner(m.hotkey, m.owner));
   if (!miners.length && !o.demand) return [];
   const wallets = o.wallets ?? await minerWallets(sql, live, now);
@@ -258,7 +269,9 @@ export async function rosterCandidatesV2(sql: SQL, live: readonly Live[], now: n
         return {hotkey: miner.hotkey, owner: miner.owner, person: o.persons?.get(miner.owner), model, gpus, zdr,
           provenSlots, ceilingUnits: current ? Math.min(current.ceiling, ceiling) : ceiling, loadTestedAt: current ? new Date(current.testedAt).toISOString() : null,
           loadTestReason: test && !current ? 'Hardware changed since the last load test.' : current?.legacyMismatch ? 'Previous output mismatch awaits a corroborated re-test.' : current?.reason ?? null,
-          observedSlots: peak, requests: Number(e?.requests ?? 0), success: Number(e?.success ?? 0), p95Seconds: Number(e?.p95 ?? 0),
+          dayCompleted:Number(e?.day_completed ?? 0), concentrated:Number(e?.day_completed)>0 && (Number(e.customers)<3 || Number(e.largest)*2>Number(e.day_completed)),
+          lastCompletedAt: e?.last_completed ? new Date(e.last_completed).toISOString() : undefined, observedSlots: peak, attempts: Number(e?.attempts ?? 0),
+          requests: Number((o.completedOnly ? e?.requests : e?.attempts) ?? 0), success: Number(e?.success ?? 0), p95Seconds: Number(e?.p95 ?? 0),
           uptime7d: Math.min(1, Number(row.up) / expected), sshPassRate: Number(row.ssh ?? 0), gpuWorkRate: Number(work ?? 0),
           ttftP95Ms: us ? Number(e.us_p95) : all ? Number(e.all_p95) : null, ttftMedianMs: us ? Number(e.us_p50) : all ? Number(e.all_p50) : null,
           latencyBasis: us ? 'us' : all ? 'all' : 'none', evidenceSince: (kept ? carriedSince! : regSince).toISOString(), evidenceCarried: kept, kyc, agreement: !!row.agreement, sshHistoryDays: Number(row.ssh_days ?? 0)};
@@ -279,6 +292,11 @@ export async function rosterCandidatesV2(sql: SQL, live: readonly Live[], now: n
 }
 
 export class PaidRostersV2 {
+  private trials = new QualificationController();
+  private context?: {wallets:string[]; persons:ReadonlyMap<string,string>};
+  private currentAsOf = 0;
+  private refreshingTrials = false;
+  private needsSnapshot = false;
   current?: V2Roster; preview?: V2Roster; upcoming?: V2Roster;
   quality?: (hotkey: string, model: string) => {service_ms: number | null; deprioritized: boolean};
   persons?: () => Promise<ReadonlyMap<string, string>>;
@@ -293,7 +311,7 @@ export class PaidRostersV2 {
   private picks = new Map<string, number>(); private rotations = new Map<string, number>();
   readonly term: number;
   constructor(private sql: SQL, readonly from: number, private epochMs: number, private live: () => Live[],
-    private o: {livenessSeconds: number; barMs: number; ceilings?: Readonly<Record<string, number>>}, private now = Date.now) {
+    private o: {qualificationFrom?:number; livenessSeconds: number; barMs: number; ceilings?: Readonly<Record<string, number>>}, private now = Date.now) {
     if (!Number.isSafeInteger(from) || from <= 0) throw Error('invalid_paid_roster_cutover');
     this.term = Math.ceil(DAY_MS / epochMs);
   }
@@ -317,18 +335,19 @@ export class PaidRostersV2 {
     try {
       const now = this.now(), epoch = Math.floor(now / this.epochMs);
       this.current = epoch >= this.from ? await rosterForEpoch(this.sql, epoch, this.epochMs, this.from) : undefined;
+      this.currentAsOf=epoch;
       if (now - this.lastPreview < 300_000) return;
       const next = this.from + Math.max(0, Math.floor((epoch - this.from) / this.term) + 1) * this.term;
       const target = next * this.epochMs - now < DAY_MS ? next + this.term : next;
       const progress = new Map<string, string>();
       const persons = await this.persons?.().catch(() => undefined);
-      const {candidates, demand} = await this.sql.begin(async tx => {
+      const {candidates, demand, wallets} = await this.sql.begin(async tx => {
         await tx`SET LOCAL statement_timeout='20s'`;
         const live = this.live(), wallets = await minerWallets(tx as unknown as SQL, live, now);
         const demand: Demand[] = [];
         const candidates = await rosterCandidatesV2(tx as unknown as SQL, live, now, progress,
-          {livenessSeconds: this.o.livenessSeconds, persons, wallets, ceilings: this.o.ceilings, demand});
-        return {candidates, demand};
+          {livenessSeconds: this.o.livenessSeconds, persons, wallets, completedOnly:this.newTrials(), ceilings: this.o.ceilings, demand});
+        return {candidates, demand, wallets};
       });
       for (const c of candidates) {
         const q = this.quality?.(c.hotkey, c.model);
@@ -366,6 +385,10 @@ export class PaidRostersV2 {
       this.evidencePrevious = previous; this.evidenceTargets = targets;
       this.candidates = candidates; this.progress = progress; this.challenges = challenges; this.demand = demand;
       this.lastPreview = now;
+      this.context = persons ? {wallets,persons} : undefined;
+
+      this.needsSnapshot=true;
+      void this.refreshQualification();
       // Publish routing evidence before computing optional economic projections.
       // Vesting progress for the preview: outage-free streak over the signed epochs, newest first.
       const vest = epochsFor(V2.vestMs, this.epochMs);
@@ -385,9 +408,37 @@ export class PaidRostersV2 {
   /** Routing uses the epoch's assignment from activation on. */
   active() { return Math.floor(this.now() / this.epochMs) >= this.from ? this.current : undefined; }
 
-  /** Every twentieth ordinary selection offers a healthy newcomer qualification traffic, rotating owners. */
-  trial(model: string, free: [string, number][]) {
+  async refreshQualification() {
+    const now=this.now(), plan=this.active(), context=this.context;
+    if (!this.o.qualificationFrom || !plan || !context || this.refreshingTrials ||
+        now-this.lastPreview>600_000 || (!this.needsSnapshot && this.trials.fresh(now,plan) && now-this.trials.observed<60_000)) return;
+    this.refreshingTrials=true;
+    try {
+      const candidates=this.candidates;
+      const since=Object.fromEntries(candidates.filter(c=>c.evidenceSince).map(c=>[c.hotkey+'|'+c.model,c.evidenceSince!]));
+      const stats=await loadQualificationEvidence(this.sql,now,context.wallets,this.o.livenessSeconds,since,this.epochMs);
+      if (this.context===context) {
+        this.trials.update(plan,candidates,context.persons,stats,now,this.o.livenessSeconds);
+        this.needsSnapshot=false;
+      }
+    } catch { console.warn('qualification_refresh_failed'); }
+    finally { this.refreshingTrials=false; }
+  }
+
+  private newTrials() { return Math.floor(this.now()/this.epochMs)>=(this.o.qualificationFrom??Infinity); }
+
+  /** Keep the legacy rotation until the announced epoch boundary. */
+  trial(model: string, free: [string, number][], zdr=false) {
     if (!free.length || this.now() - this.lastPreview > 600_000) return;
+    if (this.newTrials()) {
+      const now=this.now(), plan=this.active();
+      if (this.needsSnapshot || !this.context || !this.trials.fresh(now,plan) || this.currentAsOf!==Math.floor(now/this.epochMs)) return;
+      const owners=new Map(this.live().map(m=>[m.hotkey,m.owner]));
+      const available=new Set(free.map(([h])=>h));
+      const eligible=new Set(this.candidates.filter(c=>c.model===model && available.has(c.hotkey) &&
+        owners.get(c.hotkey)===c.owner && !c.unhealthy && (!zdr || c.zdr)).map(c=>c.hotkey));
+      return this.trials.pick(model,zdr,eligible,now);
+    }
     const count = (this.picks.get(model) ?? 0) + 1;
     this.picks.set(model, count % 20);
     if (count % 20) return;
@@ -457,7 +508,8 @@ export class PaidRostersV2 {
       const units = member?.units ?? (fail ? 0 : unitsFor(c.model, c.provenSlots, c.ceilingUnits));
       return {model: c.model, load_test: loadTestOf(c), assigned: member ? {tier: member.tier, role: member.role, rank: member.rank, units: member.units, incumbent: member.incumbent} : null,
         tiers, qualification: fail ?? 'Qualified for selection', qualified: !fail,
-        progress: {requests: c.requests, required_requests: retained ? 0 : V2.minRequests, success: c.success, p95_completion_seconds: c.p95Seconds, observed_slots: c.observedSlots,
+        progress: {...(this.context && this.trials.fresh(this.now(),this.active()) && this.now()-this.lastPreview<=600_000 ? this.trials.lookup(c) : {}),
+          requests: c.requests, required_requests: retained ? 0 : V2.minRequests, success: c.success, p95_completion_seconds: c.p95Seconds, observed_slots: c.observedSlots,
           evidence_since: c.evidenceSince ?? null, carried_from_previous_hardware: !!c.evidenceCarried},
         uptime_7d: c.uptime7d, ssh_pass_rate_7d: c.sshPassRate, gpu_work_rate_7d: c.gpuWorkRate,
         normalized_ttft_ms: {p95: c.ttftP95Ms, median: c.ttftMedianMs, basis: c.latencyBasis, bar_p95: this.o.barMs},
@@ -526,7 +578,10 @@ export class PaidRostersV2 {
 
   view() {
     const pub = (p?: V2Roster) => p ? publicRosterV2(p) : null;
-    return {policy: V2_POLICY, from_epoch: this.from, activation: new Date(this.from * this.epochMs).toISOString(),
+    return {policy: V2_POLICY, qualification_routing: this.o.qualificationFrom ? {
+      from_epoch:this.o.qualificationFrom,active:this.newTrials(),evidence_at:this.trials.observed || null,
+      ready:!this.needsSnapshot && !!this.context && this.currentAsOf===Math.floor(this.now()/this.epochMs) && this.trials.fresh(this.now(),this.active()) && this.now()-this.lastPreview<=600_000,
+      full_share:0.05,vacant_share:0.10,customer_diversity:'observe_only'} : undefined, from_epoch: this.from, activation: new Date(this.from * this.epochMs).toISOString(),
       earliest_start: new Date(this.from * this.epochMs).toISOString(), publish_by: this.publishBy,
       notice_hours: 24, term_hours: 24, term_epochs: this.term, preview_frozen: this.frozen,
       budget: {capacity_percent: 75, traffic_percent: 25, traffic_cash_multiplier: 0.7, customer_cap: 0.25, leftover: 'roster_capacity', leftover_operator_cap: Number(V2.rolloverCapPercent) / 100},

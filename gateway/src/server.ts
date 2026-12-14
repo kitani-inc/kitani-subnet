@@ -1,6 +1,7 @@
 import {moderateFreeBatch} from './free-moderation';
 import { CLASS_UNITS, DECODE_FLOORS, LOAD, LoadTester, comparableWitness, corroboratePeer, supportsPositiveVerdict, alignLoadReplay, replayLoadBatch, hardwareKey, parseTable, type Referee } from './load-test';
 import { PaidRosters } from './paid-roster';
+import { SN132_TRIAL_EPOCH } from './qualification-controller';
 import { PaidRostersV2, classKey, personMap } from './roster-v2';
 import { V2 } from './emissions-v2';
 import { startMinerBanRefresh } from './miner-bans';
@@ -209,7 +210,7 @@ let previousServing: ServingWindow | undefined;
 let servingInProgress=false;
 const hub: Hub = new Hub({
   fairRouting:activePlan,
-  qualificationPick:(model,free)=>rostersV2 && epochs.current() >= rostersV2.from ? rostersV2.trial(model,free) : paidRosters?.trial(model,free),
+  qualificationPick:(model,free,zdr)=>rostersV2 && epochs.current() >= rostersV2.from ? rostersV2.trial(model,free,zdr) : paidRosters?.trial(model,free),
   paidRoster:()=>rostersV2?.active() ?? paidRosters?.active(),
   gpuWorkPilot: rewards ? new RewardCapacity(window => {
     const slot=Math.floor(window.started/(epochMs/4));
@@ -317,7 +318,9 @@ if(rewards?.v2From) {
   // v1 publishes no term from v2 activation on; v2 takes over routing preference, qualification traffic and the views.
   if(paidRosters)paidRosters.until=rewards.v2From;
   const live=()=>hub.miners().filter(m=>!m.draining&&m.version&&Bun.semver.satisfies(m.version,'>=0.2.5')).map(m=>({hotkey:m.hotkey,owner:hub.sessionOwner(m.hotkey)??'',models:m.models})).filter(m=>m.owner);
-  rostersV2=new PaidRostersV2(sql,rewards.v2From,epochMs,live,{livenessSeconds:config.livenessSeconds,barMs:v2Bar,ceilings:loadCeilings});
+  rostersV2=new PaidRostersV2(sql,rewards.v2From,epochMs,live,{livenessSeconds:config.livenessSeconds,barMs:v2Bar,ceilings:loadCeilings,
+    qualificationFrom:config.netuid===132 ? SN132_TRIAL_EPOCH : undefined});
+  setInterval(()=>void rostersV2!.refreshQualification(),30_000).unref();
   rostersV2.quality=(h,m)=>hub.qualificationQuality(h,m);
   rostersV2.persons=()=>personMap(sql);
   void rostersV2.refreshQuote().catch(()=>console.warn('roster_quote_unavailable'));

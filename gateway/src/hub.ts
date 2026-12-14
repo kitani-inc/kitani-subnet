@@ -43,7 +43,7 @@ export interface HubOptions {
   attestationTtlMs: number;
   /** Accept miners without a TEE ('open' tier). Their traffic is only sent to customers who opt in. */
   openTier?: boolean;
-  qualificationPick?: (model:string,healthy:[string,number][])=>string|undefined;
+  qualificationPick?: (model:string,healthy:[string,number][],zdr:boolean)=>string|undefined;
   paidRoster?: () => {members: readonly RoutedMember[]} | undefined;
   fairRouting?: () => {perModel:ReadonlyMap<string,ReadonlyMap<string,number>>} | undefined;
   /** Tests only: allow verifiers on the same IP as the miner they check (everything is localhost). */
@@ -481,7 +481,7 @@ export class Hub {
     }
     const previous=key?this.affinity.get(key):undefined;
     if(priority === 'paid' && !fastest && !(previous && this.now()-previous.at<AFFINITY_TTL_MS)) {
-      const trial=this.o.qualificationPick?.(model,healthy);
+      const trial=this.o.qualificationPick?.(model,healthy,!!allowed);
       if(trial && healthy.some(([h])=>h===trial)) {
         onEligible?.(trial);
         return key?this.remember(key,trial):trial;
