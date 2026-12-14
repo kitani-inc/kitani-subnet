@@ -295,6 +295,7 @@ export class LoadTester {
     return hw.models.includes(model) && hw.models.every(id=>!this.due(hotkey,id,hw.key));
   }
   private dueSince = new Map<string, number>();
+  private cooldown = new Map<string, {hardware: string; until: number}>();
   private next = new Map<string, number>();
   private latest = new Map<string, Proven>();
   private timer?: ReturnType<typeof setInterval>;
@@ -342,6 +343,8 @@ export class LoadTester {
   /** Due when untested on the current hardware, or past its randomized re-test time. Inconclusive attempts retry after 30 minutes. */
   due(hotkey: string, model: string, hardware: string) {
     const k = `${hotkey}|${model}`, last = this.latest.get(k), now = this.now();
+    const cooldown = this.cooldown.get(k);
+    if (cooldown?.hardware === hardware && now < cooldown.until) return false;
     if (this.requested(hotkey,model)) return true;
     const at = this.next.get(k) ?? (last && !last.legacyMismatch ? last.testedAt + LOAD.retestMinMs + randomInt(LOAD.retestMaxMs - LOAD.retestMinMs) : 0);
     this.next.set(k, at);
@@ -418,7 +421,7 @@ export class LoadTester {
     try {
       if (!holds.every(h => h.idle)) {
         this.log({event: 'load_test_skipped', hotkeys: keys, reason: 'busy'});
-        for (const t of group) this.next.set(`${t.hotkey}|${t.model}`, this.now() + LOAD.inconclusiveRetryMs);
+        for (const t of group) this.cooldown.set(`${t.hotkey}|${t.model}`, {hardware: t.hardware, until: this.now() + LOAD.inconclusiveRetryMs});
         return records;
       }
       const guards = keys.map(k => this.hub.capacityObservation(k));
@@ -543,7 +546,10 @@ export class LoadTester {
           ${JSON.stringify(s.levels.map((level, i) => i === 0 && output === 'fail' ? {...level, comparison_version: 9} : level))}::text::jsonb,${JSON.stringify(keys)}::text::jsonb)`;
         const k = `${t.hotkey}|${t.model}`;
         this.next.set(k, conclusive ? this.now() + LOAD.retestMinMs + randomInt(LOAD.retestMaxMs - LOAD.retestMinMs) : this.now() + LOAD.inconclusiveRetryMs);
-        if (conclusive) this.dueSince.delete(t.hotkey);
+        if (conclusive) {
+          this.cooldown.delete(k);
+          this.dueSince.delete(t.hotkey);
+        } else this.cooldown.set(k, {hardware: t.hardware, until: this.now() + LOAD.inconclusiveRetryMs});
         this.log({event: 'load_test', hotkey: t.hotkey, model: t.model, conclusive, proven, units, ceiling: t.ceiling, reason: rec.reason, output_check: output,
           levels: s.levels.map(l => `${l.level}:${l.pass ? 'ok' : l.reason}`), start_offsets_ms: s.levels.map(l=>l.start_offsets_ms), planned_offsets_ms: s.levels.map(l=>l.planned_offsets_ms), group: keys.length});
       }

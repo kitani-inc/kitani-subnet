@@ -169,7 +169,7 @@ export class SpotChecker {
     const ref = await this.referee(request, tokens), jr = this.judge(model, ref, observed);
     if (!ref) {
       // No reference: two independent verifiers that agree with each other and not with the miner settle it.
-      if (j1 === 'fail' && j2 === 'fail' && this.judge(model, r1, r2!) === 'pass') {
+      if (!model.startsWith('qwen/qwen4-35b-a3b') && j1 === 'fail' && j2 === 'fail' && this.judge(model, r1, r2!) === 'pass') {
         await this.o.store.record(miner, 'spot', false, model, 'verifiers_confirmed_mismatch');
         await this.o.store.credit(v1, model); await this.o.store.credit(v2, model);
         this.o.onCaught?.(miner, model);

@@ -511,7 +511,9 @@ export class HardwareVerifier {
     await this.o.store.record(m.hotkey, this.o.mode, verdict, trigger);
     console.info(JSON.stringify({ event: 'hardware_check', hotkey: m.hotkey, mode: this.o.mode, trigger, ok: verdict.ok,
       failures: verdict.failures, warnings: verdict.warnings, foreign_gpu_processes: verdict.foreignProcesses, gpus: verdict.gpus.map(g => g.class ?? g.name) }));
-    if (this.o.mode === 'active' && (verdict.ok || this.enforcing())) {
+    // A claim conflict blocks capacity until a fresh pass, without creating a separate integrity penalty.
+    const claimConflictOnly = verdict.failures.length === 1 && verdict.failures[0] === 'gpu_claimed_by_another_hotkey';
+    if (this.o.mode === 'active' && (verdict.ok || (this.enforcing() && !claimConflictOnly))) {
       await this.o.hooks.record(m.hotkey, verdict.ok, verdict.ok ? 'hardware:pass' : 'hardware:' + verdict.failures.join(','));
       if (m.zdr && verdict.zdrFailures.length) await this.o.store.revokeZdr(m.hotkey);
     }

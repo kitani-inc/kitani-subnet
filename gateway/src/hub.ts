@@ -361,7 +361,7 @@ export class Hub {
   /** Liveness: a tiny probe on one verified model. */
   async liveness(hotkey: string) {
     const s = this.byHotkey.get(hotkey);
-    if (!s || s.state !== 'serving' || s.draining) return;
+    if (!s || s.state !== 'serving' || s.draining || [...s.models.values()].some(slot => slot.holding)) return;
     const model = [...s.models].find(([, m]) => m.verified)?.[0];
     let ok = false;
     let firstMs: number | undefined;
