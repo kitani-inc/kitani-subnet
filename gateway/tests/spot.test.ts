@@ -102,6 +102,11 @@ test('without a reference, two verifiers that agree with each other catch the mi
   expect(await make(hub, s.store).check('m', req, 'M', 'open', gen('cheap'))).toBe('miner_caught');
   expect(s.records).toEqual([['M', 'spot', false, 'verifiers_confirmed_mismatch']]);
 });
+test('Qwen4 peer agreement without a reference does not gate the serving miner', async () => {
+  const hub = fakeHub({V1: 'real', V2: 'real'}, ['V1', 'V2']), s = fakeStore();
+  expect(await make(hub, s.store).check('qwen/qwen4-35b-a3b', req, 'M', 'open', gen('cheap'))).toBe('unconfirmed');
+  expect(s.records).toEqual([]);
+});
 test('without a reference, verifiers that also disagree with each other penalise nobody', async () => {
   const hub = fakeHub({ V1: 'real', V2: 'other' }, ['V1', 'V2']), s = fakeStore();
   const c = make(hub, s.store); (c as any).random = () => 0.99;
