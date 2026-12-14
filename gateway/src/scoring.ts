@@ -322,14 +322,22 @@ export class Epochs {
       for (const [n, checks] of epochs)
         for (const [hotkey, coldkey] of ownersFrom(checks as any)) pairs.push({ epoch:n, hotkey, coldkey });
     }
+    // Separate indexed epoch and job-id lookups. An OR here can turn each
+    // settlement into a parallel scan of the entire jobs and served tables.
+    // UNION deduplicates jobs both served and funded in the same epoch.
     const rows = await this.sql`WITH owners AS (
-        SELECT * FROM jsonb_to_recordset(${JSON.stringify(pairs)}::text::jsonb) AS o(epoch bigint, hotkey text, coldkey text))
-      SELECT DISTINCT s.job_id, COALESCE(j.charged_cost_usd,0)::float8 AS usd FROM subnet_served s
-      JOIN jobs j ON j.id=s.job_id JOIN api_keys k ON k.id=j.api_key_id
+        SELECT * FROM jsonb_to_recordset(${JSON.stringify(pairs)}::text::jsonb) AS o(epoch bigint, hotkey text, coldkey text)),
+      candidates AS MATERIALIZED (
+        SELECT job_id,hotkey,epoch FROM subnet_served WHERE epoch=${epoch}
+        UNION
+        SELECT s.job_id,s.hotkey,s.epoch FROM jsonb_array_elements_text(${JSON.stringify(fundedJobs)}::text::jsonb) f(id)
+        JOIN subnet_served s ON s.job_id=f.id)
+      SELECT DISTINCT s.job_id, COALESCE(j.charged_cost_usd,0)::float8 AS usd FROM candidates s
+      JOIN LATERAL (SELECT api_key_id,charged_cost_usd FROM jobs WHERE id=s.job_id LIMIT 1) j ON true
+      JOIN api_keys k ON k.id=j.api_key_id
       JOIN subnet_customer_wallets w ON w.user_id=k.user_id
       LEFT JOIN owners o ON o.hotkey=s.hotkey AND o.epoch=s.epoch
-      WHERE (s.epoch=${epoch} OR s.job_id IN (SELECT jsonb_array_elements_text(${JSON.stringify(fundedJobs)}::text::jsonb)))
-        AND (w.wallet=s.hotkey OR w.wallet=o.coldkey)`;
+      WHERE w.wallet=s.hotkey OR w.wallet=o.coldkey`;
     return { jobs: rows.map((r: any) => String(r.job_id)), usd: rows.reduce((a: number, r: any) => a + (r.usd ? Number(r.usd) : 0), 0) };
   }
 
@@ -344,10 +352,27 @@ export class Epochs {
       miners: rows.map((r: any) => ({ hotkey: r.hotkey as string, requests: Number(r.requests), usd: Number(r.usd) })) };
   }
 
+  private settling?: Promise<void>;
+
   /** Jobs finishing just after an epoch ends settle in api2 a little later: wait before closing it. */
   async latest(graceMs = 10 * 60_000) {
     const closable = epochOf(this.now() - graceMs, this.epochBlocks) - 1;
-    if (closable >= 0) {
+    // Share the expensive pre-transaction work too. The database lock and
+    // immutable signatures remain authoritative across processes.
+    if (!this.settling) {
+      this.settling = this.catchUp(closable).finally(() => { this.settling = undefined; });
+    }
+    await this.settling;
+    return this.lastSigned();
+  }
+
+  private async catchUp(target: number) {
+    if (target < 0) return;
+    const [prior] = await this.sql`SELECT epoch FROM subnet_epochs ORDER BY epoch DESC LIMIT 1`;
+    // Recover short outages in order. Never replay an unbounded history or
+    // invent a missing quote, roster or signed result.
+    const first = prior ? Math.max(Number(prior.epoch) + 1, target - 2) : target;
+    for (let closable = first; closable <= target; closable++) {
       try {
         await this.close(closable);
       } catch (error) {
@@ -357,6 +382,10 @@ export class Epochs {
         console.warn('reward_epoch_skipped', closable, error.message);
       }
     }
+  }
+
+  /** Public display reads must never start or wait for reward settlement. */
+  async lastSigned() {
     const [row] = await this.sql`SELECT epoch,payload,signature FROM subnet_epochs ORDER BY epoch DESC LIMIT 1`;
     if (!row) throw new ApiError(503, 'No epoch has closed yet.', 'service_unavailable');
     return { epoch: Number(row.epoch), payload: row.payload as string, signature: row.signature as string, public_key: this.publicKey };

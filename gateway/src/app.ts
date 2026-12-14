@@ -430,7 +430,7 @@ export function leaderboard(deps: AppDeps) {
   if (cached && Date.now() - cached.at < 30_000) return cached.value;
   const value = (async () => {
     const [live, last, uids] = await Promise.all([
-      deps.epochs.currentServed(), deps.epochs.latest().catch(() => null),
+      deps.epochs.currentServed(), deps.epochs.lastSigned().catch(() => null),
       deps.minerUids?.().catch(() => undefined),
     ]);
     const closed = last ? JSON.parse(last.payload) as { epoch: number; weights: { hotkey: string; weight: number }[];

@@ -119,3 +119,29 @@ test('startup waits for database bans and propagates an initial read failure', a
   await expect(startMinerBanRefresh(failure, () => {}, 60000)).rejects.toThrow('test database unavailable');
   expect(isBlockedMiner(SELF)).toBe(true);
 });
+
+test('concurrent reads recover missed epochs once in order and leave signed results alone', async () => {
+  const { e, epoch } = await epochWith(honestJobs);
+  await e.close(epoch);
+  now += 2 * 360 * 12000;
+  const calls: number[] = [];
+  const close = e.close.bind(e);
+  e.close = async n => { calls.push(n); return close(n); };
+  expect((await e.lastSigned()).epoch).toBe(epoch);
+  const results = await Promise.all(Array.from({ length: 15 }, () => e.latest(0)));
+  expect(results.every(r => r.epoch === epoch + 2 && r.signature === results[0]!.signature)).toBe(true);
+  await e.latest(0);
+  expect(calls).toEqual([epoch + 1, epoch + 2]);
+});
+
+test('settlement retries after a transient error without losing the previous signature', async () => {
+  const { e, epoch } = await epochWith(honestJobs);
+  const close = e.close.bind(e);
+  const prior = await close(epoch);
+  now += 360 * 12000;
+  e.close = async () => { throw new Error('timeout'); };
+  await expect(e.latest(0)).rejects.toThrow('timeout');
+  expect((await e.lastSigned()).signature).toBe(prior.signature);
+  e.close = close;
+  expect((await e.latest(0)).epoch).toBe(epoch + 1);
+});
