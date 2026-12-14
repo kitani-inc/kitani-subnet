@@ -255,3 +255,11 @@ The live GH200 Qwen miner completed signed registration and its automatic SSH ch
 Identity and matrix verification passed (2.1816 TFLOP/s, 95.6 GiB). The initial checker mislabeled
 `VLLM::EngineCore` as foreign; exact vLLM engine process titles are now recognized. The host's
 Cloudflared proxy and additional listening services remain visible review warnings. They do not prove capture and no longer fail the hardware check; explicit capture and request logging remain failures. Passing hardware verification does not grant or restore ZDR approval.
+
+The checker recognizes vLLM tensor and data parallel worker titles and direct
+Kitani miner launches with a model argument. These processes still undergo
+tracing and request logging checks. Process titles alone cannot prove identity.
+For a foreign GPU process finding, the gateway includes up to eight distinct
+sanitized process names in the operator-only `hardware_check` log under
+`foreign_gpu_processes`. Missing or unsafe names appear as `unknown`.
+The public hardware result contains only the finding code for this warning.

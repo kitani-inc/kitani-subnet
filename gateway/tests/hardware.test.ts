@@ -579,3 +579,17 @@ test('official miner GPU process is allowed without allowing arbitrary Python', 
   Object.assign(r.gpu_processes[0], { miner: false });
   expect(judge(r, { zdr: true }).failures).toContain('zdr:foreign_gpu_process');
 });
+
+test('foreign process diagnostics keep only bounded names and never enter GPU results', () => {
+  const r = report(NONCE, undefined, {
+    gpu_processes: [{ pid: 100, name: 'other-engine', inference: false }],
+    zdr: ['other-engine', '/private/bin/foo', 'python --secret', 'foo\nbar', 'x'.repeat(100), 'worker.1']
+      .map(tool => ({ code: 'foreign_gpu_process', tool })),
+  });
+  const v = judge(r, { zdr: true });
+  expect(v.foreignProcesses).toEqual(['other-engine', 'unknown', 'worker.1']);
+  expect(JSON.stringify([v.gpus, v.warnings, v.failures])).not.toContain('other-engine');
+  expect(judge(r).foreignProcesses).toEqual(['other-engine']);
+  expect(judge(report(NONCE, undefined, {zdr: Array.from({length: 20}, (_, i) =>
+    ({code: 'foreign_gpu_process', tool: 'p' + i}))}), {zdr:true}).foreignProcesses).toHaveLength(8);
+});
