@@ -20,6 +20,7 @@ export const MODEL_SPECS = [
 
 export const V2 = {
   capacityPercent: 75n,
+  rolloverCapPercent: 10n,
   cashMultiplierTenths: 7n,
   /** Capacity >= 1.25 x demand, i.e. 7-day peak <= 80% of roster capacity. */
   headroom: 1.25,
@@ -351,6 +352,39 @@ export function splitByScore(amount: bigint, scores: ReadonlyMap<string, number 
   return out;
 }
 
+/** Strict per-operator cap on the original rollover, in whole microdollars.
+ * Freeze saturated operators, then recompute the shares of the remaining
+ * operators. Only after that split each award across its eligible hotkeys.
+ * The pool's existing burn calculation retains any unassignable remainder.
+ */
+export function splitRollover(amount: bigint, scores: ReadonlyMap<string, number>, operators: ReadonlyMap<string, string>) {
+  const cap = amount * V2.rolloverCapPercent / 100n;
+  const out = new Map<string, bigint>();
+  if (cap <= 0n) return out;
+  const groups = new Map<string, Map<string, number>>();
+  const remaining = new Map<string, bigint>();
+  for (const [h, score] of scores) {
+    if (!score) continue;
+    const op = operators.get(h);
+    if (!op || !Number.isSafeInteger(score) || score < 0) throw Error('Invalid rollover operator or score');
+    if (!groups.has(op)) groups.set(op, new Map());
+    groups.get(op)!.set(h, score);
+    remaining.set(op, (remaining.get(op) ?? 0n) + BigInt(score));
+  }
+  let left = amount;
+  while (remaining.size && left > 0n) {
+    const shares = splitByScore(left, remaining);
+    const capped = [...shares].filter(([, value]) => value > cap);
+    for (const [op, value] of capped.length ? capped : shares) {
+      const award = value > cap ? cap : value;
+      for (const [h, part] of splitByScore(award, groups.get(op)!)) if (part) out.set(h, part);
+      left -= award;
+      remaining.delete(op);
+    }
+  }
+  return out;
+}
+
 /**
  * One epoch of v2. Capacity budget = 75% of the pool, traffic budget = the rest.
  *  credit_h  = capacity_budget x score_h / (total_target_units x 1e6), less the version cut
@@ -358,11 +392,11 @@ export function splitByScore(amount: bigint, scores: ReadonlyMap<string, number 
  *              an outage forfeits only that hotkey's pending balance
  *  traffic_h = min(70% x customer-capped funded cash_h, pro rata share of the traffic budget), less the version cut
  *  leftover  = pool - paid capacity - traffic - version cut, split over roster members by capacity score
- * Burn = version cut + refund recovery + rounding (+ leftover only if no roster member qualifies).
+ * Burn = version cut + refund recovery + rounding + rollover that cannot fit under the cap.
  */
 export function allocateV2(a: {
   pool: bigint; owner: string; scale: number; scores: ReadonlyMap<string, number>; inputs: readonly V2Input[];
-  samples?: ReadonlyMap<string, VersionCounts>; identity?: ReadonlyMap<string, {eligible: number; total: number}>;
+  operators: ReadonlyMap<string, string>; samples?: ReadonlyMap<string, VersionCounts>; identity?: ReadonlyMap<string, {eligible: number; total: number}>;
   pending?: ReadonlyMap<string, bigint>; streak: (hotkey: string) => number; vestEpochs: number;
 }) {
   const {pool, owner} = a;
@@ -434,7 +468,8 @@ export function allocateV2(a: {
   const pick = (vestedOnly: boolean) => new Map([...a.scores].filter(([h, s]) => s > 0 && current(h) && (!vestedOnly || a.streak(h) >= a.vestEpochs)));
   let recipients = pick(true);
   if (!recipients.size) recipients = pick(false);
-  for (const [hotkey, amount] of splitByScore(leftover, recipients)) acct(hotkey).leftover = amount;
+  const awards = splitRollover(leftover, recipients, a.operators);
+  for (const [hotkey, amount] of awards) acct(hotkey).leftover = amount;
   // 5. Refund recovery comes off each hotkey's total and burns.
   let burned = pool;
   const weights: {hotkey: string; weight: number}[] = [];
@@ -452,7 +487,9 @@ export function allocateV2(a: {
   weights.sort((p, q) => p.hotkey.localeCompare(q.hotkey));
   const list = [...accounts.values()].sort((p, q) => p.hotkey.localeCompare(q.hotkey));
   const sum = (f: (x: V2Account) => bigint) => list.reduce((n, x) => n + f(x), 0n);
-  return {weights, accounts: list, burned, withheld, identityCut, leftover: sum(x => x.leftover), leftoverRecipients: recipients.size,
+  const distributed = sum(x => x.leftover);
+  return {weights, accounts: list, burned, withheld, identityCut, leftover: distributed, leftoverRecipients: awards.size,
+    unallocatedRollover: leftover - distributed,
     credit: sum(x => x.credit), vested: sum(x => x.vested), released: sum(x => x.released), pending: sum(x => x.pending),
     forfeited: sum(x => x.forfeited), usage: sum(x => x.usage), recovered: sum(x => x.recovered)};
 }

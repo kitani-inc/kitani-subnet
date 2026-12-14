@@ -575,9 +575,10 @@ test('v2 settlement: self-traffic earns $0, one customer counts at most 25%, pen
   expect(w('t1')).toBe(6250000);
   expect(w('t2')).toBe(18750000);
   expect(w('m2')).toBe(0);                                   // pending, not paid, not burned
-  expect(w('m1')).toBe(75000000);                            // own 37.5 + leftover (m2's pending and nothing else unused)
+  expect(w('m1')).toBe(41250000);                            // own 37.5 + 10% of the 37.5 rollover
   expect(r.summary).toMatchObject({allocation_basis: 'emissions_v2', capacity_pending_micro_usd: 37500000, capacity_vested_micro_usd: 37500000,
-    leftover_to_roster_micro_usd: 37500000, leftover_recipients: 1, burn_micro_usd: 0, customer_cap: 10000000, paid_roster_epoch: epoch});
+    leftover_to_roster_micro_usd: 3750000, leftover_recipients: 1, burn_micro_usd: 33750000,
+    leftover_operator_cap: 0.1, leftover_unallocated_micro_usd: 33750000, customer_cap: 10000000, paid_roster_epoch: epoch});
   expect([...await sql`SELECT hotkey,pending_micro_usd::int p FROM subnet_capacity_vesting WHERE epoch=${epoch}`]).toEqual([{hotkey: 'm2', p: 37500000}]);
   const [t1] = await sql`SELECT gross_cash::int g,usage_value::int u FROM subnet_reward_accounts WHERE epoch=${epoch} AND hotkey='t1'`;
   expect(t1).toEqual({g: 40000000, u: 6250000});             // refunds are priced at the fraction actually credited
@@ -591,9 +592,9 @@ test('v2 settlement: self-traffic earns $0, one customer counts at most 25%, pen
   // Next epoch, no new assignment: the published one carries forward. m2 has an outage and loses only its pending credit.
   await sql`INSERT INTO subnet_epochs(epoch,payload,signature) VALUES(${epoch},${JSON.stringify({scoring: 'capacity_v3', stats})},'x')`;
   const next = await settle(epoch + 1, {...stats, m2: {uptime: .5, gated: false}});
-  expect(next.summary).toMatchObject({paid_roster_epoch: epoch, capacity_forfeited_micro_usd: 37500000, burn_micro_usd: 0});
-  // No traffic this epoch: m1's credit, the unfilled traffic budget and m2's unpaid (pending) credit all reach m1.
-  expect(Math.round((next.weights.find(x => x.hotkey === 'm1')?.weight ?? 0) * 1e8)).toBe(100000000);
+  expect(next.summary).toMatchObject({paid_roster_epoch: epoch, capacity_forfeited_micro_usd: 37500000, burn_micro_usd: 56250000});
+  // m1 receives its earned 37.5 plus 10% of the unused 62.5. No other operator has vested.
+  expect(Math.round((next.weights.find(x => x.hotkey === 'm1')?.weight ?? 0) * 1e8)).toBe(43750000);
   const [row] = await sql`SELECT forfeited_micro_usd::int f,pending_micro_usd::int p FROM subnet_capacity_vesting WHERE epoch=${epoch + 1} AND hotkey='m2'`;
   expect(row).toEqual({f: 37500000, p: 18750000});           // this epoch's half-uptime credit starts a new pending balance
   await sql`DELETE FROM subnet_epochs WHERE epoch IN (${epoch - 1},${epoch})`;
@@ -640,6 +641,10 @@ test('v2 roster service: tiers from real evidence, US latency bar, publication 2
   const live = [[keyA, A], [keyB, B], [keyC, C]].map(([hotkey, owner]) => ({hotkey, owner, models: [QWEN]}));
   const r = new PaidRostersV2(sql, from, ms, () => live, {livenessSeconds: 300, barMs: 6000}, () => now);
   r.persons = () => personMap(sql);
+  // The public price must survive an empty or still-computing candidate preview.
+  await r.refreshQuote();
+  expect(r.economics()).toMatchObject({miner_pool_usd_per_day: 2000, stale: false, capacity_units: null});
+  expect(r.view().preview).toBeNull();
   await r.refresh();
   const published = await sql`SELECT epoch FROM subnet_paid_rosters WHERE plan->>'policy'='demand-roster-v2' AND epoch>=${from - 100} AND epoch<${from + 100} ORDER BY epoch`;
   expect(published.map((x: any) => Number(x.epoch))).toEqual(Array.from({length: 20}, (_, i) => from + i));
@@ -651,7 +656,9 @@ test('v2 roster service: tiers from real evidence, US latency bar, publication 2
   expect(members.find((m: any) => m.hotkey === keyB).tier).toBe('open');
   expect(members.some((m: any) => m.hotkey === keyC)).toBe(false);   // over the US p95 latency bar
   const demand = view.demand_7d.find((d: any) => d.model === QWEN && d.tier === 'zdr');
-  expect(demand.peak).toBeGreaterThanOrEqual(1);
+  // 120 requests lasting 90s and spaced 60s apart. Overlap lasts <1% of the week.
+  expect(demand).toMatchObject({peak: 2, p99: 1});
+  expect(r.lookup(keyA).evidence[0].progress.requests).toBe(120);
   const a = r.lookup(keyA).evidence[0] as any;
   expect(a).toMatchObject({qualified: true, assigned: {tier: 'zdr', role: 'primary'}, normalized_ttft_ms: {basis: 'us', p95: 900}});
   expect(a.uptime_7d).toBeCloseTo(2000 / 2016, 3);

@@ -7,7 +7,7 @@ import type { VersionCounts } from './version-weights';
 import type { CapacityWindow } from './reward-capacity';
 import { readinessShares } from './reward-readiness';
 import { fullWindowRates, transitionCapacity, type RewardWindowRow } from './reward-transition';
-import { allocateV2, cleanStreak, epochsFor, rosterScoresV2, V2, V2_POLICY } from './emissions-v2';
+import { allocateV2, personOf, cleanStreak, epochsFor, rosterScoresV2, V2, V2_POLICY } from './emissions-v2';
 import { provenAt } from './load-test';
 import { readVestingHistory, rosterForEpoch } from './roster-v2';
 import { customerLimit } from './customer-cap';
@@ -485,7 +485,9 @@ async function settleV2(sql: SQL, epoch: number, epochMs: number, owner: string,
   const history = await readVestingHistory(sql, epoch, vestEpochs - 1);
   const streaks = new Map<string, number>();
   const streak = (h: string) => { let n = streaks.get(h); if (n === undefined) streaks.set(h, n = cleanStreak(h, stats, history)); return n; };
-  const result = allocateV2({pool: BigInt(quote.pool_micro_usd), owner, scale, scores, inputs, samples, identity, pending, streak, vestEpochs});
+  // Use the immutable roster's operator binding, including across models and tiers.
+  const operators = new Map(plan.members.map(m => [m.hotkey, personOf(m)]));
+  const result = allocateV2({operators, pool: BigInt(quote.pool_micro_usd), owner, scale, scores, inputs, samples, identity, pending, streak, vestEpochs});
   if (apply) {
     const rows = result.accounts.filter(a => a.gross || a.usage || a.debt || raw.get(a.hotkey)).map(a => ({
       epoch, hotkey: a.hotkey, gross_cash: (raw.get(a.hotkey) ?? 0n).toString(),
@@ -523,6 +525,8 @@ async function settleV2(sql: SQL, epoch: number, epochMs: number, owner: string,
       capacity_forfeited_micro_usd: n(result.forfeited),
       leftover_to_roster_micro_usd: n(result.leftover),
       leftover_recipients: result.leftoverRecipients,
+      leftover_operator_cap: Number(V2.rolloverCapPercent) / 100,
+      leftover_unallocated_micro_usd: n(result.unallocatedRollover),
       vesting_epochs: vestEpochs,
       customer_cap: limit === Infinity ? null : Math.round(limit),
       capacity_epoch: epoch,

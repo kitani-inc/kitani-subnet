@@ -1,7 +1,7 @@
 import type { SQL } from 'bun';
 import { isBlockedMiner } from './miner-bans';
 import {
-  V2, V2_POLICY, MODEL_SPECS, TIERS, beatingNow, cleanStreak, compareCandidates, epochsFor, rankKey, concurrencyStats, groupKey, planRosterV2, retainsLowDemandZdr, publicRosterV2,
+  splitRollover, personOf, V2, V2_POLICY, MODEL_SPECS, TIERS, beatingNow, cleanStreak, compareCandidates, epochsFor, rankKey, groupKey, planRosterV2, retainsLowDemandZdr, publicRosterV2,
   qualification, readyChallenges, sizeTargets, updateChallenges, validateV2,
   type Demand, type Tier, type TierTarget, type V2Candidate, type V2Roster, unitsFor,
 } from './emissions-v2';
@@ -78,21 +78,70 @@ async function minerWallets(sql: SQL, live: readonly Live[], now: number) {
 
 const linkedFilter = (sql: SQL, wallets: string[]) => sql`NOT EXISTS(SELECT 1 FROM subnet_customer_wallets w WHERE w.user_id=k.user_id
   AND w.wallet IN(SELECT jsonb_array_elements_text(${JSON.stringify(wallets)}::text::jsonb)))`;
-const funded = (sql: SQL) => sql`EXISTS(SELECT 1 FROM subnet_funding_events f WHERE f.job_id=s.job_id GROUP BY f.job_id HAVING sum(f.delta)>0)`;
-
-/** 7-day time-weighted p99 and peak concurrency of paid, funded, non-miner-linked jobs per model and tier. */
-export async function tierDemand(sql: SQL, now: number, wallets: string[]): Promise<Demand[]> {
-  const rows = await sql`SELECT s.model, coalesce(s.zdr,false) zdr,
-      extract(epoch FROM coalesce(nullif(j.claimed_at,''),j.created_at)::timestamptz)*1000 started,
-      extract(epoch FROM nullif(j.completed_at,'')::timestamptz)*1000 ended
-    FROM subnet_served s JOIN jobs j ON j.id=s.job_id JOIN api_keys k ON k.id=j.api_key_id
-    JOIN (SELECT job_id FROM subnet_funding_events GROUP BY job_id HAVING sum(delta)>0) funded_jobs ON funded_jobs.job_id=s.job_id
-    WHERE s.created_at>=${new Date(now - WEEK_MS)} AND j.status='completed' AND j.charged_cost_usd>0 AND ${linkedFilter(sql, wallets)}
-    LIMIT 2000000`;
-  return TIERS.flatMap(tier => MODEL_SPECS.map(({model}) => {
-    const spans = rows.filter((r: any) => r.model === model && (r.zdr ? 'zdr' : 'open') === tier && r.ended).map((r: any) => [Number(r.started), Number(r.ended)] as const);
-    return {model, tier, ...concurrencyStats(spans, now - WEEK_MS, now)};
+// Scan funded, non-miner-linked activity once per refresh. Only aggregates leave
+// Postgres. The per-model start includes registration and any proven carry-over.
+type EvidenceWindow = {hotkey: string; model: string; since: Date};
+async function weeklyEvidence(sql: SQL, now: number, wallets: string[], windows: EvidenceWindow[]) {
+  const from = new Date(now - WEEK_MS), end = new Date(now);
+  const rows = await sql`WITH funded_jobs AS MATERIALIZED (
+      SELECT job_id FROM subnet_funding_events GROUP BY job_id HAVING sum(delta)>0
+    ), served AS MATERIALIZED (
+      SELECT s.job_id,s.hotkey,s.created_at,s.model,coalesce(s.zdr,false) zdr,s.normalized_ttft_ms ttft,s.region
+      FROM subnet_served s JOIN funded_jobs USING(job_id) WHERE s.created_at>=${from}
+    ), paid AS MATERIALIZED (
+      SELECT s.hotkey,s.model,s.zdr,s.created_at,s.ttft,s.region,j.status,
+        coalesce(nullif(j.claimed_at,''),j.created_at)::timestamptz started,nullif(j.completed_at,'')::timestamptz ended
+      FROM served s JOIN jobs j ON j.id=s.job_id JOIN api_keys k ON k.id=j.api_key_id
+      WHERE j.charged_cost_usd>0 AND ${linkedFilter(sql, wallets)}
+    ), j AS MATERIALIZED (
+      SELECT p.* FROM paid p JOIN jsonb_to_recordset(${JSON.stringify(windows)}::text::jsonb)
+        AS w(hotkey text,model text,since timestamptz) USING(hotkey,model) WHERE p.created_at>=w.since
+    ), stats AS (
+      SELECT hotkey,model,count(*)::int requests,count(*) FILTER(WHERE status='completed')::float8/count(*) success,
+        percentile_cont(.95) WITHIN GROUP(ORDER BY extract(epoch FROM ended-started)) p95,
+        count(ttft) FILTER(WHERE region='US')::int us_n,
+        percentile_cont(.95) WITHIN GROUP(ORDER BY ttft) FILTER(WHERE region='US') us_p95,
+        percentile_cont(.5) WITHIN GROUP(ORDER BY ttft) FILTER(WHERE region='US') us_p50,
+        count(ttft)::int all_n,percentile_cont(.95) WITHIN GROUP(ORDER BY ttft) all_p95,percentile_cont(.5) WITHIN GROUP(ORDER BY ttft) all_p50
+      FROM j GROUP BY hotkey,model
+    ), ev AS (
+      SELECT hotkey,model,started at,1 d FROM j WHERE ended>started AND status='completed'
+      UNION ALL SELECT hotkey,model,ended,-1 FROM j WHERE ended>started AND status='completed'
+    ), busy AS (
+      SELECT hotkey,model,at,sum(sum(d)) OVER(PARTITION BY hotkey,model ORDER BY at) active FROM ev GROUP BY hotkey,model,at
+    ), peaks AS (SELECT hotkey,model,max(active)::int peak FROM busy GROUP BY hotkey,model),
+    spans AS MATERIALIZED (
+      SELECT model,zdr,greatest(started,${from}::timestamptz) a,least(ended,${end}::timestamptz) b
+      FROM paid WHERE status='completed' AND ended>started AND ended>${from} AND started<${end}
+    ), events AS (
+      SELECT model,zdr,a at,1 d FROM spans UNION ALL SELECT model,zdr,b,-1 FROM spans
+    ), levels AS (
+      SELECT model,zdr,sum(sum(d)) OVER w active,lead(at) OVER w - at duration
+      FROM events GROUP BY model,zdr,at WINDOW w AS (PARTITION BY model,zdr ORDER BY at)
+    ), durations AS (
+      SELECT model,zdr,active,sum(duration) duration FROM levels WHERE active>0 GROUP BY model,zdr,active
+    ), distribution AS (
+      SELECT model,zdr,active,sum(duration) OVER (PARTITION BY model,zdr ORDER BY active DESC) above FROM durations
+    ), demand AS (
+      SELECT model,zdr,max(active)::int peak,coalesce(max(active) FILTER(WHERE above>interval '7 days' * 0.01),0)::int p99
+      FROM distribution GROUP BY model,zdr
+    )
+    SELECT 'evidence' kind,to_jsonb(e) data FROM (SELECT stats.*,peaks.peak FROM stats LEFT JOIN peaks USING(hotkey,model)) e
+    UNION ALL SELECT 'demand',to_jsonb(demand) FROM demand`;
+  const evidence = new Map<string, any>(), measured = new Map<string, {p99:number; peak:number}>();
+  for (const {kind,data} of rows) {
+    if (kind === 'evidence') evidence.set(data.hotkey + '|' + data.model, data);
+    else measured.set(groupKey(data.model, data.zdr ? 'zdr' : 'open'), data);
+  }
+  const demand = TIERS.flatMap(tier => MODEL_SPECS.map(({model}) => {
+    const d = measured.get(groupKey(model, tier));
+    return {model, tier, peak: d?.peak ?? 0, p99: d?.p99 ?? 0};
   }));
+  return {evidence, demand};
+}
+
+export async function tierDemand(sql: SQL, now: number, wallets: string[]): Promise<Demand[]> {
+  return (await weeklyEvidence(sql, now, wallets, [])).demand;
 }
 
 /** Sorted GPU classes of an SSH result, or null when any GPU's class is unknown. */
@@ -135,15 +184,16 @@ export async function carriedEvidence(sql: SQL, hotkey: string, gpus: unknown, r
  * Open positions need no identity verification. ZDR positions need production Sumsub and a signed agreement.
  */
 export async function rosterCandidatesV2(sql: SQL, live: readonly Live[], now: number, progress: Map<string, string>,
-  o: {livenessSeconds: number; persons?: ReadonlyMap<string, string>; wallets?: string[]; ceilings?: Readonly<Record<string, number>>}): Promise<V2Candidate[]> {
+  o: {demand?: Demand[]; livenessSeconds: number; persons?: ReadonlyMap<string, string>; wallets?: string[]; ceilings?: Readonly<Record<string, number>>}): Promise<V2Candidate[]> {
   const miners = live.filter(m => !isBlockedMiner(m.hotkey, m.owner));
-  if (!miners.length) return [];
+  if (!miners.length && !o.demand) return [];
   const wallets = o.wallets ?? await minerWallets(sql, live, now);
   const rounds = await exists(sql, 'subnet_capacity_rounds');
   const hasEnrollments = await exists(sql, 'provider_sumsub_enrollments');
   const proven: Map<string, Proven> = await exists(sql, 'subnet_load_tests') ? await provenAt(sql, now + 1) : new Map();
   const expected = Math.max(1, Math.floor(WEEK_MS / (o.livenessSeconds * 1000)));
-  const out: V2Candidate[] = [];
+  const windows: EvidenceWindow[] = [];
+  const build: ((e: any) => V2Candidate)[] = [];
   for (const miner of miners) {
     progress.set(miner.hotkey, 'Check your latest liveness observation and SSH hardware result in the provider portal.');
     const [row] = await sql`SELECT r.registered_at,h.ok,h.checked_at,h.gpus,
@@ -184,51 +234,47 @@ export async function rosterCandidatesV2(sql: SQL, live: readonly Live[], now: n
     // Evidence counts from the current registration. A move to the same GPU class can keep the earlier evidence (see carriedEvidence).
     const regAt = new Date(row.registered_at).getTime();
     const carry = await carriedEvidence(sql, miner.hotkey, row.gpus, regAt, now);
-    const evidenceSince = async (since: Date) => await sql`WITH j AS (
-      SELECT s.model,s.region,s.normalized_ttft_ms ttft,j.status,coalesce(nullif(j.claimed_at,''),j.created_at)::timestamptz started,nullif(j.completed_at,'')::timestamptz ended
-      FROM subnet_served s JOIN jobs j ON j.id=s.job_id JOIN api_keys k ON k.id=j.api_key_id
-      WHERE s.hotkey=${miner.hotkey} AND s.created_at>=${since} AND j.charged_cost_usd>0 AND ${funded(sql)} AND ${linkedFilter(sql, wallets)}
-    ), stats AS (SELECT model,count(*)::int requests,count(*) FILTER(WHERE status='completed')::float8/count(*) success,
-      percentile_cont(.95) WITHIN GROUP(ORDER BY extract(epoch FROM ended-started)) p95,
-      count(ttft) FILTER(WHERE region='US')::int us_n,
-      percentile_cont(.95) WITHIN GROUP(ORDER BY ttft) FILTER(WHERE region='US') us_p95,
-      percentile_cont(.5) WITHIN GROUP(ORDER BY ttft) FILTER(WHERE region='US') us_p50,
-      count(ttft)::int all_n,percentile_cont(.95) WITHIN GROUP(ORDER BY ttft) all_p95,percentile_cont(.5) WITHIN GROUP(ORDER BY ttft) all_p50
-      FROM j GROUP BY model),
-    ev AS(SELECT model,started at,1 d FROM j WHERE ended>started AND status='completed' UNION ALL SELECT model,ended at,-1 d FROM j WHERE ended>started AND status='completed'),
-    busy AS(SELECT model,at,sum(sum(d)) OVER(PARTITION BY model ORDER BY at) active FROM ev GROUP BY model,at),
-    peaks AS(SELECT model,max(active)::int peak FROM busy GROUP BY model)
-    SELECT stats.*,peaks.peak FROM stats LEFT JOIN peaks USING(model)`;
     const regSince = new Date(Math.max(now - WEEK_MS, regAt));
-    const evidence = await evidenceSince(regSince);
     // Keep the pre-move evidence only for models whose load test on the new hardware passed at or above the previous proven level.
     const keeps = (model: string) => {
       const test = proven.get(`${miner.hotkey}|${model}`);
       return !!carry && !!test && test.hardware === hwKey && test.testedAt >= regAt && test.proven >= Math.max(1, carry.prior.get(model) ?? 0);
     };
     const carriedSince = carry && miner.models.some(keeps) ? new Date(Math.max(now - WEEK_MS, carry.since)) : undefined;
-    const carried = carriedSince ? await evidenceSince(carriedSince) : [];
+
     const zdr = !!identity;
     progress.set(miner.hotkey, zdr ? 'Eligible for ZDR and open positions.' : 'Eligible for open positions. ZDR positions need Sumsub verification and the signed operator agreement.');
-    for (const model of miner.models) {
+    for (const model of new Set(miner.models)) {
       if (!MODEL_SPECS.some(t => t.model === model)) continue;
       const kept = !!carriedSince && keeps(model);
-      const e = (kept ? carried : evidence).find((r: any) => r.model === model);
-      const us = Number(e?.us_n ?? 0) >= V2.minTimedSamples, all = Number(e?.all_n ?? 0) >= V2.minTimedSamples;
-      // Load-test evidence for the current hardware only. A test older than 72 hours counts only up to what customers confirmed.
-      const test = proven.get(`${miner.hotkey}|${model}`), peak = Number(e?.peak ?? 0);
-      const current = test && test.hardware === hwKey ? test : undefined;
-      const provenSlots = !current ? 0 : now - current.testedAt <= LOAD.freshMs ? current.proven : Math.min(current.proven, peak);
-      out.push({hotkey: miner.hotkey, owner: miner.owner, person: o.persons?.get(miner.owner), model, gpus, zdr,
-        provenSlots, ceilingUnits: current ? Math.min(current.ceiling, ceiling) : ceiling, loadTestedAt: current ? new Date(current.testedAt).toISOString() : null,
-        loadTestReason: test && !current ? 'Hardware changed since the last load test.' : current?.legacyMismatch ? 'Previous output mismatch awaits a corroborated re-test.' : current?.reason ?? null,
-        observedSlots: peak, requests: Number(e?.requests ?? 0), success: Number(e?.success ?? 0), p95Seconds: Number(e?.p95 ?? 0),
-        uptime7d: Math.min(1, Number(row.up) / expected), sshPassRate: Number(row.ssh ?? 0), gpuWorkRate: Number(work ?? 0),
-        ttftP95Ms: us ? Number(e.us_p95) : all ? Number(e.all_p95) : null, ttftMedianMs: us ? Number(e.us_p50) : all ? Number(e.all_p50) : null,
-        latencyBasis: us ? 'us' : all ? 'all' : 'none', evidenceSince: (kept ? carriedSince! : regSince).toISOString(), evidenceCarried: kept, kyc, agreement: !!row.agreement, sshHistoryDays: Number(row.ssh_days ?? 0)});
+      windows.push({hotkey: miner.hotkey, model, since: kept ? carriedSince! : regSince});
+      build.push(e => {
+        const us = Number(e?.us_n ?? 0) >= V2.minTimedSamples, all = Number(e?.all_n ?? 0) >= V2.minTimedSamples;
+        // Load-test evidence for the current hardware only. A test older than 72 hours counts only up to what customers confirmed.
+        const test = proven.get(`${miner.hotkey}|${model}`), peak = Number(e?.peak ?? 0);
+        const current = test && test.hardware === hwKey ? test : undefined;
+        const provenSlots = !current ? 0 : now - current.testedAt <= LOAD.freshMs ? current.proven : Math.min(current.proven, peak);
+        return {hotkey: miner.hotkey, owner: miner.owner, person: o.persons?.get(miner.owner), model, gpus, zdr,
+          provenSlots, ceilingUnits: current ? Math.min(current.ceiling, ceiling) : ceiling, loadTestedAt: current ? new Date(current.testedAt).toISOString() : null,
+          loadTestReason: test && !current ? 'Hardware changed since the last load test.' : current?.legacyMismatch ? 'Previous output mismatch awaits a corroborated re-test.' : current?.reason ?? null,
+          observedSlots: peak, requests: Number(e?.requests ?? 0), success: Number(e?.success ?? 0), p95Seconds: Number(e?.p95 ?? 0),
+          uptime7d: Math.min(1, Number(row.up) / expected), sshPassRate: Number(row.ssh ?? 0), gpuWorkRate: Number(work ?? 0),
+          ttftP95Ms: us ? Number(e.us_p95) : all ? Number(e.all_p95) : null, ttftMedianMs: us ? Number(e.us_p50) : all ? Number(e.all_p50) : null,
+          latencyBasis: us ? 'us' : all ? 'all' : 'none', evidenceSince: (kept ? carriedSince! : regSince).toISOString(), evidenceCarried: kept, kyc, agreement: !!row.agreement, sshHistoryDays: Number(row.ssh_days ?? 0)};
+      });
     }
   }
-  return out;
+  if (o.demand) {
+    // One bounded reporting query, no large parallel shared-memory hashes.
+    await sql`SET LOCAL statement_timeout='120s'`;
+    await sql`SET LOCAL max_parallel_workers_per_gather=0`;
+    await sql`SET LOCAL work_mem='32MB'`;
+    await sql`SET LOCAL enable_nestloop=off`;
+    await sql`SET LOCAL enable_mergejoin=off`;
+  }
+  const {evidence,demand} = await weeklyEvidence(sql,now,wallets,windows);
+  o.demand?.push(...demand);
+  return windows.map((w,i) => build[i]!(evidence.get(w.hotkey + '|' + w.model)));
 }
 
 export class PaidRostersV2 {
@@ -241,7 +287,7 @@ export class PaidRostersV2 {
   private candidates: V2Candidate[] = []; private progress = new Map<string, string>();
   private challenges = new Map<string, number>(); private demand: Demand[] = [];
   private poolPerEpoch = 0; private cash7d = new Map<string, number>();
-  private quote?: {tao_usd: number; daily_miner_tao: number; quoted_at: string};
+  private quote?: {epoch: number; tao_usd: number; daily_miner_tao: number; quoted_at: string};
   private revenue24h: number | null = null; private streaks = new Map<string, number>();
   private picks = new Map<string, number>(); private rotations = new Map<string, number>();
   readonly term: number;
@@ -253,7 +299,18 @@ export class PaidRostersV2 {
   /** Earliest publication of the activation term: 24 hours before its first epoch. */
   get publishBy() { return new Date(this.from * this.epochMs - DAY_MS).toISOString(); }
 
+  // Keep prices and the current routing plan fresh independently of weekly analytics.
+  async refreshQuote() {
+    const [quote] = await this.sql`SELECT epoch,pool_micro_usd,tao_usd,daily_miner_tao,quoted_at
+      FROM subnet_reward_quotes ORDER BY epoch DESC LIMIT 1`;
+    if (!quote || Number(quote.epoch) < (this.quote?.epoch ?? 0)) return;
+    this.poolPerEpoch = Number(quote.pool_micro_usd);
+    this.quote = {epoch: Number(quote.epoch), tao_usd: Number(quote.tao_usd),
+      daily_miner_tao: Number(quote.daily_miner_tao), quoted_at: new Date(quote.quoted_at).toISOString()};
+  }
+
   async refresh() {
+    await this.refreshQuote().catch(() => console.warn('roster_quote_unavailable'));
     if (this.running) return;
     this.running = true;
     try {
@@ -267,8 +324,10 @@ export class PaidRostersV2 {
       const {candidates, demand} = await this.sql.begin(async tx => {
         await tx`SET LOCAL statement_timeout='20s'`;
         const live = this.live(), wallets = await minerWallets(tx as unknown as SQL, live, now);
-        return {candidates: await rosterCandidatesV2(tx as unknown as SQL, live, now, progress, {livenessSeconds: this.o.livenessSeconds, persons, wallets, ceilings: this.o.ceilings}),
-          demand: await tierDemand(tx as unknown as SQL, now, wallets)};
+        const demand: Demand[] = [];
+        const candidates = await rosterCandidatesV2(tx as unknown as SQL, live, now, progress,
+          {livenessSeconds: this.o.livenessSeconds, persons, wallets, ceilings: this.o.ceilings, demand});
+        return {candidates, demand};
       });
       for (const c of candidates) {
         const q = this.quality?.(c.hotkey, c.model);
@@ -303,9 +362,10 @@ export class PaidRostersV2 {
       const published = await readRosterV2(this.sql, target, this.epochMs);
       this.preview = published ?? preview;
       this.frozen = !!published;
-      const [quote] = await this.sql`SELECT pool_micro_usd,tao_usd,daily_miner_tao,quoted_at FROM subnet_reward_quotes ORDER BY epoch DESC LIMIT 1`.catch(() => []);
-      this.poolPerEpoch = Number(quote?.pool_micro_usd ?? 0);
-      this.quote = quote ? {tao_usd: Number(quote.tao_usd), daily_miner_tao: Number(quote.daily_miner_tao), quoted_at: new Date(quote.quoted_at).toISOString()} : undefined;
+      this.evidencePrevious = previous; this.evidenceTargets = targets;
+      this.candidates = candidates; this.progress = progress; this.challenges = challenges; this.demand = demand;
+      this.lastPreview = now;
+      // Publish routing evidence before computing optional economic projections.
       // Vesting progress for the preview: outage-free streak over the signed epochs, newest first.
       const vest = epochsFor(V2.vestMs, this.epochMs);
       const history = await readVestingHistory(this.sql, epoch, vest + 1);
@@ -318,9 +378,6 @@ export class PaidRostersV2 {
         const [day] = await this.sql`SELECT coalesce(sum(delta) FILTER(WHERE delta>0),0)::float8 usd FROM subnet_funding_events WHERE occurred_at>=${new Date(now - DAY_MS)}`;
         this.revenue24h = Math.round(Number(day.usd) / 1e4) / 100;
       }
-      this.evidencePrevious = previous; this.evidenceTargets = targets;
-      this.candidates = candidates; this.progress = progress; this.challenges = challenges; this.demand = demand;
-      this.lastPreview = now;
     } finally { this.running = false; }
   }
 
@@ -358,7 +415,17 @@ export class PaidRostersV2 {
     const traffic = 0.7 * (this.cash7d.get(hotkey) ?? 0) / 7 / 1e6;
     const trafficTotal = [...this.cash7d.values()].reduce((n, c) => n + 0.7 * c / 7 / 1e6, 0);
     const unused = Math.max(0, capacityDay - plan.filledUnits * perUnit) + Math.max(0, trafficDay - trafficTotal);
-    const leftover = plan.filledUnits > 0 && units > 0 ? unused * units / plan.filledUnits : 0;
+    const scores = new Map(plan.members.map(m => [m.hotkey, Math.round(m.units * 1e6)]));
+    const operators = new Map(plan.members.map(m => [m.hotkey, personOf(m)]));
+    if (!operators.has(hotkey) && units > 0) {
+      const candidate = this.candidates.find(c => c.hotkey === hotkey);
+      if (candidate) {
+        operators.set(hotkey, personOf(candidate));
+        scores.set(hotkey, Math.round(units * 1e6));
+      }
+    }
+    const shares = splitRollover(BigInt(Math.floor(unused * 1e6)), scores, operators);
+    const leftover = units > 0 ? Number(shares.get(hotkey) ?? 0n) / 1e6 : 0;
     const r = (x: number) => Math.round(x * 100) / 100;
     return {basis: 'shadow', capacity_usd_day: r(units * perUnit), traffic_usd_day: r(traffic), leftover_usd_day: r(leftover),
       total_usd_day: r(units * perUnit + traffic + leftover), per_unit_usd_day: r(perUnit), pool_usd_day: r(perDay)};
@@ -432,15 +499,17 @@ export class PaidRostersV2 {
   /** Public pool economics for the miner pages, from the latest pinned pool quote. */
   economics() {
     if (!this.quote || !this.poolPerEpoch) return null;
-    const pool = this.poolPerEpoch * DAY_MS / this.epochMs / 1e6, units = this.preview?.totalUnits ?? null;
+    const pool = this.poolPerEpoch * DAY_MS / this.epochMs / 1e6, units = this.current?.totalUnits ?? this.preview?.totalUnits ?? null;
     const r = (x: number) => Math.round(x * 100) / 100;
-    return {updated: this.quote.quoted_at, policy: V2_POLICY, activation: new Date(this.from * this.epochMs).toISOString(),
+    return {updated: this.quote.quoted_at, quote_epoch: this.quote.epoch,
+      stale: this.now() >= (this.quote.epoch + 1) * this.epochMs || this.now() - Date.parse(this.quote.quoted_at) > this.epochMs + 600_000,
+      policy: V2_POLICY, activation: new Date(this.from * this.epochMs).toISOString(),
       earliest_start: new Date(this.from * this.epochMs).toISOString(), from_epoch: this.from,
       // The gateway prices the pool from TAO: daily miner emissions in TAO x TAO-USD. It does not quote alpha.
       alpha_usd: null, miner_alpha_per_day: null, tao_usd: this.quote.tao_usd, miner_tao_per_day: this.quote.daily_miner_tao,
       miner_pool_usd_per_day: r(pool), miner_share: 0.41, capacity_share: 0.75, usage_share: 0.25, usage_cash_multiplier: 0.7, customer_cap: 0.25,
       capacity_units: units, usd_per_unit_day: units ? r(pool * 0.75 / units) : null, usage_revenue_usd_24h: this.revenue24h,
-      leftover: 'roster_capacity', vesting_hours: V2.vestMs / 3_600_000};
+      leftover: 'roster_capacity', leftover_operator_cap: Number(V2.rolloverCapPercent) / 100, vesting_hours: V2.vestMs / 3_600_000};
   }
 
   /** Compact per-hotkey v2 preview for the main leaderboard. Full detail: ?view=capacity&hotkey=. */
@@ -459,7 +528,7 @@ export class PaidRostersV2 {
     return {policy: V2_POLICY, from_epoch: this.from, activation: new Date(this.from * this.epochMs).toISOString(),
       earliest_start: new Date(this.from * this.epochMs).toISOString(), publish_by: this.publishBy,
       notice_hours: 24, term_hours: 24, term_epochs: this.term, preview_frozen: this.frozen,
-      budget: {capacity_percent: 75, traffic_percent: 25, traffic_cash_multiplier: 0.7, customer_cap: 0.25, leftover: 'roster_capacity'},
+      budget: {capacity_percent: 75, traffic_percent: 25, traffic_cash_multiplier: 0.7, customer_cap: 0.25, leftover: 'roster_capacity', leftover_operator_cap: Number(V2.rolloverCapPercent) / 100},
       vesting_hours: V2.vestMs / 3_600_000, outage_uptime_below: V2.outageUptime, challenge_hours: V2.challengeMs / 3_600_000,
       growth: {trigger: 'peak_7d > 0.8 x roster capacity', headroom: V2.headroom, shrink_notice_days: V2.shrinkNoticeMs / DAY_MS},
       latency_bar: {p95_normalized_ttft_ms: this.o.barMs, customers: 'US', min_samples: V2.minTimedSamples},
