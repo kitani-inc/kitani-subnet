@@ -33,8 +33,8 @@
     'qwen/qwen3.8-27b-uncensored': { name: 'Qwen3.8 27B Uncensored', hw: '1 GPU (RTX 5090 or RTX PRO 6000)', units: 1 },
     'z-ai/glm-5.3-flash-uncensored': { name: 'GLM 5.3 Flash Uncensored', hw: '4 Blackwell GPUs, one instance', units: 4 },
   };
-  // Used only when /v1/subnet/economics is not published yet. Dec 8, 2026 figures.
-  const ECON_ESTIMATE = { miner_pool_usd_per_day: 2470, capacity_units: 49, updated: '2026-12-08T17:00:00Z', estimate: true };
+  // Explicit ?mock=1 demo only. Never substitute these prices for missing quotes.
+  const DEMO_QUOTE = { miner_pool_usd_per_day: 2470, capacity_units: 49, updated: '2026-12-08T17:00:00Z', demo: true };
   const RIGS = [
     { id: '5090', name: 'RTX 5090', sub: 'Qwen · up to 1 unit (4 streams)', units: 1, rent: [0.30, 0.30] },
     { id: 'pro', name: 'RTX PRO 6000', sub: 'Qwen · up to 2 units (8 streams)', units: 2, rent: [1.20, 1.50] },
@@ -95,12 +95,28 @@
   const cache = new Map();
   const once = (k, f) => { if (!cache.has(k)) cache.set(k, f().catch(e => { cache.delete(k); throw e; })); return cache.get(k); };
 
+  // The gateway pins an epoch quote every 72 minutes, up to ten minutes early.
+  const quoteStale = e => !e.demo && (e.stale || Date.now() - Date.parse(e.updated) > 82 * 60_000);
+  let lastQuote, pendingQuote, checkedAt = 0;
   async function economics() {
-    if (!forceMock) try {
-      const e = await once('econ', () => get(API.economics));
-      if (e && e.miner_pool_usd_per_day > 0) return Object.assign({ capacity_units: 49 }, e, { estimate: false });
-    } catch { /* not published yet */ }
-    return ECON_ESTIMATE;
+    if (forceMock) return DEMO_QUOTE;
+    if (pendingQuote) return pendingQuote;
+    if (checkedAt && Date.now() - checkedAt < 55_000) return lastQuote;
+    checkedAt = Date.now();
+    pendingQuote = (async () => {
+      try {
+        const r = await fetch(API.economics, { headers: { accept: 'application/json' }, cache: 'no-cache', signal: AbortSignal.timeout(10_000) });
+        if (!r.ok) throw Error(String(r.status));
+        const e = await r.json();
+        if (!(Number.isFinite(e.miner_pool_usd_per_day) && e.miner_pool_usd_per_day > 0 &&
+              Number.isFinite(Date.parse(e.updated)))) throw Error('Missing pool quote');
+        lastQuote = e;
+      } catch {
+        if (lastQuote) lastQuote = { ...lastQuote, stale: true };
+      }
+      return lastQuote;
+    })();
+    try { return await pendingQuote; } finally { pendingQuote = null; }
   }
   async function leaderboard() {
     if (!forceMock) try { return await once('lb', () => get(API.leaderboard)); } catch { /* fall through */ }
@@ -127,9 +143,11 @@
   const planLabel = r => r.active ? 'Current paid term' : r.upcoming ? 'Next term (frozen)' : 'Provisional until assignments';
 
   function unitPrice(e) {
+    if (!e) return { pool: null, emissions: null, capacity: null, usage: null, unit: null };
     const pool = e.miner_pool_usd_per_day;
-    return { pool, emissions: pool / RULES.minerShare, capacity: pool * RULES.capacityShare, usage: pool * RULES.usageShare,
-      unit: e.usd_per_unit_day || pool * RULES.capacityShare / (e.capacity_units || 49) };
+    const capacity = pool * (e.capacity_share ?? RULES.capacityShare);
+    return { pool, emissions: pool / (e.miner_share ?? RULES.minerShare), capacity, usage: pool * (e.usage_share ?? RULES.usageShare),
+      unit: e.capacity_units > 0 ? capacity / e.capacity_units : null };
   }
 
   /* ---------- Catalog-row select (the kitani.ai dashboard's select, in plain DOM) ---------- */
@@ -168,31 +186,31 @@
   }
 
   /* ---------- 1. How you get paid ---------- */
-  async function renderPay(root) {
-    root.replaceChildren(h('p', { class: 'mg-muted' }, 'Loading the current alpha price…'));
-    const e = await economics(), p = unitPrice(e);
-    let util = 1, uptime = 1;
-    const stamp = e.estimate ? `${etDate(e.updated)} prices` : `Live: ${e.alpha_usd ? 'alpha ' + usd(e.alpha_usd) : e.tao_usd ? 'priced from TAO at ' + usd(e.tao_usd) : 'pool quote'} · ${e.capacity_units ? (+e.capacity_units).toLocaleString('en-US', { maximumFractionDigits: 1 }) + ' paid units' : ''} · updated ${et(e.updated)}`;
-
-    const flow = h('div', { class: 'mg-flow', role: 'img', 'aria-label': `Daily SN132 emissions of about ${usd(p.emissions, 0)}: 41% (${usd(p.pool, 0)}) goes to miners. 75% of that (${usd(p.capacity, 0)}) pays capacity positions, split by load-tested units. 25% (${usd(p.usage, 0)}) pays traffic, up to 70% of customer revenue. Leftover goes to roster miners; only penalties burn.` },
-      h('div', { class: 'mg-node mg-node-top' }, h('span', {}, 'SN132 emissions / day'), h('b', {}, '≈ ' + usd(p.emissions, 0))),
+  function renderPay(root) {
+    const stamp = h('p', { class: 'mg-stamp' }, 'Loading the latest epoch quote…');
+    const emissions = h('b', {}, '—'), pool = h('b', {}, '—');
+    const capacity = h('span', {}, 'Capacity'), traffic = h('span', {}, 'Traffic');
+    const unit = h('small'), explanation = h('p', { class: 'mg-muted' });
+    let util = 1, uptime = 1, p = unitPrice(null);
+    const flow = h('div', { class: 'mg-flow' },
+      h('div', { class: 'mg-node mg-node-top' }, h('span', {}, 'SN132 emissions / day'), emissions),
       h('div', { class: 'mg-arrow' }, h('span', {}, '41% to miners')),
-      h('div', { class: 'mg-node mg-node-pool' }, h('span', {}, 'Miner pool / day'), h('b', {}, usd(p.pool, 0))),
+      h('div', { class: 'mg-node mg-node-pool' }, h('span', {}, 'Miner pool / day'), pool),
       h('div', { class: 'mg-split' },
         h('div', { class: 'mg-branch' },
           h('div', { class: 'mg-arrow' }, h('span', {}, '75%')),
-          h('div', { class: 'mg-node mg-node-cap' }, h('span', {}, 'Capacity · ' + usd(p.capacity, 0) + '/day'),
-            h('b', {}, 'Split by load-tested units'),
-            h('small', {}, `Paid to roster positions by the units your GPU proves in load tests. About ${usd(p.unit)} per unit per day today.`))),
+          h('div', { class: 'mg-node mg-node-cap' }, capacity, h('b', {}, 'Split by load-tested units'), unit)),
         h('div', { class: 'mg-branch' },
           h('div', { class: 'mg-arrow' }, h('span', {}, '25%')),
-          h('div', { class: 'mg-node mg-node-use' }, h('span', {}, 'Traffic · up to ' + usd(p.usage, 0) + '/day'),
-            h('b', {}, 'Up to 70% of customer revenue'),
-            h('small', {}, 'For paid requests you serve. Your own traffic earns $0.')))),
-      h('div', { class: 'mg-leftover' }, h('b', {}, 'Leftover goes to roster miners.'), ' Only penalties burn, such as −50% for an outdated miner.'));
+          h('div', { class: 'mg-node mg-node-use' }, traffic, h('b', {}, 'Up to 70% of customer revenue'),
+            h('small', {}, 'Your own traffic earns $0. Each customer counts for up to 25% of eligible revenue.')))),
+      h('div', { class: 'mg-leftover' }, h('b', {}, 'Unused budget rolls over to eligible roster miners.'),
+        ' Each operator can receive up to 10% of the rollover across all hotkeys. Excess goes to other eligible operators. Any remainder burns. This cap leaves earned capacity and traffic pay unchanged.'));
 
     const body = h('tbody');
     const paintRows = () => body.replaceChildren(...RIGS.map(r => {
+      if (p.unit == null) return h('tr', {}, h('th', { scope: 'row' }, r.name), h('td', {}, '—'),
+        h('td', {}, range(r.rent[0] * 24, r.rent[1] * 24)), h('td', {}, '—'), h('td', {}, 'Awaiting unit price'));
       const earn = p.unit * r.units * util * uptime, lo = r.rent[0] * 24, hi = r.rent[1] * 24, netLo = earn - hi, netHi = earn - lo;
       const tone = netLo >= 10 ? 'ok' : netHi > 0 ? 'warn' : 'bad';
       const verdict = tone === 'ok' ? 'Profitable if you hold a position' : tone === 'warn' ? (netLo < 0 ? 'Break-even at best' : 'Thin margin') : 'Loses money';
@@ -209,14 +227,43 @@
         .map(([value, name, sub]) => ({ value, name, sub })) });
 
     root.replaceChildren(
-      h('div', { class: 'mg-card mg-pad' }, flow, h('p', { class: 'mg-stamp' }, e.estimate ? h('span', { class: 'mg-tag mg-tag-warn' }, 'Estimate') : h('span', { class: 'mg-tag mg-tag-ok' }, 'Live'), ' ', stamp)),
+      h('div', { class: 'mg-card mg-pad' }, flow, stamp),
       h('div', { class: 'mg-card mg-mt' },
-        h('div', { class: 'mg-cardhead' }, h('div', {}, h('h3', {}, 'Worked example: one GPU setup, one day'), h('p', { class: 'mg-muted' }, `Capacity pay at ${usd(p.unit)} per unit per day. Traffic pay comes on top.`)),
+        h('div', { class: 'mg-cardhead' }, h('div', {}, h('h3', {}, 'One GPU setup, one day'), explanation),
           h('div', { class: 'mg-controls' }, utilSel, upSel)),
         h('div', { class: 'mg-scroll' }, h('table', { class: 'mg-table' },
           h('thead', {}, h('tr', {}, h('th', { scope: 'col' }, 'Setup'), h('th', { scope: 'col' }, 'Capacity pay'), h('th', { scope: 'col' }, 'Typical rent'), h('th', { scope: 'col' }, 'Net / day'), h('th', { scope: 'col' }, 'Verdict'))), body)),
         h('p', { class: 'mg-fine' }, 'Estimate, not a promise. Assumes you hold a position for every unit all day; without one, capacity pay is $0. Rent is what miners report paying.')),
       loadTestCard());
+
+    async function refresh() {
+      const e = await economics();
+      p = unitPrice(e);
+      emissions.textContent = e ? '≈ ' + usd(p.emissions, 0) : '—';
+      pool.textContent = usd(p.pool, 0);
+      capacity.textContent = e ? 'Capacity · ' + usd(p.capacity, 0) + '/day' : 'Capacity';
+      traffic.textContent = e ? 'Traffic · up to ' + usd(p.usage, 0) + '/day' : 'Traffic';
+      unit.textContent = 'Units depend on proven concurrency and GPU class.' +
+        (p.unit == null ? '' : ' About ' + usd(p.unit, 2) + ' per unit per day at this quote.');
+      explanation.textContent = p.unit == null ? 'Waiting for the roster unit price.' :
+        'Capacity at ' + usd(p.unit, 2) + ' per unit per day. Traffic and rollover are extra.';
+      const fresh = e && !quoteStale(e) && !e.demo;
+      const label = !e ? 'Unavailable' : e.demo ? 'Sample' : fresh ? 'Latest epoch quote' : 'Last known quote';
+      const detail = !e ? 'Pool quote unavailable. Retrying every minute.' : [
+        e.tao_usd > 0 && 'TAO ' + usd(e.tao_usd, 2),
+        e.capacity_units > 0 && e.capacity_units + ' target units',
+        new Date(e.updated).toISOString().slice(0, 16).replace('T', ' ') + ' UTC',
+        !e.demo && 'Checks every minute',
+      ].filter(Boolean).join(' · ');
+      stamp.replaceChildren(h('span', { class: 'mg-tag ' + (fresh ? 'mg-tag-ok' : 'mg-tag-warn') }, label), detail);
+      paintRows();
+    }
+    refresh();
+    if (!forceMock) {
+      const updateVisible = () => { if (!document.hidden && root.isConnected) refresh(); };
+      setInterval(updateVisible, 60_000);
+      document.addEventListener('visibilitychange', updateVisible);
+    }
   }
 
   function loadTestCard() {
@@ -386,8 +433,8 @@
     // Projected
     const units = member ? member.units : v2 && v2.position ? v2.position.units : lt && lt.units > 0 ? +lt.units : ev ? model(ev.model).units : (miner && miner.models && miner.models[0] ? model(miner.models[0]).units : 1);
     const proj = v2 && v2.projected_usd_per_day;
-    const projLine = proj ? `≈ ${usd(proj.capacity)} capacity + ${usd(proj.traffic)} traffic${proj.leftover ? ' + ' + usd(proj.leftover) + ' leftover' : ''} per day${proj.basis === 'if_assigned' || (!member && !(v2 && v2.position)) ? ' if you win a position' : ''}` : member || (v2 && v2.position) ? `≈ ${usd(p.unit * units)} per day capacity pay, plus traffic` : `If you win a position: ≈ ${usd(p.unit * units)} per day capacity pay. Until then: $0 capacity, traffic pay only`;
-    add('info', 'Projected v2 earnings', projLine + '. An estimate: prices and units move.');
+    const projLine = proj ? `≈ ${usd(proj.capacity)} capacity + ${usd(proj.traffic)} traffic${proj.leftover ? ' + ' + usd(proj.leftover) + ' leftover' : ''} per day${proj.basis === 'if_assigned' || (!member && !(v2 && v2.position)) ? ' if you win a position' : ''}` : p.unit == null ? 'Unit price unavailable' : member || (v2 && v2.position) ? `≈ ${usd(p.unit * units)} per day capacity pay, plus traffic` : `If you win a position: ≈ ${usd(p.unit * units)} per day capacity pay. Until then: $0 capacity, traffic pay only`;
+    add('info', 'Projected v2 earnings', projLine + (econ && quoteStale(econ) ? '. Based on the last known quote.' : '. Prices and units can change.'));
 
     const bad = items.filter(i => i.state === 'bad').length, wait = items.filter(i => i.state === 'warn').length;
     out.replaceChildren(
@@ -466,7 +513,7 @@
     const qa = [
       ['Is Sumsub per person or per coldkey?', 'One person = one Sumsub identity = one coldkey. Put all of your hotkeys under that one coldkey; a single Sumsub check covers every one of them. Your share is counted per person, not per hotkey or coldkey. Only ZDR positions need Sumsub.'],
       ['Does KYC matter if I am not doing ZDR?', 'No. Open positions need no KYC and no agreement. Only ZDR positions, which serve zero-data-retention customers, need Sumsub plus the operator agreement.'],
-      ['Why do burns happen?', 'In v2 only penalties burn. The main one: running a miner older than the minimum version cuts your pay by 50%, and that half is burned. Unused budget, such as an empty position, goes to miners holding roster positions instead of burning.'],
+      ['Why do burns happen?', 'Running an outdated miner cuts your pay by 50% and burns the withheld amount. Each operator can receive up to 10% of unused funds across all hotkeys. Any amount that cannot be redistributed under this cap burns.'],
       ['I am outside the US. Is latency a problem?', `Rarely. The bar is p95 completion under ${RULES.maxP95 / 60} minutes per request, and network distance adds well under a second. Ranking uses 7-day uptime, SSH history and verified GPU work, not ping. Requests that ask for the fastest miner may favour closer GPUs, which can lower traffic pay slightly.`],
       ['How many units does my GPU earn?', 'As many as it proves in the gateway\'s load test, up to its class ceiling: RTX 5090 1, RTX PRO 6000 or H100 2, H200 3, B200 or B300 4. One unit is 4 Qwen streams at once. A GPU that proves more than one unit fills several reference positions in the same model.'],
       ['How do load tests work?', `The gateway sends simultaneous synthetic requests and climbs until a level fails. A level passes only if every request completes, p95 time to first token is within the bar, it meets ${FLOORS}, and sampled outputs match a referee. Re-tests come at random every 12 to 24 hours and after any hardware change. A failed re-test lowers your units; real traffic never raises them.`],

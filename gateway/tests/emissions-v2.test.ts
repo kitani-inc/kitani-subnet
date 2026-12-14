@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, expect, test } from 'bun:test';
 import {
-  V2, MODEL_SPECS, allocateV2, beats, beatingNow, cleanStreak, concurrencyStats, epochAt, epochsFor, planRosterV2, publicRosterV2,
+  V2, MODEL_SPECS, allocateV2, splitRollover, beats, beatingNow, cleanStreak, concurrencyStats, epochAt, epochsFor, planRosterV2, publicRosterV2,
   readyChallenges, requiredPositions, rosterScoresV2, sizeTargets, targetUnits, updateChallenges, validateV2,
   type Demand, type TierTarget, type V2Candidate,
 } from '../src/emissions-v2';
@@ -140,29 +140,68 @@ test('automatic growth at 80% of roster capacity; shrinking needs 7 days of publ
   expect(q(sizeTargets([{model: QWEN, tier: 'open', p99: 9, peak: 15}], announced, epoch + 60, ms)).shrink).toBeUndefined();
 });
 
+test('operator rollover is capped across hotkeys and excess cascades to uncapped peers', () => {
+  const scores = new Map([['one', 900], ['two', 100], ['large', 50]]);
+  const operators = new Map([['one', 'shared'], ['two', 'shared'], ['large', 'large']]);
+  for (let i = 0; i < 10; i++) {
+    scores.set('peer' + i, 1);
+    operators.set('peer' + i, 'op' + i);
+  }
+  const awards = splitRollover(1000n, scores, operators);
+  expect(awards.get('one')).toBe(90n);
+  expect(awards.get('two')).toBe(10n);
+  expect(awards.get('large')).toBe(100n); // originally below 10%, above once the first cap binds
+  for (let i = 0; i < 10; i++) expect(awards.get('peer' + i)).toBe(80n);
+  expect([...awards.values()].reduce((sum, n) => sum + n, 0n)).toBe(1000n);
+  expect(splitRollover(1000n, new Map([...scores].reverse()), operators)).toEqual(awards);
+  expect(() => splitRollover(1000n, scores, new Map())).toThrow();
+});
+
+test('rollover never exceeds the original cap or pays a zero score, even with rounding and few operators', () => {
+  for (const amount of [0n, 9n, 10n, 103n, 100000001n]) {
+    for (let count = 1; count <= 24; count++) {
+      const scores = new Map<string, number>(), operators = new Map<string, string>();
+      for (let i = 0; i < count * 2; i++) {
+        scores.set('h' + i, i * i);
+        operators.set('h' + i, 'p' + (i % count));
+      }
+      const awards = splitRollover(amount, scores, operators);
+      expect(awards.has('h0')).toBe(false);
+      const sums = new Map<string, bigint>();
+      for (const [key, value] of awards) {
+        const op = operators.get(key)!;
+        sums.set(op, (sums.get(op) ?? 0n) + value);
+      }
+      for (const sum of sums.values()) expect(sum <= amount / 10n).toBe(true);
+      const max = BigInt(count) * (amount / 10n);
+      expect([...sums.values()].reduce((a, b) => a + b, 0n)).toBe(max < amount ? max : amount);
+    }
+  }
+});
+
 test('uptime vesting: credit vests after 72 outage-free hours; an outage loses only that hotkey\'s pending credit', () => {
   const vest = 60, pool = 100_000_000n, scale = 10e6; // 10 target units, two filled
   const scores = new Map([['a', 1e6], ['b', 1e6]]);
-  const base = {pool, owner: 'burn', scale, scores, inputs: [], vestEpochs: vest};
-  // a is vested, b is new (streak 10): b's credit is pending, a gets its credit plus the leftover.
+  const base = {pool, owner: 'burn', scale, scores, inputs: [], vestEpochs: vest, operators: new Map([['a', 'A'], ['b', 'B']])};
+  // a is vested, b is new (streak 10): b's credit is pending, a gets its credit plus its capped share.
   const r1 = allocateV2({...base, streak: h => h === 'a' ? vest : 10});
   const credit = 75_000_000n / 10n;
   const a1 = r1.accounts.find(x => x.hotkey === 'a')!, b1 = r1.accounts.find(x => x.hotkey === 'b')!;
   expect(a1.vested).toBe(credit);
   expect(b1).toMatchObject({vested: 0n, pending: credit, leftover: 0n});
-  expect(r1.burned).toBe(0n);
-  expect(a1.base).toBe(pool); // unfilled units, b's pending and the whole traffic budget go to a
+  expect(r1.burned).toBe(83_250_000n);
+  expect(a1.base).toBe(16_750_000n); // 7.5 earned plus 9.25 of rollover
   // b reaches 72 hours: pending is released on top of this epoch's credit.
   const r2 = allocateV2({...base, pending: new Map([['b', credit * 5n]]), streak: () => vest});
   const b2 = r2.accounts.find(x => x.hotkey === 'b')!;
   expect(b2).toMatchObject({vested: credit, released: credit * 5n, pending: 0n});
-  expect(r2.burned).toBe(0n);
+  expect(r2.burned).toBe(38_000_000n);
   // Released pending is bounded by the capacity budget; the rest stays pending, never lost.
   const r3 = allocateV2({...base, pending: new Map([['b', 200_000_000n]]), streak: () => vest});
   const b3 = r3.accounts.find(x => x.hotkey === 'b')!;
   expect(b3.released + credit * 2n).toBe(75_000_000n);
   expect(b3.pending).toBe(200_000_000n - b3.released);
-  // An outage forfeits b's pending only; a (vested) keeps everything.
+  // An outage forfeits b's pending only; a (vested) still receives capped rollover.
   const r4 = allocateV2({...base, pending: new Map([['b', 5_000_000n], ['c', 7n]]), streak: h => h === 'b' ? 0 : vest});
   expect(r4.accounts.find(x => x.hotkey === 'b')).toMatchObject({forfeited: 5_000_000n, pending: credit, vested: 0n});
   expect(r4.accounts.find(x => x.hotkey === 'a')!.vested).toBe(credit);
@@ -174,11 +213,12 @@ test('uptime vesting: credit vests after 72 outage-free hours; an outage loses o
   expect(cleanStreak('x', ok, [{}])).toBe(1); // offline (absent) in the previous epoch
 });
 
-test('leftover capacity and traffic go to roster capacity, not burn; only penalties burn', () => {
+test('capped rollover preserves funded usage, penalties and refund recovery', () => {
   const pool = 100_000_000n, scale = 4e6, vest = 60;
   const scores = new Map([['a', 1e6], ['b', 3e6 / 2]]); // b at half uptime on a 3-unit share is fine for the split
   const samples = new Map([['b', {current: 1, outdated: 1, unknown: 0}]]);
-  const r = allocateV2({pool, owner: 'burn', scale, scores, vestEpochs: vest, streak: () => vest, samples,
+  const operators = new Map([['a', 'A'], ['b', 'B']]);
+  const r = allocateV2({operators, pool, owner: 'burn', scale, scores, vestEpochs: vest, streak: () => vest, samples,
     inputs: [{hotkey: 'traffic', cash: 10_000_000n, debit: 0n}, {hotkey: 'a', cash: 0n, debit: 2_000_000n}]});
   const by = (h: string) => r.accounts.find(x => x.hotkey === h)!;
   expect(by('traffic').usage).toBe(7_000_000n);    // 70% of funded cash; a non-roster miner earns traffic only
@@ -186,26 +226,26 @@ test('leftover capacity and traffic go to roster capacity, not burn; only penalt
   expect(by('b').leftover).toBe(0n);               // outdated version: no leftover share, and a 25% cut on credit
   expect(r.withheld).toBe(28_125_000n * 25n / 100n);
   expect(by('a').recovered).toBe(2_000_000n);
-  // Burn is exactly the version cut plus refund recovery: unfilled units and unused traffic went to a.
-  expect(r.burned).toBe(r.withheld + 2_000_000n);
+  // One current operator gets at most 10% of the residual.
+  expect(r.burned).toBe(r.withheld + 2_000_000n + r.unallocatedRollover);
   expect(r.leftover).toBeGreaterThan(0n);
   const paid = r.accounts.reduce((t, x) => t + x.base + x.usage - x.recovered, 0n);
   expect(paid + r.burned).toBe(pool);
   // Traffic over budget is scaled down, never up.
-  const heavy = allocateV2({pool, owner: 'burn', scale, scores: new Map(), vestEpochs: vest, streak: () => vest,
+  const heavy = allocateV2({operators, pool, owner: 'burn', scale, scores: new Map(), vestEpochs: vest, streak: () => vest,
     inputs: [{hotkey: 'x', cash: 100_000_000n, debit: 0n}, {hotkey: 'y', cash: 100_000_000n, debit: 0n}]});
   expect(heavy.accounts.map(x => x.usage)).toEqual([12_500_000n, 12_500_000n]);
   expect(heavy.burned).toBe(75_000_000n); // nobody on the roster: nothing can receive leftover
-  expect(() => allocateV2({pool, owner: 'burn', scale: 1, scores, vestEpochs: vest, streak: () => vest, inputs: []})).toThrow();
+  expect(() => allocateV2({operators, pool, owner: 'burn', scale: 1, scores, vestEpochs: vest, streak: () => vest, inputs: []})).toThrow();
 });
 
 test('ZDR-tier credit needs identity evidence on every sample; the cut goes to the roster, not burn', () => {
-  const r = allocateV2({pool: 100_000_000n, owner: 'burn', scale: 2e6, scores: new Map([['z', 1e6], ['o', 1e6]]), inputs: [], vestEpochs: 60, streak: () => 60,
+  const r = allocateV2({operators: new Map([['z', 'Z'], ['o', 'O']]), pool: 100_000_000n, owner: 'burn', scale: 2e6, scores: new Map([['z', 1e6], ['o', 1e6]]), inputs: [], vestEpochs: 60, streak: () => 60,
     identity: new Map([['z', {eligible: 1, total: 2}]])});
   expect(r.accounts.find(x => x.hotkey === 'z')!.vested).toBe(18_750_000n);
   expect(r.accounts.find(x => x.hotkey === 'o')!.vested).toBe(37_500_000n); // open tier: no identity needed
   expect(r.identityCut).toBe(18_750_000n);
-  expect(r.burned).toBe(0n);
+  expect(r.burned).toBe(35_000_000n);
 });
 
 test('capacity scores follow the frozen roster, uptime and owner binding', () => {

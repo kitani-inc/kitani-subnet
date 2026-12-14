@@ -320,6 +320,7 @@ if(rewards?.v2From) {
   rostersV2=new PaidRostersV2(sql,rewards.v2From,epochMs,live,{livenessSeconds:config.livenessSeconds,barMs:v2Bar,ceilings:loadCeilings});
   rostersV2.quality=(h,m)=>hub.qualificationQuality(h,m);
   rostersV2.persons=()=>personMap(sql);
+  void rostersV2.refreshQuote().catch(()=>console.warn('roster_quote_unavailable'));
   console.info(JSON.stringify({event:'emissions_v2',from_epoch:rewards.v2From,activation:new Date(rewards.v2From*epochMs).toISOString(),publish_by:rostersV2.publishBy,p95_ttft_bar_ms:v2Bar}));
 }
 // v2 proven concurrency (docs/PAID-CAPACITY.md): gateway-run load tests. They start as soon as migration 109 exists,

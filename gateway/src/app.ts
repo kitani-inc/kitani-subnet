@@ -507,6 +507,7 @@ export function serve(deps: AppDeps, port: number) {
         if (url.pathname === '/v1/subnet/economics' && request.method === 'GET') {
           const economics = deps.rostersV2?.economics();
           return economics ? Response.json(economics, { headers: { 'cache-control': 'public, max-age=60' } })
+            : deps.rostersV2 ? Response.json({error: 'Waiting for a miner pool quote.'}, {status: 503, headers: {'cache-control': 'no-store'}})
             : Response.json({ error: 'Economics are published once the v2 roster is configured.' }, { status: 404, headers: { 'cache-control': 'no-store' } });
         }
         if (url.pathname === '/v1/subnet/leaderboard' && request.method === 'GET' && url.searchParams.get('view') === 'demand') {
