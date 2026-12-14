@@ -480,7 +480,7 @@ export class Hub {
         pool.push([s.hello!.hotkey, m.max - m.active]); }
     }
     const previous=key?this.affinity.get(key):undefined;
-    if(!fastest && !(previous && this.now()-previous.at<AFFINITY_TTL_MS)) {
+    if(priority === 'paid' && !fastest && !(previous && this.now()-previous.at<AFFINITY_TTL_MS)) {
       const trial=this.o.qualificationPick?.(model,healthy);
       if(trial && healthy.some(([h])=>h===trial)) {
         onEligible?.(trial);
