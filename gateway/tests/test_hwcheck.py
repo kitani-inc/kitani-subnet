@@ -182,6 +182,25 @@ class Zdr(unittest.TestCase):
         self.assertIn("inference_traced", self.codes(findings))
         self.assertIn("request_logging_env", self.codes(findings))
 
+    def test_multi_gpu_workers_and_direct_miner(self):
+        with tempfile.TemporaryDirectory() as root:
+            for rank in range(4):
+                proc(root, 100 + rank, "VLLM::Worker_TP", f"VLLM::Worker_TP{rank}")
+                proc(root, 104 + rank, "VLLM::Worker_DP", f"VLLM::Worker_DP1_TP{rank}")
+            gpu_pids = set(range(100, 109))
+            for name, entry in [("kitani-miner", "/bin/kitani-miner"), ("kitani-miner", "/bin/python3 /bin/kitani-miner"),
+                                ("python3", "python3 -m kitani_miner.main")]:
+                proc(root, 108, name, entry + " --model z-ai/glm=32")
+                self.assertEqual(self.codes(self.scan(root, gpu_pids=gpu_pids)), [])
+            proc(root, 108, "python3", "python3 /bin/kitani-miner --model=glm", tracer=20)
+            proc(root, 100, "VLLM::Worker_TP", "VLLM::Worker_TP0", environ=["VLLM_LOGGING_LEVEL=DEBUG"])
+            self.assertEqual(self.codes(self.scan(root, gpu_pids=gpu_pids)), ["inference_traced", "request_logging_env"])
+            for cmd in ["python -c kitani-miner --model glm", "python other.py kitani-miner --model glm",
+                        "kitani-miner --wallet x", "kitani-miner --model", "VLLM::Worker_TP", "VLLM::Worker_TP1 extra",
+                        "VLLM::Worker_TP1x", "VLLM::Worker_DP1_TP-1"]:
+                proc(root, 109, cmd.split()[0], cmd)
+                self.assertIn("foreign_gpu_process", self.codes(self.scan(root, gpu_pids={109})), cmd)
+
     def test_clean_box_has_no_failures(self):
         with tempfile.TemporaryDirectory() as root:
             proc(root, 100, "python3", "python3 -m vllm.entrypoints.openai.api_server --model x --port 8000", environ=["PATH=/usr/bin"])

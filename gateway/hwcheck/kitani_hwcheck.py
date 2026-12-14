@@ -261,7 +261,8 @@ PROXIES = {"nginx", "haproxy", "envoy", "socat", "caddy", "traefik", "tinyproxy"
 INFERENCE = re.compile(r"(vllm|sglang)")
 # vLLM replaces its engine command line with this process title. Match the whole title,
 # not arbitrary uppercase prefixes or mentions. Process names remain a heuristic, not identity proof.
-VLLM_ENGINE = re.compile(r"VLLM::EngineCore(?:_DP[0-9]+)?")
+VLLM_TITLE = re.compile(r"VLLM::(?:EngineCore(?:_DP[0-9]+)?|Worker_(?:DP[0-9]+(?:_TP[0-9]+)?|TP[0-9]+(?:_DP[0-9]+)?))")
+PYTHON = re.compile(r"python(?:3(?:[.][0-9]+)?)?")
 # Flags and variables that make vLLM or SGLang write prompts or outputs to logs.
 LOGGING_FLAGS = re.compile(r"(--enable-log-requests|--enable-log-outputs|--log-requests|--log-requests-level|--log-level[ =]debug|"
                            r"--uvicorn-log-level[ =](debug|trace)|--enable-request-id-headers-log)")
@@ -275,7 +276,7 @@ def tool_name(p: dict) -> str:
 
 
 def is_inference(p: dict) -> bool:
-    return bool(INFERENCE.search(p["cmdline"]) or VLLM_ENGINE.fullmatch(p["cmdline"]))
+    return bool(INFERENCE.search(p["cmdline"]) or VLLM_TITLE.fullmatch(p["cmdline"]))
 
 
 # Exact published kitani_miner.patches.ENTRY bootstrap; do not allow arbitrary Python
@@ -284,8 +285,40 @@ def is_inference(p: dict) -> bool:
 MINER_ENTRY_SHA256 = "a0ebca60c580731bb32445ae515b04a7255826d26483fcab06727c7d437fd55f"
 
 
+def direct_miner(p: dict, argv: list[str]) -> bool:
+    # Match the installed console script or explicit Python entrypoint, with
+    # the required serving argument. Never search arbitrary arguments for a name.
+    if not argv:
+        return False
+    exe = os.path.basename(argv[0])
+    if exe == "kitani-miner" and p.get("name") == exe:
+        args = argv[1:]
+    elif PYTHON.fullmatch(exe) and (p.get("name") == "kitani-miner" or PYTHON.fullmatch(p.get("name", ""))):
+        args = argv[1:]
+        if args and args[0] == "-u":
+            args = args[1:]
+        if args and os.path.basename(args[0]) == "kitani-miner":
+            args = args[1:]
+        elif args[:2] == ["-m", "kitani_miner.main"]:
+            args = args[2:]
+        else:
+            return False
+    else:
+        return False
+    for i, arg in enumerate(args):
+        if arg == "--":
+            break
+        if arg == "--model" and i + 1 < len(args):
+            return bool(args[i + 1]) and not args[i + 1].startswith("-")
+        if arg.startswith("--model="):
+            return bool(arg[len("--model="):])
+    return False
+
+
 def is_miner(p: dict, procs: list[dict]) -> bool:
     argv = p.get("argv", [])
+    if direct_miner(p, argv):
+        return True
     prefix = argv[1:argv.index("-c")] if "-c" in argv else None
     if prefix not in ([], ["-u"], ["-I", "-B"]):
         return False
@@ -293,9 +326,9 @@ def is_miner(p: dict, procs: list[dict]) -> bool:
     parent = next((q for q in procs if q["pid"] == p.get("ppid")), None)
     parent_argv = parent.get("argv", []) if parent else []
     parent_entry = bool(parent and (tool_name(parent) == "kitani-miner" or
-        (len(parent_argv) >= 2 and re.fullmatch(r"python(?:3(?:[.][0-9]+)?)?", os.path.basename(parent_argv[0]))
+        (len(parent_argv) >= 2 and PYTHON.fullmatch(os.path.basename(parent_argv[0]))
          and os.path.basename(parent_argv[1]) == "kitani-miner")))
-    return bool(len(argv) > code_index + 1 and re.fullmatch(r"python(?:3(?:[.][0-9]+)?)?", os.path.basename(argv[0]))
+    return bool(len(argv) > code_index + 1 and PYTHON.fullmatch(os.path.basename(argv[0]))
                 and argv[code_index - 1] == "-c" and hashlib.sha256(argv[code_index].encode()).hexdigest() == MINER_ENTRY_SHA256
                 and parent_entry and parent.get("uid") == p.get("uid"))
 

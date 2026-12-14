@@ -176,7 +176,14 @@ export type Floors = Record<string, number>;
 export const DEFAULT_FLOORS: Floors = { '*': 0.2 };
 
 export interface Sample { uuid: string; row: number; col: number }
+// Operator logs only. Never persist process names in public GPU results or
+// include paths, command lines, environment variables or process IDs.
+function processLabel(name: unknown): string {
+  return typeof name === 'string' && /^[A-Za-z0-9_][A-Za-z0-9_.:+-]{0,62}$/.test(name) ? name : 'unknown';
+}
+
 export interface Verdict {
+  foreignProcesses?: string[];
   ok: boolean; failures: string[]; warnings: string[]; zdrFailures: string[];
   gpus: { uuid: string; name: string; class: string | null; memory_gib: number; tflops: number | null; fill_gbps: number | null }[];
 }
@@ -192,8 +199,10 @@ export function evaluate(report: any, ctx: {
 }): Verdict {
   const failures = new Set<string>(), warnings = new Set<string>(), zdr = new Set<string>();
   const gpus: Verdict['gpus'] = [];
+  const foreign = new Set<string>();
   const done = () => ({ ok: failures.size === 0 && (!ctx.zdr || zdr.size === 0), failures: [...failures, ...(ctx.zdr ? [...zdr].map(z => 'zdr:' + z) : [])],
-    warnings: [...warnings], zdrFailures: [...zdr], gpus });
+    warnings: [...warnings], zdrFailures: [...zdr], gpus,
+    ...(foreign.size ? { foreignProcesses: [...foreign] } : {}) });
   if (!report || report.type !== 'report' || report.nonce !== ctx.nonce) { failures.add('bad_report'); return done(); }
   const nvml: any[] = Array.isArray(report.nvml) ? report.nvml : [], procfs: any[] = Array.isArray(report.procfs) ? report.procfs : [];
   const cuda: any[] = Array.isArray(report.cuda) ? report.cuda : [], proofs: any[] = Array.isArray(report.proofs) ? report.proofs : [];
@@ -231,7 +240,12 @@ export function evaluate(report: any, ctx: {
     const procs: any[] = Array.isArray(g.processes) ? g.processes : [];
     const kinds = procs.map(p => (report.gpu_processes ?? []).find((q: any) => q.pid === p.pid));
     if (kinds.filter(k => k?.inference).length > 1) failures.add('gpu_shared');
-    if (kinds.some(k => k && !k.inference && k.miner !== true)) { warnings.add('foreign_gpu_process'); zdr.add('foreign_gpu_process'); }
+    for (const k of kinds) {
+      if (!k || k.inference || k.miner === true) continue;
+      warnings.add('foreign_gpu_process');
+      zdr.add('foreign_gpu_process');
+      if (foreign.size < 8) foreign.add(processLabel(k.name));
+    }
     if (procs.length && procs.every(p => Number.isFinite(p.used))) {
       const unaccounted = Number(g.memory_used) - procs.reduce((a, p) => a + Number(p.used), 0);
       if (unaccounted > Math.max(2 * 2 ** 30, 0.05 * Number(g.memory_total))) { warnings.add('unaccounted_vram'); zdr.add('unaccounted_vram'); }
@@ -256,6 +270,7 @@ export function evaluate(report: any, ctx: {
     for (const f of Array.isArray(report.zdr) ? report.zdr : []) {
       const code = f?.code;
       if (typeof code !== 'string' || !/^[a-z_]{1,64}$/.test(code)) { zdr.add('invalid_zdr_finding'); continue; }
+      if (code === 'foreign_gpu_process' && foreign.size < 8) foreign.add(processLabel(f.tool));
       if (ZDR_REVIEW_CODES.has(code) || ZDR_INFORMATION_CODES.has(code)) warnings.add(code);
       else zdr.add(code); // Capture, logging and other failures cannot be downgraded by severity.
     }
@@ -495,7 +510,7 @@ export class HardwareVerifier {
     }
     await this.o.store.record(m.hotkey, this.o.mode, verdict, trigger);
     console.info(JSON.stringify({ event: 'hardware_check', hotkey: m.hotkey, mode: this.o.mode, trigger, ok: verdict.ok,
-      failures: verdict.failures, warnings: verdict.warnings, gpus: verdict.gpus.map(g => g.class ?? g.name) }));
+      failures: verdict.failures, warnings: verdict.warnings, foreign_gpu_processes: verdict.foreignProcesses, gpus: verdict.gpus.map(g => g.class ?? g.name) }));
     if (this.o.mode === 'active' && (verdict.ok || this.enforcing())) {
       await this.o.hooks.record(m.hotkey, verdict.ok, verdict.ok ? 'hardware:pass' : 'hardware:' + verdict.failures.join(','));
       if (m.zdr && verdict.zdrFailures.length) await this.o.store.revokeZdr(m.hotkey);
