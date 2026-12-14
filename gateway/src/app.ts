@@ -339,7 +339,7 @@ export async function chat(deps: AppDeps, request: Request, zdr=false, free=fals
       deps.metrics?.inc('kitani_subnet_missing_logprobs_total', { tier });
       await deps.epochs.recordCheck(minerHotkey, 'spot', false, body.model, 'missing_logprobs').catch(e => console.error('record check', e));
       deps.hub.penalize(minerHotkey, body.model, 'missing_logprobs');
-    } else if(!free && !zdr) deps.spot?.maybe(body.model, upstream, minerHotkey, tier, positions);
+    } else if(!free && !zdr && !(body.model.startsWith('qwen/qwen4-35b-a3b') && inputTokens > 2048)) deps.spot?.maybe(body.model, upstream, minerHotkey, tier, positions);
     // ZDR conversations are never retained for or replayed to spot verifiers/reference workers.
     deps.metrics?.inc('kitani_subnet_completion_tokens_total', { tier }, completion);
     // Never bill above the input api2 reserved for this job (its settlement refuses more); api2 sends that

@@ -202,6 +202,7 @@ export async function rosterCandidatesV2(sql: SQL, live: readonly Live[], now: n
         OR count(*) FILTER (WHERE c.kind='verifier' AND c.detail='known_answer_failed')>=2
         FROM subnet_checks c WHERE c.hotkey=${miner.hotkey} AND NOT c.ok AND c.kind NOT IN('liveness','admission')
           AND coalesce(c.detail,'') NOT LIKE 'admission:%' AND c.created_at>=${new Date(now - DAY_MS)}
+          AND NOT (c.kind='hardware' AND c.detail IS NOT DISTINCT FROM 'hardware:gpu_claimed_by_another_hotkey' AND h.ok AND h.checked_at > c.created_at)
           AND NOT EXISTS (SELECT 1 FROM subnet_verifier_reviews r WHERE r.check_id=c.id AND c.kind='verifier' AND c.detail='disagreed_with_majority')) recent_failure,
       (SELECT count(*) FILTER(WHERE l.ok)::int FROM subnet_checks l WHERE l.hotkey=${miner.hotkey} AND l.kind='liveness' AND l.created_at>=${new Date(now - WEEK_MS)}) up,
       (SELECT count(*) FILTER(WHERE x.ok)::float8/nullif(count(*),0) FROM subnet_hardware_results x WHERE x.hotkey=${miner.hotkey} AND x.mode='active' AND x.checked_at>=${new Date(now - WEEK_MS)}) ssh,
