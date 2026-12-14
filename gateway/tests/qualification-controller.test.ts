@@ -1,0 +1,60 @@
+import {test,expect} from 'bun:test';
+import {V2_POLICY,type V2Candidate,type V2Roster} from '../src/emissions-v2';
+import {QualificationController,SN132_TRIAL_EPOCH} from '../src/qualification-controller';
+import {PaidRostersV2} from '../src/roster-v2';
+import type {QualificationEvidence} from '../src/qualification-evidence';
+
+const model='qwen/qwen4-35b-a3b', ms=4320000, epoch=SN132_TRIAL_EPOCH, now=ms*epoch;
+const candidate=(hotkey:string,person=hotkey)=>({hotkey,owner:hotkey,model,person,gpus:[hotkey],zdr:false,
+  requests:64,dayCompleted:12,concentrated:true,provenSlots:4,ceilingUnits:1,ttftP95Ms:null} as V2Candidate);
+function fixture(full=false) {
+  const plan={policy:V2_POLICY,epoch,preparedAt:'2026-12-12T00:00:00Z',targets:[{model,tier:'open',primary:1,reserve:1,slots:4,gpuUnits:1}],
+    members:[{hotkey:'paid',tier:'open',model,units:full?2:1}]} as V2Roster;
+  const candidates=[candidate('a','same'),candidate('b','same'),candidate('c'),candidate('paid'),{...candidate('bad'),provenSlots:0}];
+  const stats:QualificationEvidence={demand:[{model,zdr:false,count:100}],miners:candidates.map(c=>({
+    hotkey:c.hotkey,model,owner:c.owner,zdr:false,completed:0,onlineBuckets:[1,2],onlineSeconds:600,dayOnlineSeconds:7200}))};
+  return {plan,candidates,stats};
+}
+test('verified siblings share one turn, saturation uses units, no penalties for payer concentration',()=>{
+  for(const full of [true,false]){
+    const {plan,candidates,stats}=fixture(full), controller=new QualificationController();
+    controller.update(plan,candidates,new Map(),stats,now,300);
+    expect(controller.lookup(candidates[0])).toMatchObject({qualification_rate_per_hour:6,estimated_hours_remaining:6,
+      waiting_operators:2,target_share:full?.05:.1});
+    const available=new Set(candidates.map(c=>c.hotkey));
+    const picks=Array.from({length:100},()=>controller.pick(model,false,available,now)).filter(Boolean);
+    expect(picks.length).toBe(full?5:10);
+    expect(picks.filter(x=>x==='c').length).toBeGreaterThanOrEqual(Math.floor(picks.length/2));
+    expect(picks.every(x=>['a','b','c'].includes(x!))).toBe(true);
+    expect(controller.pick(model,true,available,now)).toBeUndefined();
+  }
+});
+test('a disconnected sibling retains credit across restart without multiplying time',()=>{
+  const {plan,candidates,stats}=fixture();
+  candidates.shift();
+  stats.miners[0].completed=9;
+  const controller=new QualificationController();
+  controller.update(plan,candidates,new Map([['a','same']]),stats,now,300);
+  const picks=Array.from({length:25},()=>controller.pick(model,false,new Set(['b','c']),now)).filter(Boolean);
+  expect(picks).toEqual(['c']);
+});
+test('next epoch switches policy and rejects changed owners and stale data',()=>{
+  const {plan,candidates,stats}=fixture();
+  let time=now-1,owner='changed';
+  const roster=new PaidRostersV2(null as never,epoch-100,ms,()=>[{hotkey:'a',owner,models:[model]}],
+    {qualificationFrom:epoch,livenessSeconds:300,barMs:6000},()=>time);
+  roster.current=plan;
+  roster['currentAsOf']=epoch;
+  roster['lastPreview']=time;
+  roster['context']={wallets:[],persons:new Map()};
+  roster['candidates']=candidates;
+  roster['trials'].update(plan,candidates,new Map(),stats,time,300);
+  const trials=(n:number)=>Array.from({length:n},()=>roster.trial(model,[['a',1]])).filter(Boolean);
+  expect(trials(20)).toEqual(['a']);
+  time++;
+  expect(trials(20)).toEqual([]);
+  owner='a';
+  expect(trials(5)).toEqual(['a']);
+  time+=181000;
+  expect(trials(20)).toEqual([]);
+});

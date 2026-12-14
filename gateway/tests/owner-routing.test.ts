@@ -100,4 +100,10 @@ test('only paid requests advance qualification trials', () => {
   expect(picks).toBe(0);
   expect(hub.pick(model, OPEN, undefined, undefined, undefined, false, undefined, 'paid')).toBe('candidate');
   expect(picks).toBe(1);
+  const tiers:boolean[]=[];
+  hub['o'].qualificationPick=(_model,_available,zdr)=>{tiers.push(zdr);return 'candidate';};
+  hub.pick(model, OPEN, undefined, new Set(['candidate']), 'thread', false, undefined, 'paid');
+  hub.pick(model, OPEN, undefined, new Set(['candidate']), 'thread', false, undefined, 'paid');
+  hub.pick(model, OPEN, undefined, undefined, undefined, true, undefined, 'paid');
+  expect(tiers).toEqual([true]);
 });

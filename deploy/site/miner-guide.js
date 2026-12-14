@@ -139,7 +139,37 @@
       detail: `${m.primary} positions + ${m.reserve} paid reserve${m.reserve === 1 ? '' : 's'} · ${m.filledPrimary + m.filledReserve} filled` }));
   }
   // v2 nests qualification under `progress`; v1 has it flat.
-  const evidenceOf = e => e.progress ? { model: e.model, requests: e.progress.requests, success: e.progress.success, p95Seconds: e.progress.p95_completion_seconds, observedSlots: e.progress.observed_slots } : e;
+  function qualificationCard(row) {
+    const p = row.progress || row;
+    const valid = n => Number.isFinite(n) && n >= 0;
+    const requests = valid(p.requests) ? p.requests : null;
+    const goal = valid(p.required_requests) ? p.required_requests : RULES.minRequests;
+    const rate = p.qualification_rate_per_hour, hours = p.estimated_hours_remaining;
+    const met = !goal || (requests !== null && requests >= goal);
+    const progress = requests === null ? null : Math.min(goal, requests);
+    const metric = (label, value) => h('div', {}, h('dt', {}, label), h('dd', {}, value));
+    const last = p.last_qualifying_request_at;
+    const quality = [];
+    if (requests && valid(p.success)) quality.push(pct(p.success) + ' completed');
+    const p95 = p.p95_completion_seconds ?? p.p95Seconds;
+    if (requests && valid(p95) && p95 > 0) quality.push(Math.round(p95) + 's p95 completion');
+    const count = requests === null ? 'Unknown' : requests.toLocaleString('en-US');
+    const name = model(row.model).name;
+    return [
+      h('div', {}, goal ? `${count} / ${goal} qualifying paid requests · last 7 days` : 'Request minimum waived for ZDR retention'),
+      goal > 0 && progress !== null && h('div', { class: 'mg-progress', role: 'progressbar', 'aria-label': name + ' qualifying requests',
+        'aria-valuemin': 0, 'aria-valuemax': goal, 'aria-valuenow': progress }, h('i', { style: `width:${progress / goal * 100}%` })),
+      h('dl', { class: 'mg-trial' },
+        metric('Paid per online hour', valid(rate) ? rate.toLocaleString('en-US', { maximumSignificantDigits: 3 }) : 'Unknown'),
+        metric('Time to minimum', met ? (goal ? 'Reached' : 'Waived') : !valid(hours) ? 'Unknown' : hours < 1 ? '<1h' : '≈ ' + Math.ceil(hours) + 'h'),
+        metric('Waiting operators', valid(p.waiting_operators) ? p.waiting_operators : 'Unknown'),
+        metric('Shared trial target', valid(p.target_share) ? pct(p.target_share) : 'Unknown')),
+      h('div', {}, 'Last qualifying request · ', last && Number.isFinite(Date.parse(last)) ? et(last) : 'Unknown'),
+      quality.length ? h('div', {}, quality.join(' · ')) : null,
+      row.qualification && h('div', { class: 'mg-trial-note' }, row.qualification),
+      p.trial_exclusion && h('div', {}, 'Trial routing · ', p.trial_exclusion),
+    ];
+  }
   const planLabel = r => r.active ? 'Current paid term' : r.upcoming ? 'Next term (frozen)' : 'Provisional until assignments';
 
   function unitPrice(e) {
@@ -332,7 +362,10 @@
   }
   const standers = [];
 
+  const latestLookup = new WeakMap();
   async function check(hotkey, out, example) {
+    const lookup = Symbol();
+    latestLookup.set(out, lookup);
     if (!HK.test(hotkey)) { out.replaceChildren(h('p', { class: 'mg-status mg-status-bad' }, 'That is not a hotkey address. It starts with 5 and is 48 characters long.')); return; }
     out.replaceChildren(h('p', { class: 'mg-muted mg-mt' }, 'Checking ' + short(hotkey) + '…'));
     const mock = forceMock || example;
@@ -345,9 +378,11 @@
       economics(),
       API.account ? safe(() => get(API.account(hotkey)), () => null) : null,
     ]);
+    if (latestLookup.get(out) !== lookup) return;
     const miner = (lb.miners || []).find(m => m.hotkey === hotkey);
     const v2 = look && look.v2 || null;
-    const ev = (look && look.evidence || []).map(evidenceOf).sort((a, b) => b.requests - a.requests)[0] || null;
+    const evidence = (look?.evidence || []).slice().sort((a, b) => (b.progress || b).requests - (a.progress || a).requests);
+    const ev = evidence[0];
     const pl = plan(r), member = (pl.members || []).find(m => m.hotkey === hotkey);
     const p = unitPrice(econ);
     const items = [];
@@ -370,9 +405,8 @@
 
     // Load test (v2): v2.load_test, else the busiest evidence row's.
     const lt = v2 && v2.load_test || ((look && look.evidence) || []).map(e => e.load_test).find(Boolean) || null;
-    const assignAt = et(TIMELINE.find(t => t.key === 'assign').at);
-    if (!lt || !lt.last_test_at) add(lt && lt.note ? 'bad' : 'warn', 'Load test', lt && lt.note ? lt.note : 'No load test on record yet. The first one runs once the miner is serving with a passing SSH check (load tests start Wed Dec 9, 6:00 PM EST).',
-      [h('span', {}, `Stay online and idle enough to be tested. No passed load test by ${assignAt} means no units in the first term.`)]);
+    if (!lt || !lt.last_test_at) add(lt && lt.note ? 'bad' : 'warn', 'Load test', lt?.note || 'No load test on record yet.',
+      [h('span', {}, 'Stay online with a passing SSH check and leave enough free capacity for the gateway to test your miner.')]);
     else {
       const proven = +lt.proven_concurrency || 0, u = +lt.units || 0, cap = lt.ceiling_units;
       const detail = `Proven ${proven} concurrent stream${proven === 1 ? '' : 's'}${lt.model ? ' on ' + model(lt.model).name : ''} · ${u.toLocaleString('en-US', { maximumFractionDigits: 3 })} unit${u === 1 ? '' : 's'}${cap != null ? ' of a ' + cap + '-unit ceiling' : ''} · last test ${et(lt.last_test_at)}${lt.note ? ' · ' + lt.note : ''}`;
@@ -408,18 +442,17 @@
     else add('info', 'Sumsub and operator agreement (ZDR only)', kyc === 'pending' ? 'Your verification is in review. Meanwhile you can still hold an Open position.' : kyc === 'none' ? 'Not verified. That is fine for Open positions: they need no KYC.' : 'Open positions need no KYC. ZDR status is shown on the provider portal.',
       [h('span', {}, 'Only if you want ZDR positions: '), h('a', { href: 'https://provider.kitani.ai/#zdr' }, 'verify with Sumsub and sign the operator agreement'), h('span', {}, ' (one person, one coldkey).')]);
 
-    // Qualification
-    if (!ev) add('bad', `Qualification: ${RULES.minRequests} paid requests in 24 hours`, 'No paid requests counted yet since your current hardware registration.',
-      [h('span', {}, 'Stay online with a passing SSH check. The gateway sends every 20th request to miners still below 100, so traffic comes to you.')]);
-    else {
-      const n = Math.min(ev.requests, RULES.minRequests);
-      const qual = h('div', { class: 'mg-progress', role: 'progressbar', 'aria-valuemin': 0, 'aria-valuemax': RULES.minRequests, 'aria-valuenow': n }, h('i', { style: `width:${n / RULES.minRequests * 100}%` }));
-      add(ev.requests >= RULES.minRequests ? 'ok' : 'warn', `Qualification: ${ev.requests.toLocaleString()}/${RULES.minRequests} paid requests (24h)`, [qual, h('span', {}, model(ev.model).name)],
-        ev.requests >= RULES.minRequests ? null : [h('span', {}, `${RULES.minRequests - ev.requests} to go. Stay online; qualification traffic is routed to you automatically.`)]);
-      add(ev.success >= RULES.minCompleted ? 'ok' : 'bad', `Completed ${pct(ev.success)} (needs 99%+)`, ev.success >= RULES.minCompleted ? 'Above the bar.' : 'Too many requests failed or timed out.',
-        ev.success >= RULES.minCompleted ? null : [h('span', {}, 'Check vLLM for out-of-memory restarts and lower your max concurrent requests (the number after = in --model).')]);
-      add(ev.p95Seconds > 0 && ev.p95Seconds <= RULES.maxP95 ? 'ok' : 'bad', `Latency: p95 ${Math.round(ev.p95Seconds)}s (bar: under ${RULES.maxP95 / 60} min)`, h('div', { class: 'mg-meter' }, h('i', { style: `width:${Math.min(100, ev.p95Seconds / RULES.maxP95 * 100)}%` }), h('b', { style: 'left:100%' })),
-        ev.p95Seconds <= RULES.maxP95 ? null : [h('span', {}, 'Your slowest requests take too long. Serve fewer concurrent requests or use a faster GPU.')]);
+    // The request count and measured pace use different rolling windows.
+    if (!ev) add('warn', 'Qualification', look?.status || 'Qualification data unavailable. Check again later.');
+    for (const row of evidence) {
+      const details = qualificationCard(row);
+      if (row === evidence[evidence.length - 1]) details.push(h('div', { class: 'mg-trial-foot' },
+        'Pace uses qualifying requests per online hour over the last 24 hours. Waiting operators and the shared target refer to open traffic from epoch 416036. Demand varies, so timing and a roster position are never guaranteed.'));
+      const sample = row.progress || row;
+      const poorQuality = sample.requests > 0 && ((Number.isFinite(sample.success) && sample.success < RULES.minCompleted) ||
+        (sample.p95_completion_seconds ?? sample.p95Seconds) > RULES.maxP95);
+      add(poorQuality ? 'bad' : row.qualified ? 'ok' : 'warn', 'Qualification · ' + model(row.model).name, details,
+        poorQuality ? [h('span', {}, 'Aim for at least 99% completion and p95 completion within 180s. Check for timeouts or lower concurrency.')] : null);
     }
 
     // Rank / position
@@ -427,8 +460,7 @@
     else if (v2 && v2.rank) add(v2.rank.rank <= v2.rank.positions ? 'ok' : 'warn', `Rank #${v2.rank.rank} on ${model(v2.rank.model).name}: ${v2.rank.rank <= v2.rank.positions ? 'inside' : 'outside'} the ${v2.rank.positions} paid positions`,
       v2.challenge ? `Challenging the weakest holder: ${v2.challenge.hours}/${RULES.challengeHours} hours ahead.` : (v2.rank.weakest_holder_gap ? 'Gap to the weakest holder: ' + v2.rank.weakest_holder_gap : ''),
       v2.rank.rank <= v2.rank.positions ? null : [h('span', {}, 'Rank is 7-day uptime, then SSH history, then verified GPU work. Beat the weakest holder for 24 hours to take its position, or pick a model with open positions.')]);
-    else add('info', 'Rank and position', 'Not on the published roster. Ranks publish with the first assignments, by ' + et(TIMELINE.find(t => t.key === 'assign').at) + '.',
-      [h('span', {}, 'Meet every item above before then. Ties go to 7-day uptime, then SSH history, then verified GPU work.')]);
+    else add('info', 'Rank and position', 'No published position for this hotkey. Ranking uses 7-day uptime, then SSH history, then verified GPU work.');
 
     // Projected
     const units = member ? member.units : v2 && v2.position ? v2.position.units : lt && lt.units > 0 ? +lt.units : ev ? model(ev.model).units : (miner && miner.models && miner.models[0] ? model(miner.models[0]).units : 1);
@@ -520,7 +552,8 @@
       ['I have several GPUs. How does that work?', 'One GPU = one hotkey. There is no per-operator cap. Hotkeys on one IP, coldkey or person are load-tested together, so one GPU cannot answer for two hotkeys.'],
       ['How does GLM 5.3 Flash work?', 'A full GLM position is 4 units at 8 streams at once. A single B300 that proves 8 GLM streams earns all 4. Four RTX 5090s also have a ceiling of 4, but earn only what they prove: 4 GLM streams is 2 units.'],
       ['How many Qwen positions are there?', 'It depends on demand. Position counts are sized from the last 7 days of paid traffic and change term to term. See the live open positions on this page for today\'s numbers.'],
-      ['When do I start earning?', `Be online by ${et(TIMELINE.find(t => t.key === 'loadtest').at)}, when load tests start: no passed load test by ${et(TIMELINE.find(t => t.key === 'assign').at)} means no units in the first term. Capacity pay starts when you hold a position (v2 live: ${et(launch_())}). Capacity credit vests after ${RULES.vestingHours} hours without an outage, so a brand-new hotkey is not paid out on day one. Traffic pay starts with your first paid request.`],
+      ['How do new miners qualify?', 'From epoch 416036, the gateway targets 5% of eligible paid demand for trials per model and tier, rising to 10% with vacancies. It prioritizes operators with fewer qualifying requests per online hour, then selects a hotkey. Free and miner-linked traffic do not count. Meeting the request minimum alone does not guarantee a position. Reliability, latency and load tests also matter.'],
+      ['When do I start earning?', 'Traffic pay starts with eligible paid requests. Capacity pay requires a roster position and vests after ' + RULES.vestingHours + ' hours of uptime.'],
       ['How does vesting work? What does an outage cost?', `Capacity credit vests once a hotkey has run ${RULES.vestingHours} hours without an outage. An outage forfeits only that hotkey's still-pending credit: credit that already vested stays yours, and your other hotkeys are not affected.`],
       ['PRO 6000 Qwen4 checks failing?', 'The reference outputs are being re-taken with MTP off before launch. Keep MTP off per the published config.'],
       ['Can the split change after launch?', `Not for ${RULES.frozenMonths} months. 41% to miners, 75% capacity / 25% traffic is frozen until ${etDate(TIMELINE.find(t => t.key === 'frozen').at)}. Position counts can still grow with demand.`],
@@ -548,7 +581,8 @@
       return { mock: true, policy: 'emissions-v2', preview: { preparedAt: v1.preparedAt, members: [] }, models: v1.models.map(x => ({ model: x.model, tiers: x.tiers })) };
     },
     hardware: hk => ({ hotkey: hk, checked: true, mode: 'active', ok: true, failures: [], gpus: [{ name: 'NVIDIA GeForce RTX 5090' }], checked_at: new Date(Date.now() - 3 * 36e5).toISOString() }),
-    lookup: hk => ({ hotkey: hk, evidence: [{ model: 'qwen/qwen4-35b-a3b-abliterated', progress: { requests: 87, required_requests: 100, observed_slots: 3, success: 0.996, p95_completion_seconds: 41 } }],
+    lookup: hk => ({ hotkey: hk, evidence: [{ model: 'qwen/qwen4-35b-a3b-abliterated', progress: { requests: 87, required_requests: 100, qualification_rate_per_hour: 2.6, estimated_hours_remaining: 5,
+      waiting_operators: 4, target_share: 0.05, last_qualifying_request_at: new Date(Date.now() - 18 * 6e4).toISOString(), observed_slots: 3, success: 0.996, p95_completion_seconds: 41 } }],
       v2: { tier: 'open', kyc: 'none', agreement: false, uptime_7d: 0.994, vesting: { hours: 41, of: 72 }, load_test: { model: 'qwen/qwen4-35b-a3b-abliterated', proven_concurrency: 4, units: 1, ceiling_units: 1, last_test_at: new Date(Date.now() - 9 * 36e5).toISOString(), note: null }, position: null, rank: { model: 'qwen/qwen4-35b-a3b-abliterated', rank: 3, positions: 5 }, challenge: null,
         projected_usd_per_day: { capacity: 28.1, traffic: 3.4, leftover: 1.2, basis: 'if_assigned' } } }),
   };
@@ -653,6 +687,11 @@ background:linear-gradient(180deg,#17181b,#111214);box-shadow:inset 0 1px 0 rgb(
 .mg-check b{color:var(--mg-ink);font-weight:550}
 .mg-ico{display:flex;flex:none;margin-top:1px;color:var(--mg-muted)}.mg-ok>.mg-ico{color:var(--mg-ok)}.mg-bad>.mg-ico{color:var(--mg-bad)}.mg-warn>.mg-ico{color:var(--mg-warn)}
 .mg-sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+.mg-trial{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,132px),1fr));gap:12px;margin:14px 0;padding:12px;border:1px solid var(--mg-line);border-radius:10px}
+.mg-trial dt{font-size:12px}
+.mg-trial dd{margin:3px 0 0;color:var(--mg-ink);font-size:16px;font-weight:550;font-variant-numeric:tabular-nums}
+.mg-trial-note{margin-top:6px;color:var(--mg-ink2)}
+.mg-trial-foot{margin-top:10px;font-size:12px}
 .mg-check li>div{flex:1;min-width:0}
 .mg-detail{margin-top:2px;color:var(--mg-muted);font-size:13px}
 .mg-fix{margin-top:8px;padding:10px 12px;border-left:2px solid var(--mg-bad);border-radius:0 8px 8px 0;background:rgb(255 255 255 / .025);font-size:13px}
