@@ -90,3 +90,14 @@ test('private sessions remain independently routable', () => {
   expect(picks.get('peer')! / 5000).toBeGreaterThan(0.07);
   expect(picks.get('peer')! / 5000).toBeLessThan(0.12);
 });
+
+test('only paid requests advance qualification trials', () => {
+  const { hub, add } = setup();
+  add('candidate', 'new-owner');
+  let picks = 0;
+  hub['o'].qualificationPick = () => { picks++; return 'candidate'; };
+  for (let i = 0; i < 20; i++) hub.pick(model, OPEN, undefined, undefined, undefined, false, undefined, {free: () => true});
+  expect(picks).toBe(0);
+  expect(hub.pick(model, OPEN, undefined, undefined, undefined, false, undefined, 'paid')).toBe('candidate');
+  expect(picks).toBe(1);
+});
