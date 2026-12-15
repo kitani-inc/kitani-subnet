@@ -67,11 +67,16 @@ compared position, up to the first divergence.
 - Disagreement escalates: second verifier, then the Kitani reference endpoint. Only a reference-confirmed
   mismatch penalises the miner; verifiers contradicted are marked dishonest. No reference → nobody penalised.
 - Verifiers are graded with known-answer tasks sent exactly like spot checks.
+  A spread mismatch triggers one fresh probe with a distinct prompt on the same verifier.
+  Only two complete spread mismatches in that pair record a confirmed failure.
+  A passing, unavailable or incomplete retry earns no credit and causes no penalty.
+  A reviewed legacy single-probe failure may be excluded from future vesting history
+  by an explicit operator review. Signed epochs and past awards remain immutable.
 
 ## 5. Scoring and epochs
 
 Epoch = `360 × 12 s` wall clock. **gate = 0** if, in the epoch, the hotkey failed attestation, model
-verification, a confirmed spot check, a known-answer task, or never passed liveness.
+verification, a confirmed spot check, a confirmed known-answer pair, or never passed liveness.
 
 Current budgets are 75% eligible capacity and 25% funded usage. Actual awards are bounded by measured capacity, eligible spend and integrity checks. The daily assignment rule only applies to an epoch with a published roster that satisfies readiness. See the [capacity and usage policy](PAID-CAPACITY.md) and the signed result for the epoch in question.
 

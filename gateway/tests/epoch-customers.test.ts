@@ -24,3 +24,32 @@ test('the customer cap applies per billing account: one user splitting traffic o
   expect(stats.SELF.usd / (stats.SELF.usd + stats.HONEST.usd)).toBeCloseTo(0.25);
   expect(stats.HONEST.usd).toBeCloseTo(20);
 });
+
+test('one legacy mismatch cannot gate an epoch, confirmed pairs and unrelated integrity failures still gate', async()=>{
+  const e=new Epochs(sql,'44'.repeat(32),132,360,'OWNER',()=>now), epoch=e.current();
+  for(const h of ['one','two','confirmed','other']) await e.recordCheck(h,'liveness',true);
+  for(const h of ['one','two','two']) await e.recordCheck(h,'verifier',false,'m','known_answer_failed');
+  await e.recordCheck('confirmed','verifier',false,'m','known_answer_confirmed');
+  await e.recordCheck('other','spot',false,'m','missing_logprobs');
+  now+=360*12000;
+  const signed=await e.close(epoch), stats=JSON.parse(signed.payload).stats;
+  expect(stats.one.gated).toBe(false);
+  for(const h of ['two','confirmed','other']) expect(stats[h].gated).toBe(true);
+  expect((await e.close(epoch)).payload).toBe(signed.payload);
+});
+
+test('explicit vesting review covers an isolated legacy mismatch only and preserves signed data', async()=>{
+  const {readVestingHistory}=await import('../src/roster-v2');
+  const epoch=416047;
+  const payload=JSON.stringify({stats:{miner:{uptime:1,gated:true}}});
+  await sql`INSERT INTO subnet_epochs(epoch,payload,signature) VALUES(${epoch},${payload},'x')`;
+  const [row]=await sql`INSERT INTO subnet_checks(epoch,hotkey,kind,ok,detail)
+    VALUES(${epoch},'miner','verifier',false,'known_answer_failed') RETURNING id`;
+  const blocked=async()=> (await readVestingHistory(sql,epoch+1,1))[0]?.miner.gated;
+  expect(await blocked()).toBe(true);
+  await sql`INSERT INTO subnet_verifier_reviews(check_id,reason,restore_vesting) VALUES(${row.id},'reviewed isolated probe',true)`;
+  expect(await blocked()).toBe(false);
+  await sql`INSERT INTO subnet_checks(epoch,hotkey,kind,ok,detail) VALUES(${epoch},'miner','verifier',false,'known_answer_confirmed')`;
+  expect(await blocked()).toBe(true);
+  expect((await sql`SELECT payload FROM subnet_epochs WHERE epoch=${epoch}`)[0].payload).toBe(payload);
+});

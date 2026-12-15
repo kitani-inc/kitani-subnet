@@ -124,7 +124,7 @@ export type V2Candidate = {
   /** Peak customer concurrency over 7 days (display, and confirmation of an older load test). */
   observedSlots: number; requests: number; success: number; p95Seconds: number;
   /** Highest concurrency the gateway's own load test proved on the current hardware, and the GPU-class unit ceiling. */
-  provenSlots: number; ceilingUnits: number; loadTestedAt?: string | null; loadTestReason?: string | null;
+  provenSlots: number; ceilingUnits: number; freshLoadPass?: boolean; loadTestedAt?: string | null; loadTestReason?: string | null;
   /** Start of the counted evidence window, and whether it reaches back before a same-class re-registration. */
   trialOnly?: boolean; attempts?: number; dayCompleted?: number; concentrated?: boolean; lastCompletedAt?: string; evidenceSince?: string; evidenceCarried?: boolean;
   serviceMs?: number | null; unhealthy?: boolean;
@@ -149,9 +149,15 @@ export function qualification(c: V2Candidate, barMs: number = V2.ttftBarMs, reta
 
 /** Retention only: new entrants and open seats must qualify through paid traffic. */
 export function retainsLowDemandZdr(c: V2Candidate, target: TierTarget | undefined, previous: V2Roster | undefined) {
-  return !!(c.zdr && target?.tier === 'zdr' && target.p99 === 0 &&
-    previous?.members.some(m => m.tier === 'zdr' && m.model === c.model && m.hotkey === c.hotkey &&
-      m.owner === c.owner && m.gpus.length === c.gpus.length && m.gpus.every(gpu => c.gpus.includes(gpu))));
+  if (!c.zdr || target?.tier !== 'zdr' || target.model !== c.model) return false;
+  const seat = previous?.members.find(m => m.tier === 'zdr' && m.model === c.model && m.hotkey === c.hotkey &&
+    m.owner === c.owner && m.gpus.length === c.gpus.length && m.gpus.every(gpu => c.gpus.includes(gpu)));
+  if (!seat) return false;
+  if (target.p99 === 0) return true;
+  // Primaries can absorb routine demand even when p99 is nonzero. Only waive
+  // missing samples for a standby that can still deliver its assigned slots.
+  return seat.role === 'reserve' && c.requests < V2.minRequests && c.uptime7d >= .95 &&
+    c.freshLoadPass === true && !c.trialOnly && c.provenSlots >= seat.slots;
 }
 
 const bucket = (x: number, scale: number) => Number.isFinite(x) ? Math.floor(Math.max(0, Math.min(1, x)) * scale + 1e-9) : 0;
@@ -352,34 +358,28 @@ export function splitByScore(amount: bigint, scores: ReadonlyMap<string, number 
   return out;
 }
 
-/** Strict per-operator cap on the original rollover, in whole microdollars.
- * Freeze saturated operators, then recompute the shares of the remaining
- * operators. Only after that split each award across its eligible hotkeys.
- * The pool's existing burn calculation retains any unassignable remainder.
+/** One cap per eligible roster member. The roster validates unique hotkeys and
+ * distinct hardware. Multiple units behind one position share a single cap.
+ * Freeze saturated positions before redistributing the excess by capacity.
  */
-export function splitRollover(amount: bigint, scores: ReadonlyMap<string, number>, operators: ReadonlyMap<string, string>) {
+export function splitRollover(amount: bigint, scores: ReadonlyMap<string, number>) {
   const cap = amount * V2.rolloverCapPercent / 100n;
   const out = new Map<string, bigint>();
   if (cap <= 0n) return out;
-  const groups = new Map<string, Map<string, number>>();
   const remaining = new Map<string, bigint>();
   for (const [h, score] of scores) {
-    if (!score) continue;
-    const op = operators.get(h);
-    if (!op || !Number.isSafeInteger(score) || score < 0) throw Error('Invalid rollover operator or score');
-    if (!groups.has(op)) groups.set(op, new Map());
-    groups.get(op)!.set(h, score);
-    remaining.set(op, (remaining.get(op) ?? 0n) + BigInt(score));
+    if (!h || !Number.isSafeInteger(score) || score < 0) throw Error('Invalid rollover position or score');
+    if (score > 0) remaining.set(h, BigInt(score));
   }
   let left = amount;
   while (remaining.size && left > 0n) {
     const shares = splitByScore(left, remaining);
     const capped = [...shares].filter(([, value]) => value > cap);
-    for (const [op, value] of capped.length ? capped : shares) {
+    for (const [hotkey, value] of capped.length ? capped : shares) {
       const award = value > cap ? cap : value;
-      for (const [h, part] of splitByScore(award, groups.get(op)!)) if (part) out.set(h, part);
+      if (award) out.set(hotkey, award);
       left -= award;
-      remaining.delete(op);
+      remaining.delete(hotkey);
     }
   }
   return out;
@@ -396,7 +396,7 @@ export function splitRollover(amount: bigint, scores: ReadonlyMap<string, number
  */
 export function allocateV2(a: {
   pool: bigint; owner: string; scale: number; scores: ReadonlyMap<string, number>; inputs: readonly V2Input[];
-  operators: ReadonlyMap<string, string>; samples?: ReadonlyMap<string, VersionCounts>; identity?: ReadonlyMap<string, {eligible: number; total: number}>;
+  samples?: ReadonlyMap<string, VersionCounts>; identity?: ReadonlyMap<string, {eligible: number; total: number}>;
   pending?: ReadonlyMap<string, bigint>; streak: (hotkey: string) => number; vestEpochs: number;
 }) {
   const {pool, owner} = a;
@@ -468,7 +468,7 @@ export function allocateV2(a: {
   const pick = (vestedOnly: boolean) => new Map([...a.scores].filter(([h, s]) => s > 0 && current(h) && (!vestedOnly || a.streak(h) >= a.vestEpochs)));
   let recipients = pick(true);
   if (!recipients.size) recipients = pick(false);
-  const awards = splitRollover(leftover, recipients, a.operators);
+  const awards = splitRollover(leftover, recipients);
   for (const [hotkey, amount] of awards) acct(hotkey).leftover = amount;
   // 5. Refund recovery comes off each hotkey's total and burns.
   let burned = pool;

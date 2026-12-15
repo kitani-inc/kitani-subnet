@@ -132,6 +132,30 @@ test('known-answer tasks grade verifiers against the fingerprint', async () => {
     expect(s.records[0].slice(0, 3)).toEqual(['V1', 'verifier', ok]);
   }
 });
+test('a second distinct complete mismatch is required to gate a verifier', async () => {
+  for (const retry of ['real', null, 'lazy']) {
+    const hub = fakeHub({V1:'lazy'}, ['V1']), s = fakeStore();
+    const prompts:string[] = [];
+    hub.collectIdlePeer = async (_h:string,_o:string,_t:string,body:any,n:number) => {
+      const prompt=body.messages.at(-1).content;
+      prompts.push(prompt);
+      expect(s.records).toHaveLength(0);
+      if (prompts.length===2 && !retry) throw Error('busy');
+      return asChunks(toyGenerate(prompts.length===1?'lazy':retry!,prompt,n));
+    };
+    const outcome=await make(hub,s.store,undefined,1).check('m',req,'M','open',gen('real'));
+    expect(new Set(prompts).size).toBe(2);
+    expect(outcome).toBe(retry==='lazy'?'known_answer_failed':'unconfirmed');
+    expect(s.records).toEqual(retry==='lazy'?[['V1','verifier',false,'known_answer_confirmed']]:[]);
+    expect(s.credits).toHaveLength(0);
+  }
+});
+test('one available probe cannot corroborate itself',async()=>{
+  const hub=fakeHub({V1:'lazy'},['V1']), s=fakeStore();
+  const checker=new SpotChecker({hub,store:s.store,fingerprints:new Map([['m',{...fp,probes:fp.probes.slice(0,1)}]]),rate:1,knownAnswerRate:1});
+  expect(await checker.check('m',req,'M','open',gen('real'))).toBe('unconfirmed');
+  expect(s.records).toHaveLength(0);
+});
 test('a verifier that is down is skipped, not punished', async () => {
   const hub = fakeHub({ V1: null, V2: 'real' }, ['V1', 'V2']), s = fakeStore();
   const c = make(hub, s.store); (c as any).random = () => 0.99;

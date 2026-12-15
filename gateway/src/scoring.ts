@@ -190,6 +190,13 @@ export class Epochs {
     if (existing) return { payload: existing.payload as string, signature: existing.signature as string };
     const checks = await this.sql`SELECT hotkey,CASE WHEN detail LIKE 'admission:%' THEN 'admission' ELSE kind END AS kind,ok,capacity_identity_eligible,CASE WHEN kind='liveness' THEN detail END AS detail
       FROM subnet_checks c WHERE epoch=${epoch}
+      -- Legacy single-probe rows may still be present at upgrade. Gate only
+      -- the second failure within 24h. New confirmed pairs gate immediately.
+      AND NOT (c.kind='verifier' AND NOT c.ok AND c.detail IS NOT DISTINCT FROM 'known_answer_failed'
+        AND NOT EXISTS (SELECT 1 FROM subnet_checks prev WHERE prev.hotkey=c.hotkey
+          AND prev.kind='verifier' AND NOT prev.ok AND prev.detail='known_answer_failed'
+          AND prev.created_at>=c.created_at-interval '24 hours' AND (prev.created_at,prev.id)<(c.created_at,c.id)
+          AND prev.epoch<=c.epoch))
       AND NOT EXISTS (SELECT 1 FROM subnet_verifier_reviews r WHERE r.check_id=c.id AND c.kind='verifier' AND c.detail='disagreed_with_majority' AND NOT c.ok)`;
     if (this.hardwareRequired && epoch >= this.hardwareRequired.from) {
       const epochMs = this.epochBlocks * 12_000;
