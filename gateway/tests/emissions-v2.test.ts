@@ -362,10 +362,11 @@ test('low-demand ZDR retention uses existing proven capacity and preserves obser
   expect(plan(quiet,only(QWEN,'open',1,1)).members).toHaveLength(0);
 });
 
-test('a healthy ZDR reserve can renew on sparse paid samples despite nonzero p99, but can be beaten', () => {
-  const targets = only(QWEN,'zdr',1,1).map(t => ({...t,p99:1}));
-  const primary = cand({zdr:true,uptime7d:1});
-  const reserve = cand({zdr:true,uptime7d:.97});
+for (const tier of ['open', 'zdr'] as const) test(`a healthy ${tier} reserve can renew on sparse paid samples and can be beaten`, () => {
+  const zdr = tier === 'zdr';
+  const targets = only(QWEN,tier,1,1).map(t => ({...t,p99:1}));
+  const primary = cand({zdr,uptime7d:1});
+  const reserve = cand({zdr,uptime7d:.97});
   const previous = planRosterV2(epoch,targets,[primary,reserve]);
   expect(previous.members[1]?.role).toBe('reserve');
   const quiet = {...reserve, requests:0, success:0, p95Seconds:0, ttftP95Ms:null, freshLoadPass:true};
@@ -373,10 +374,10 @@ test('a healthy ZDR reserve can renew on sparse paid samples despite nonzero p99
   expect(renew({})).toBe(2);
   expect(renew({requests:3,success:1,p95Seconds:10})).toBe(2);
   for (const patch of [{freshLoadPass:false},{uptime7d:.94},{attempts:1},{provenSlots:2},{unhealthy:true},
-    {gpus:['other']},{owner:'other'},{hotkey:'other'},{zdr:false},{ttftP95Ms:V2.ttftBarMs+1},
+    {gpus:['other']},{owner:'other'},{hotkey:'other'},...(zdr ? [{zdr:false}] : []),{ttftP95Ms:V2.ttftBarMs+1},
     {requests:100,success:1,p95Seconds:10},{requests:3,success:.66,p95Seconds:10}]) expect(renew(patch)).toBe(1);
-  const challenger = cand({zdr:true});
-  const ready = new Set([groupKey(QWEN,'zdr')+'|'+challenger.hotkey]);
+  const challenger = cand({zdr});
+  const ready = new Set([groupKey(QWEN,tier)+'|'+challenger.hotkey]);
   expect(planRosterV2(epoch+20,targets,[primary,quiet,challenger],{previous,ready}).members.map(m=>m.hotkey))
     .toEqual([primary.hotkey,challenger.hotkey]);
 });
