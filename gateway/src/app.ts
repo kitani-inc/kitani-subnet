@@ -269,9 +269,13 @@ export async function chat(deps: AppDeps, request: Request, zdr=false, free=fals
   const charge = () => { if (rejected) deps.hub.dispatchFault(rejected.hotkey, body.model); rejected = undefined; };
   for (let attempt = 0; attempt < 3 && hotkey && !abort.signal.aborted; attempt++) {
     tried.add(hotkey); tier = deps.hub.tierOf(hotkey) ?? tier;
+    const firstToken = new AbortController();
+    const deadline = zdr && body.model === 'z-ai/glm-5.3-flash-uncensored'
+      ? setTimeout(() => firstToken.abort(), Math.max(0, Math.min(18_000, 40_000 - (performance.now() - started))))
+      : undefined;
     try {
       dispatchedAt = performance.now(); firstTokenMs = undefined;
-      iterator = deps.hub.serve(hotkey, upstream, abort.signal, {...sampleDecode, passiveTokens, promptTokens:inputTokens,
+      iterator = deps.hub.serve(hotkey, upstream, deadline === undefined ? abort.signal : AbortSignal.any([abort.signal, firstToken.signal]), {...sampleDecode, passiveTokens, promptTokens:inputTokens,
         draining:()=>!!deps.draining, first:()=>{
           // Same normalization as routing: prompt-adjusted time to first token from dispatch to this miner.
           firstTokenMs = (performance.now()-dispatchedAt) / (1 + Math.max(0, inputTokens-1000)/4000);
@@ -308,6 +312,8 @@ export async function chat(deps: AppDeps, request: Request, zdr=false, free=fals
       if (status) rejected = {hotkey, status};
       deps.metrics?.inc('kitani_subnet_miner_failures_total', { tier: deps.hub.tierOf(hotkey) ?? 'gone' });
       hotkey = await pick(tried);
+    } finally {
+      clearTimeout(deadline);
     }
   }
   charge();
