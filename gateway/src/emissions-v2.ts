@@ -147,13 +147,13 @@ export function qualification(c: V2Candidate, barMs: number = V2.ttftBarMs, reta
   return undefined;
 }
 
-/** Retention only: new entrants and open seats must qualify through paid traffic. */
-export function retainsLowDemandZdr(c: V2Candidate, target: TierTarget | undefined, previous: V2Roster | undefined) {
-  if (!c.zdr || target?.tier !== 'zdr' || target.model !== c.model) return false;
-  const seat = previous?.members.find(m => m.tier === 'zdr' && m.model === c.model && m.hotkey === c.hotkey &&
+/** Retention only: new entrants must qualify through paid traffic. */
+export function retainsLowDemandSeat(c: V2Candidate, target: TierTarget | undefined, previous: V2Roster | undefined) {
+  if (!target || target.model !== c.model || (target.tier === 'zdr' && !c.zdr)) return false;
+  const seat = previous?.members.find(m => m.tier === target.tier && m.model === c.model && m.hotkey === c.hotkey &&
     m.owner === c.owner && m.gpus.length === c.gpus.length && m.gpus.every(gpu => c.gpus.includes(gpu)));
   if (!seat) return false;
-  if (target.p99 === 0) return true;
+  if (target.tier === 'zdr' && target.p99 === 0) return true;
   // Primaries can absorb routine demand even when p99 is nonzero. Only waive
   // missing samples for a standby that can still deliver its assigned slots.
   return seat.role === 'reserve' && c.requests < V2.minRequests && c.uptime7d >= .95 &&
@@ -207,7 +207,7 @@ export type V2Roster = {policy: typeof V2_POLICY; epoch: number; preparedAt: str
 export function planRosterV2(epoch: number, targets: readonly TierTarget[], candidates: readonly V2Candidate[],
   opts: {previous?: V2Roster; ready?: ReadonlySet<string>; barMs?: number; now?: number} = {}): V2Roster {
   if (!Number.isSafeInteger(epoch) || epoch <= 0) throw Error('invalid_roster_epoch');
-  const valid = (c: V2Candidate, t: TierTarget) => !qualification(c, opts.barMs, retainsLowDemandZdr(c,t,opts.previous));
+  const valid = (c: V2Candidate, t: TierTarget) => !qualification(c, opts.barMs, retainsLowDemandSeat(c,t,opts.previous));
   const usedKeys = new Set<string>(), usedGpus = new Set<string>(), members: V2Member[] = [];
   const free = (c: V2Candidate) => !usedKeys.has(c.hotkey) && !c.gpus.some(g => usedGpus.has(g));
   // ZDR first (it needs verified operators), then the scarcest model.
@@ -281,7 +281,7 @@ export function beatingNow(previous: V2Roster | undefined, candidates: readonly 
   const valid = candidates.filter(c => !qualification(c, barMs));
   for (const t of previous.targets) {
     const was = new Set(previous.members.filter(m => m.model === t.model && m.tier === t.tier).map(m => m.hotkey));
-    const incumbents = candidates.filter(c => c.model === t.model && was.has(c.hotkey) && eligibleFor(c,t.tier) && !qualification(c,barMs,retainsLowDemandZdr(c,t,previous))).sort((a, b) => compareCandidates(a, b, t.slots));
+    const incumbents = candidates.filter(c => c.model === t.model && was.has(c.hotkey) && eligibleFor(c,t.tier) && !qualification(c,barMs,retainsLowDemandSeat(c,t,previous))).sort((a, b) => compareCandidates(a, b, t.slots));
     if (incumbents.reduce((n, c) => n + Math.min(unitsOf(c), memberCap(t)), 0) < (t.primary + t.reserve) * t.gpuUnits) continue; // a vacancy needs no challenge
     const weakest = incumbents[incumbents.length - 1];
     const assigned = new Set(previous.members.map(m => m.hotkey));

@@ -4,7 +4,7 @@ import { loadQualificationEvidence } from './qualification-evidence';
 import type { SQL } from 'bun';
 import { isBlockedMiner } from './miner-bans';
 import {
-  splitRollover, V2, V2_POLICY, MODEL_SPECS, TIERS, beatingNow, cleanStreak, compareCandidates, epochsFor, rankKey, groupKey, planRosterV2, retainsLowDemandZdr, publicRosterV2,
+  splitRollover, V2, V2_POLICY, MODEL_SPECS, TIERS, beatingNow, cleanStreak, compareCandidates, epochsFor, rankKey, groupKey, planRosterV2, retainsLowDemandSeat, publicRosterV2,
   qualification, readyChallenges, sizeTargets, updateChallenges, validateV2,
   type Demand, type Tier, type TierTarget, type V2Candidate, type V2Roster, unitsFor,
 } from './emissions-v2';
@@ -495,13 +495,13 @@ export class PaidRostersV2 {
       total_usd_day: r(units * perUnit + traffic + leftover), per_unit_usd_day: r(perUnit), pool_usd_day: r(perDay)};
   }
 
-  private retainsZdr(c: V2Candidate) {
-    return retainsLowDemandZdr(c,this.evidenceTargets.find(t=>t.model===c.model && t.tier==='zdr'),this.evidencePrevious);
+  private retainsSeat(c: V2Candidate, tier: Tier) {
+    return retainsLowDemandSeat(c,this.evidenceTargets.find(t=>t.model===c.model && t.tier===tier),this.evidencePrevious);
   }
 
   private ranked(model: string, tier: Tier) {
     const slots = MODEL_SPECS.find(s => s.model === model)!.slots;
-    return this.candidates.filter(c => c.model === model && (tier === 'open' || c.zdr) && !qualification(c, this.o.barMs, tier === 'zdr' && this.retainsZdr(c)))
+    return this.candidates.filter(c => c.model === model && (tier === 'open' || c.zdr) && !qualification(c, this.o.barMs, this.retainsSeat(c, tier)))
       .sort((a, b) => compareCandidates(a, b, slots));
   }
 
@@ -509,7 +509,7 @@ export class PaidRostersV2 {
     const plan = this.preview;
     const evidence = this.candidates.filter(c => c.hotkey === hotkey).map(c => {
       const member = plan?.members.find(m => m.hotkey === hotkey && m.model === c.model);
-      const retained = this.retainsZdr(c);
+      const retained = member ? this.retainsSeat(c, member.tier) : TIERS.some(tier => this.retainsSeat(c, tier));
       const fail = qualification(c, this.o.barMs, retained);
       const tiers = TIERS.filter(t => t === 'open' || c.zdr).map(tier => {
         const rank = this.ranked(c.model, tier).findIndex(x => x.hotkey === hotkey);
@@ -536,7 +536,7 @@ export class PaidRostersV2 {
     const own = this.candidates.filter(c => c.hotkey === hotkey);
     if (!own.length) return null;
     const member = this.preview?.members.find(m => m.hotkey === hotkey);
-    const c = (member && own.find(x => x.model === member.model)) ?? own.find(x => !qualification(x, this.o.barMs, this.retainsZdr(x))) ?? own[0];
+    const c = (member && own.find(x => x.model === member.model)) ?? own.find(x => !qualification(x, this.o.barMs, TIERS.some(tier => this.retainsSeat(x, tier)))) ?? own[0];
     const tier: Tier = member?.tier ?? (c.zdr ? 'zdr' : 'open');
     const vest = epochsFor(V2.vestMs, this.epochMs), hours = (e: number) => Math.round(e * this.epochMs / 3_600_000);
     const target = this.preview?.targets.find(t => t.model === c.model && t.tier === tier);
