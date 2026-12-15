@@ -222,6 +222,9 @@ export async function rosterCandidatesV2(sql: SQL, live: readonly Live[], now: n
         OR count(*) FILTER (WHERE c.kind='verifier' AND c.detail='known_answer_failed')>=2
         FROM subnet_checks c WHERE c.hotkey=${miner.hotkey} AND NOT c.ok AND c.kind NOT IN('liveness','admission')
           AND coalesce(c.detail,'') NOT LIKE 'admission:%' AND c.created_at>=${new Date(now - DAY_MS)}
+          -- A successful active check on the replacement registration resolves only old SSH connectivity failures.
+          AND NOT (c.kind='hardware' AND c.detail IS NOT DISTINCT FROM 'hardware:ssh_failed'
+            AND c.created_at < r.registered_at AND h.ok IS TRUE AND h.checked_at >= r.registered_at)
           AND NOT (c.kind='hardware' AND c.detail IS NOT DISTINCT FROM 'hardware:gpu_claimed_by_another_hotkey' AND h.ok AND h.checked_at > c.created_at)
           AND NOT EXISTS (SELECT 1 FROM subnet_verifier_reviews r WHERE r.check_id=c.id AND c.kind='verifier' AND c.detail='disagreed_with_majority')) recent_failure,
       (SELECT count(*) FILTER(WHERE l.ok)::int FROM subnet_checks l WHERE l.hotkey=${miner.hotkey} AND l.kind='liveness' AND l.created_at>=${new Date(now - WEEK_MS)}) up,
