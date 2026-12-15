@@ -2,7 +2,7 @@
 
 Policy `demand-roster-v2` takes effect at `KITANI_V2_FROM_EPOCH`.
 The December 14, 2026 rollover cap is an exception to the original three-month freeze.
-It applies to new settlements that report `leftover_operator_cap` in the signed summary.
+The original cap applied per operator. The per-position cap applies to settlements that report `leftover_position_cap` in the signed summary.
 Already signed epochs stay unchanged. See [V2-ACTIVATION.md](V2-ACTIVATION.md) for activation steps.
 Before activation, the [v1 policy](#before-activation-v1) stays in force.
 
@@ -13,9 +13,9 @@ starts, and then split as follows:
 |---|---:|---|
 | Capacity | 75% | Paid-roster positions, sized to customer demand |
 | Traffic | 25% | Any admitted miner, for paid customer requests |
-| Leftover | Whatever capacity or traffic does not pay out | Eligible roster miners by capacity, capped at 10% of rollover per operator |
+| Leftover | Whatever capacity or traffic does not pay out | Eligible roster miners by capacity, capped at 10% of rollover per paid roster position |
 
-Unused funds roll over to eligible operators until each reaches the cap. Any remainder burns.
+Unused funds roll over to eligible positions until each reaches the cap. Any remainder burns.
 Earned capacity, released credit and traffic payments are outside this cap. Nothing in this policy promises
 income, and you should not rent hardware on the assumption of an assignment.
 
@@ -226,9 +226,12 @@ A candidate must pass all of these checks. None of them is a ranking.
    timed requests in total the check fails. The bar is pass/fail, so a miner far from the Atlanta gateway is
    not ranked lower for distance once it clears the bar.
 
-#A seated ZDR miner can retain its assignment when its model's ZDR p99
+A seated ZDR miner can retain its assignment when its model's ZDR p99
 concurrency is zero and customer traffic is too sparse to meet the sample
-minimum. The same hotkey, owner and verified GPU set must still qualify.
+minimum. Even with nonzero p99, a returning ZDR reserve below 100 requests
+can compete with at least 95% seven-day uptime and a passing load test within
+72 hours covering its assigned slots. Ranking and challenges still apply.
+The same hotkey, owner and verified GPU set must still qualify.
 The gateway still requires current identity, agreement, hardware, liveness and
 a passing load test. Available completion and latency evidence still applies.
 New ZDR applicants and open positions use the normal paid-request minimum.
@@ -373,7 +376,7 @@ usage_h        = due_h                                   if Σ due ≤ traffic_b
   `customer_cap`.
 - Non-roster (overflow) miners earn traffic pay but no capacity or leftover.
 
-## Rollover to eligible operators
+## Rollover to eligible positions
 
 ```
 allocated = Σ (credit paid now + released) + Σ usage + version cut
@@ -384,17 +387,16 @@ Leftover includes unfilled and under-demonstrated positions, pending credit, ide
 unused traffic budget. A recipient needs positive capacity score, a current miner version and a vested
 streak. If no such member has vested, all positive-score members on the current version qualify.
 
-1. Group eligible hotkeys by the person recorded in the published roster, across all models and tiers.
-   For an unlinked coldkey, the coldkey itself identifies the operator.
-2. Split the leftover in proportion to each operator's combined capacity score. An operator can receive
-   at most `floor(leftover × 10 / 100)` microdollars. This limit applies to the original leftover amount.
+1. Each eligible paid roster member has one position for the cap. Multiple units credited
+   to one hotkey share one cap. Distinct positions held by the same person each have their own cap.
+2. Split the leftover in proportion to each position's capacity score, rounding by largest
+   remainder with ties broken by hotkey. Each position can receive at most
+   `floor(leftover × 10 / 100)` microdollars, based on the original leftover amount.
 3. Fix each over-limit award at the cap. Redistribute the excess by score among the remaining
-   operators and repeat until every award fits or all operators reach the cap.
-4. Split each operator's award across their eligible hotkeys by score. Both splits use integer
-   largest-remainder rounding, breaking ties by operator ID and then by hotkey within each operator.
+   positions and repeat until every award fits or all positions reach the cap.
 
-For example, if $100 remains, the most one operator can earn from rollover is $10 across all hotkeys.
-With eight eligible operators, each receives $10 and $20 burns. With at least ten eligible operators,
+For example, if $100 remains, two eligible positions under one operator can receive up to $10 each.
+With eight eligible positions, each receives $10 and $20 burns. With at least ten eligible positions,
 the full amount can be distributed apart from rounding. A miner's total weight can still exceed 10%
 because payments for earned capacity, released credits and usage are separate.
 
@@ -405,7 +407,7 @@ because payments for earned capacity, released credits and usage are separate.
 | Outdated-version cut | `amount × outdated_samples / (2 × all_samples)` of each capacity credit and each traffic award |
 | Refund recovery | `min(debt_h, base_h + usage_h)`, where debt is a reversal priced at the fraction originally credited plus carried debt |
 | Rounding | At most a few µ$ per epoch |
-| Unallocated rollover | The remainder after all eligible operators reach their limit, including the full amount if nobody qualifies |
+| Unallocated rollover | The remainder after all eligible positions reach their limit, including the full amount if nobody qualifies |
 
 `burn_micro_usd` in the signed summary is the exact amount sent to UID 0.
 
@@ -430,7 +432,7 @@ cap. That gives `usage = 0.7 × 30` = **$21.00 per day**, inside the traffic bud
 
 **Leftover.** Suppose 40 of the 66 units are filled and demonstrated, and traffic pay totals $200 per day.
 Unused capacity is `26 × 28.07 = $729.77` and unused traffic is `617.50 − 200 = $417.50`. That makes $1,147.27
-per day of leftover. Assuming no operator holds more than 4 units and all units qualify, this works out to **$28.68 per unit per day**.
+per day of leftover. Assuming no position holds more than 4 units and all units qualify, this works out to **$28.68 per unit per day**.
 
 **Total.** The 5090 earns `28.07 + 21.00 + 28.68 =` **$77.75 per day**. A GLM member that proves 8 streams,
 whether one B300 or four 5090s, earns `4 × (28.07 + 28.68) = $227.00 per day` plus its traffic.
@@ -465,7 +467,7 @@ counts as its own person. One person therefore:
 
 - earns at most **one readiness unit** in the transition allocation, however many coldkeys it registers (the
   readiness share is divided per person, not per coldkey);
-- counts as **one operator** for roster diversity tiebreaks and the 10% rollover limit.
+- counts as **one operator** for roster diversity tiebreaks.
 
 One person may still hold many positions on merit.
 
@@ -514,7 +516,7 @@ earlier carried-forward term), `paid_positions`, `paid_units`, `load_tested_unit
 `target_units`. The money fields are
 `capacity_credit_micro_usd`, `capacity_vested_micro_usd`, `capacity_released_micro_usd`,
 `capacity_pending_micro_usd`, `capacity_forfeited_micro_usd`, `leftover_to_roster_micro_usd`,
-`leftover_recipients`, `leftover_operator_cap`, `leftover_unallocated_micro_usd`, `usage_micro_usd`, `version_withheld_micro_usd`, `identity_withheld_micro_usd`,
+`leftover_recipients`, `leftover_position_cap`, `leftover_unallocated_micro_usd`, `usage_micro_usd`, `version_withheld_micro_usd`, `identity_withheld_micro_usd`,
 `recovered_micro_usd`, `burn_micro_usd`, `vesting_epochs` and `customer_cap`. `capacity_micro_usd` includes
 vested, released and leftover pay. Signed epochs are never rewritten.
 

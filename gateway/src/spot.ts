@@ -131,14 +131,32 @@ export class SpotChecker {
     // Known-answer task: grade a verifier against the fingerprint instead of checking the miner.
     if (verifiers.length && fp && this.random() < this.o.knownAnswerRate) {
       const v = verifiers[0], probe = fp.probes[Math.floor(this.random() * fp.probes.length)];
-      const got = await this.run(v, miner, tier, probeBody(fp, probe), fp.max_tokens);
-      if (!got || got.length < probe.positions.length) return 'unconfirmed';
-      const score = scoreAny(fp, new Map([[probe.id, got]]), [probe.id]);
-      if (!score.pass && score.reason !== 'spread_mismatch') return 'unconfirmed';
-      const ok = score.pass;
-      await this.o.store.record(v, 'verifier', ok, model, ok ? 'known_answer' : 'known_answer_failed');
-      if (ok) await this.o.store.credit(v, model);
-      return ok ? 'known_answer_passed' : 'known_answer_failed';
+      const grade = async (p: typeof probe) => {
+        const got = await this.run(v, miner, tier, probeBody(fp, p), fp.max_tokens);
+        if (!got || got.length < p.positions.length) return null;
+        const score = scoreAny(fp, new Map([[p.id, got]]), [p.id]);
+        const ref = [fp,...(fp.variants ?? [])].find(r => (r.hardware ?? 'primary') === score.reference);
+        return {...score, thresholds: ref?.thresholds};
+      };
+      const first = await grade(probe);
+      if (!first) return 'unconfirmed';
+      if (first.pass) {
+        await this.o.store.record(v, 'verifier', true, model, 'known_answer');
+        await this.o.store.credit(v, model);
+        return 'known_answer_passed';
+      }
+      if (first.reason !== 'spread_mismatch') return 'unconfirmed';
+      // A failed verifier row immediately gates the epoch. Never persist a
+      // provisional failure there, even if the epoch closes during the retry.
+      const other = fp.probes.filter(p => p.id !== probe.id &&
+        JSON.stringify(p.messages) !== JSON.stringify(probe.messages));
+      const retry = other[Math.floor(this.random() * other.length)];
+      const second = retry ? await grade(retry) : null;
+      const confirmed = second?.reason === 'spread_mismatch' && !second.pass;
+      this.o.log?.({spot:'known_answer_review', verifier:v, model, first, second, confirmed});
+      if (!confirmed) return 'unconfirmed';
+      await this.o.store.record(v, 'verifier', false, model, 'known_answer_confirmed');
+      return 'known_answer_failed';
     }
     const [v1, v2] = verifiers, rerun = greedy(request);
     const replay = async (verifier: string | undefined) => {

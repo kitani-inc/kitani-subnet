@@ -578,7 +578,7 @@ test('v2 settlement: self-traffic earns $0, one customer counts at most 25%, pen
   expect(w('m1')).toBe(41250000);                            // own 37.5 + 10% of the 37.5 rollover
   expect(r.summary).toMatchObject({allocation_basis: 'emissions_v2', capacity_pending_micro_usd: 37500000, capacity_vested_micro_usd: 37500000,
     leftover_to_roster_micro_usd: 3750000, leftover_recipients: 1, burn_micro_usd: 33750000,
-    leftover_operator_cap: 0.1, leftover_unallocated_micro_usd: 33750000, customer_cap: 10000000, paid_roster_epoch: epoch});
+    leftover_position_cap: 0.1, leftover_unallocated_micro_usd: 33750000, customer_cap: 10000000, paid_roster_epoch: epoch});
   expect([...await sql`SELECT hotkey,pending_micro_usd::int p FROM subnet_capacity_vesting WHERE epoch=${epoch}`]).toEqual([{hotkey: 'm2', p: 37500000}]);
   const [t1] = await sql`SELECT gross_cash::int g,usage_value::int u FROM subnet_reward_accounts WHERE epoch=${epoch} AND hotkey='t1'`;
   expect(t1).toEqual({g: 40000000, u: 6250000});             // refunds are priced at the fraction actually credited
@@ -593,7 +593,7 @@ test('v2 settlement: self-traffic earns $0, one customer counts at most 25%, pen
   await sql`INSERT INTO subnet_epochs(epoch,payload,signature) VALUES(${epoch},${JSON.stringify({scoring: 'capacity_v3', stats})},'x')`;
   const next = await settle(epoch + 1, {...stats, m2: {uptime: .5, gated: false}});
   expect(next.summary).toMatchObject({paid_roster_epoch: epoch, capacity_forfeited_micro_usd: 37500000, burn_micro_usd: 56250000});
-  // m1 receives its earned 37.5 plus 10% of the unused 62.5. No other operator has vested.
+  // m1 receives its earned 37.5 plus 10% of the unused 62.5. No other position has vested.
   expect(Math.round((next.weights.find(x => x.hotkey === 'm1')?.weight ?? 0) * 1e8)).toBe(43750000);
   const [row] = await sql`SELECT forfeited_micro_usd::int f,pending_micro_usd::int p FROM subnet_capacity_vesting WHERE epoch=${epoch + 1} AND hotkey='m2'`;
   expect(row).toEqual({f: 37500000, p: 18750000});           // this epoch's half-uptime credit starts a new pending balance
