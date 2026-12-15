@@ -18,7 +18,7 @@ type Progress = {
 export function trialExclusion(c:V2Candidate, seated:Set<string>) {
   if (seated.has(c.hotkey)) return 'Already on the current roster.';
   if (c.unhealthy) return 'Recent dispatch failures.';
-  if (!(c.provenSlots > 0 && c.ceilingUnits > 0)) return 'Waiting for a valid load test.';
+  if (!((c.provenSlots > 0 || c.trialOnly) && c.ceilingUnits > 0)) return 'Waiting for a valid load test.';
   if (c.requests >= V2.minRequests && c.ttftP95Ms !== null) return 'Request and timing samples collected.';
   return null;
 }

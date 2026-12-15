@@ -109,6 +109,11 @@ export function provenLevel(levels: readonly LevelResult[]) {
   return Math.max(0, ...levels.filter(l => l.pass && l.level < failed).map(l => l.level));
 }
 
+// Bound total launch skew across the entire group, including background streams.
+export function launchGap(streams:number, configured:number) {
+  return Math.min(configured, Math.floor(400 / Math.max(1, streams - 1)));
+}
+
 // ---------- Stored results ----------
 
 export type Proven = {hotkey: string; model: string; proven: number; units: number; ceiling: number; testedAt: number; hardware: string; reason: string | null; legacyMismatch?: boolean};
@@ -340,7 +345,7 @@ export class LoadTester {
       (this.latest.get(key)?.testedAt ?? 0) < request.after && !this.next.has(key);
   }
 
-  /** Due when untested on the current hardware, or past its randomized re-test time. Inconclusive attempts retry after 30 minutes. */
+  /** Due when untested on the current hardware, or past its randomized re-test time. Missing overlap retries after 10 minutes, other inconclusive attempts after 30. */
   due(hotkey: string, model: string, hardware: string) {
     const k = `${hotkey}|${model}`, last = this.latest.get(k), now = this.now();
     const cooldown = this.cooldown.get(k);
@@ -436,10 +441,12 @@ export class LoadTester {
           if (!live.length) break;
           // Members that already stopped keep their proven load running, so the others are tested under the group's combined load.
           const background = group.map((_, i) => !live.includes(i) && provenLevel(state[i].levels) > 0 ? i : -1).filter(i => i >= 0);
-          const gap = this.o.startGapMs ?? 500;
+
           const levels = [...live, ...background].map(i => live.includes(i) ? ladders[i][step] : provenLevel(state[i].levels));
           // The earliest stream needs enough work to still be decoding when the last one starts.
-          const spread = (levels.reduce((total, level) => total + level, 0) - 1) * gap;
+          const streamsInGroup = levels.reduce((total, level) => total + level, 0);
+          const gap = launchGap(streamsInGroup, this.o.startGapMs ?? 500);
+          const spread = (streamsInGroup - 1) * gap;
           const tokenBudget = Math.min(4096, LOAD.maxTokens + Math.ceil(spread * .15));
           const jobs = [...live, ...background].map((i, n) => {
             const level = levels[n];
@@ -498,11 +505,15 @@ export class LoadTester {
         let output: LoadTestRecord['output_check'] = 'skipped', reason: string | null = s.levels.find(l => !l.pass)?.reason ?? null;
         // Lack of overlapping decode cannot isolate a dispatch delay, short output,
         // or a serialized worker. It proves no new level and cannot erase a
-        // previous conclusive result. The normal inconclusive retry is 30 min.
+        // previous conclusive result. Retry missing overlap after ten minutes.
         const overlapMissing = s.levels.some(l=>l.reason==='decode_did_not_overlap');
         let conclusive = !interrupted && !overlapMissing;
         if (overlapMissing) reason = 'decode_did_not_overlap';
-        if (conclusive && proven > 0) {
+        // A verified lower level can unlock trials only. Keep conclusive=false so
+        // settlement never upgrades or replaces proof on missing overlap.
+        const partial = !interrupted && overlapMissing && proven >= 2 &&
+          s.samples.some(x=>x.level===proven) && s.samples.some(x=>x.level<proven);
+        if ((conclusive || partial) && proven > 0) {
           // Two sampled outputs: one from the highest passed level, one at random. Both must agree with the referee.
           const top = s.samples.filter(x => x.level === proven), rest = s.samples.filter(x => x.level <= proven);
           const first = top[randomInt(Math.max(1, top.length))] ?? rest.at(-1);
@@ -533,6 +544,7 @@ export class LoadTester {
             break;
           }
           if (output === 'unavailable') conclusive = false;
+          if (partial && output === 'pass') reason = 'verified_lower_level';
           if (output === 'fail') { proven = 0; reason = 'output_mismatch'; }
         }
         if (!t.ceiling) reason = 'unknown_gpu_class';
@@ -545,11 +557,12 @@ export class LoadTester {
           VALUES(${t.hotkey},${t.model},${new Date(this.now())},${conclusive},${proven},${units},${t.ceiling},${t.advertised},${t.hardware},${rec.reason},${output},
           ${JSON.stringify(s.levels.map((level, i) => i === 0 && output === 'fail' ? {...level, comparison_version: 9} : level))}::text::jsonb,${JSON.stringify(keys)}::text::jsonb)`;
         const k = `${t.hotkey}|${t.model}`;
-        this.next.set(k, conclusive ? this.now() + LOAD.retestMinMs + randomInt(LOAD.retestMaxMs - LOAD.retestMinMs) : this.now() + LOAD.inconclusiveRetryMs);
+        const retry = overlapMissing && !interrupted ? 10 * 60_000 : LOAD.inconclusiveRetryMs;
+        this.next.set(k, conclusive ? this.now() + LOAD.retestMinMs + randomInt(LOAD.retestMaxMs - LOAD.retestMinMs) : this.now() + retry);
         if (conclusive) {
           this.cooldown.delete(k);
           this.dueSince.delete(t.hotkey);
-        } else this.cooldown.set(k, {hardware: t.hardware, until: this.now() + LOAD.inconclusiveRetryMs});
+        } else this.cooldown.set(k, {hardware: t.hardware, until: this.now() + retry});
         this.log({event: 'load_test', hotkey: t.hotkey, model: t.model, conclusive, proven, units, ceiling: t.ceiling, reason: rec.reason, output_check: output,
           levels: s.levels.map(l => `${l.level}:${l.pass ? 'ok' : l.reason}`), start_offsets_ms: s.levels.map(l=>l.start_offsets_ms), planned_offsets_ms: s.levels.map(l=>l.planned_offsets_ms), group: keys.length});
       }
