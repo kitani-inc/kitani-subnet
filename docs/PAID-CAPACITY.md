@@ -101,6 +101,10 @@ A failure that happens later, under the group's combined load, lowers an earlier
   hardware re-registration.
 - After that, tests come at a **random, unannounced** time 12 to 24 hours after the last conclusive one, so
   at least daily.
+- After an output mismatch, the gateway schedules one early retry after 30 minutes
+  if the previous conclusive test in the seven-day window passed on the same hotkey,
+  model and registered hardware. Idle and group scheduling still apply. Capacity
+  stays at zero until a pass. A second conclusive mismatch resumes normal scheduling.
 - Results are kept insert-only in `subnet_load_tests`.
 - Each epoch's credit is capped by the latest conclusive test that finished before the epoch closed. A
   failed spot re-test therefore drops pay to the level it actually passed, from that epoch on. A later,
