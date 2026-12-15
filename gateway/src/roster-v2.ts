@@ -83,15 +83,7 @@ const linkedFilter = (sql: SQL, wallets: string[]) => sql`NOT EXISTS(SELECT 1 FR
   AND w.wallet IN(SELECT jsonb_array_elements_text(${JSON.stringify(wallets)}::text::jsonb)))`;
 // Scan funded, non-miner-linked activity once per refresh. Only aggregates leave
 // Postgres. The per-model start includes registration and any proven carry-over.
-type EvidenceWindow = {hotkey: string; model: string; since: Date; ttftSince?: string};
-
-// UID 242 changed its prefill scheduler on Dec 14. The review is scoped to
-// GLM latency samples and expires as the seven-day window passes the cutoff.
-const uid242TtftReview = {
-  hotkey: '5CMe8LpnBbP4onJj9S9sDKQmHXx2w7LaTqNjqBRMBccLzngT',
-  model: 'z-ai/glm-5.3-flash-uncensored',
-  cutoff: '2026-12-14T05:39:00Z',
-};
+type EvidenceWindow = {hotkey: string; model: string; since: Date};
 async function weeklyEvidence(sql: SQL, now: number, wallets: string[], windows: EvidenceWindow[]) {
   const from = new Date(now - WEEK_MS), end = new Date(now);
   const rows = await sql`WITH funded_jobs AS MATERIALIZED (
@@ -105,9 +97,8 @@ async function weeklyEvidence(sql: SQL, now: number, wallets: string[], windows:
       FROM served s JOIN jobs j ON j.id=s.job_id JOIN api_keys k ON k.id=j.api_key_id
       WHERE j.charged_cost_usd>0 AND ${linkedFilter(sql, wallets)}
     ), j AS MATERIALIZED (
-      SELECT p.*, CASE WHEN w."ttftSince" IS NULL OR p.created_at>=w."ttftSince" THEN p.ttft END AS reviewed_ttft
-      FROM paid p JOIN jsonb_to_recordset(${JSON.stringify(windows)}::text::jsonb)
-        AS w(hotkey text,model text,since timestamptz,"ttftSince" timestamptz) USING(hotkey,model) WHERE p.created_at>=w.since
+      SELECT p.* FROM paid p JOIN jsonb_to_recordset(${JSON.stringify(windows)}::text::jsonb)
+        AS w(hotkey text,model text,since timestamptz) USING(hotkey,model) WHERE p.created_at>=w.since
     ), by_customer AS (
       SELECT hotkey,model,user_id,count(*)::int n FROM j
       WHERE status='completed' AND created_at>=${new Date(now-DAY_MS)}
@@ -119,10 +110,10 @@ async function weeklyEvidence(sql: SQL, now: number, wallets: string[], windows:
       SELECT hotkey,model,max(created_at) FILTER(WHERE status='completed') last_completed,
         count(*)::int attempts,count(*) FILTER(WHERE status='completed')::int requests,count(*) FILTER(WHERE status='completed')::float8/count(*) success,
         percentile_cont(.95) WITHIN GROUP(ORDER BY extract(epoch FROM ended-started)) p95,
-        count(reviewed_ttft) FILTER(WHERE region='US')::int us_n,
-        percentile_cont(.95) WITHIN GROUP(ORDER BY reviewed_ttft) FILTER(WHERE region='US') us_p95,
-        percentile_cont(.5) WITHIN GROUP(ORDER BY reviewed_ttft) FILTER(WHERE region='US') us_p50,
-        count(reviewed_ttft)::int all_n,percentile_cont(.95) WITHIN GROUP(ORDER BY reviewed_ttft) all_p95,percentile_cont(.5) WITHIN GROUP(ORDER BY reviewed_ttft) all_p50
+        count(ttft) FILTER(WHERE region='US')::int us_n,
+        percentile_cont(.95) WITHIN GROUP(ORDER BY ttft) FILTER(WHERE region='US') us_p95,
+        percentile_cont(.5) WITHIN GROUP(ORDER BY ttft) FILTER(WHERE region='US') us_p50,
+        count(ttft)::int all_n,percentile_cont(.95) WITHIN GROUP(ORDER BY ttft) all_p95,percentile_cont(.5) WITHIN GROUP(ORDER BY ttft) all_p50
       FROM j GROUP BY hotkey,model
     ), ev AS (
       SELECT hotkey,model,started at,1 d FROM j WHERE ended>started AND status='completed'
@@ -280,9 +271,7 @@ export async function rosterCandidatesV2(sql: SQL, live: readonly Live[], now: n
     for (const model of new Set(miner.models)) {
       if (!MODEL_SPECS.some(t => t.model === model)) continue;
       const kept = !!carriedSince && keeps(model);
-      const ttftSince = miner.hotkey === uid242TtftReview.hotkey && model === uid242TtftReview.model
-        ? uid242TtftReview.cutoff : undefined;
-      windows.push({hotkey: miner.hotkey, model, since: kept ? carriedSince! : regSince, ttftSince});
+      windows.push({hotkey: miner.hotkey, model, since: kept ? carriedSince! : regSince});
       build.push(e => {
         const us = Number(e?.us_n ?? 0) >= V2.minTimedSamples, all = Number(e?.all_n ?? 0) >= V2.minTimedSamples;
         // Load-test evidence for the current hardware only. A test older than 72 hours counts only up to what customers confirmed.
