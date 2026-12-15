@@ -270,6 +270,15 @@ trial every five fresh eligible decisions, or the next opportunity after a minut
 of inactivity. Existing conversations, fastest routing, customer restrictions,
 ZDR permissions and health filters still take precedence.
 
+After collecting 100 requests and timing evidence, an unseated miner that
+misses only the p95 TTFT bar by at most 10% can still receive recovery trials.
+The median must meet the original bar and a full passing load test is required.
+The gateway allows up to six recovery picks per hotkey and model in a trailing
+hour across tiers, within the existing trial budget. It counts the greater of
+recent picks in memory and qualifying completions in that hour. Only settled
+history survives a gateway restart. Demand may yield fewer or no picks.
+The original latency bar and seven-day evidence window still apply to selection.
+
 The gateway ranks operators by projected completions per observed online hour,
 then ranks their hotkeys the same way. Linked identities share one turn, with
 coldkey fallback when unlinked. Successful liveness intervals overlap only once
@@ -303,6 +312,9 @@ Ties on all three are broken by:
 Selection is not first-come-first-served, and there is no race at publication time.
 
 - A valid incumbent (a member of the previous term's group) keeps its position.
+  Existing units are reserved first, subject to current proof, member limits,
+  group size and successful challenges. A vacancy filler can receive only
+  remaining units, even if it ranks higher for dispatch.
 - **Vacancies** go immediately to the best-ranked valid candidates. These are new positions from growth,
   incumbents that left, and incumbents that fail a pass/fail check.
 - A **challenger** replaces the group's **weakest** valid incumbent only after it has been strictly ahead of

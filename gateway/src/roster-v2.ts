@@ -436,7 +436,7 @@ export class PaidRostersV2 {
       const since=Object.fromEntries(candidates.filter(c=>c.evidenceSince).map(c=>[c.hotkey+'|'+c.model,c.evidenceSince!]));
       const stats=await loadQualificationEvidence(this.sql,now,context.wallets,this.o.livenessSeconds,since,this.epochMs);
       if (this.context===context) {
-        this.trials.update(plan,candidates,context.persons,stats,now,this.o.livenessSeconds);
+        this.trials.update(plan,candidates,context.persons,stats,now,this.o.livenessSeconds,this.o.barMs);
         this.needsSnapshot=false;
       }
     } catch { console.warn('qualification_refresh_failed'); }

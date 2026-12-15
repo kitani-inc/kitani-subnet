@@ -217,20 +217,21 @@ export function planRosterV2(epoch: number, targets: readonly TierTarget[], cand
   for (const t of order) {
     const targetU = (t.primary + t.reserve) * t.gpuUnits, primaryU = t.primary * t.gpuUnits, cap = memberCap(t);
     const pool = candidates.filter(c => c.model === t.model && eligibleFor(c, t.tier) && free(c) && valid(c,t));
-    const was = new Set(opts.previous?.members.filter(m => m.model === t.model && m.tier === t.tier).map(m => m.hotkey));
+    const was = new Map(opts.previous?.members.filter(m => m.model === t.model && m.tier === t.tier).map(m => [m.hotkey, m.units]));
     const held = new Map<string, number>();
     const take = (c: V2Candidate) => held.set(personOf(c), (held.get(personOf(c)) ?? 0) + 1);
     const byRank = (list: V2Candidate[]) => list.sort((a, b) => compareCandidates(a, b, t.slots));
-    // Units each chosen member is credited, in rank order: proven units, at most the member cap and what the group still needs.
-    const fill = (list: V2Candidate[]) => {
-      let cum = 0;
-      return byRank(list).map(c => { const limit = t.tier === 'zdr' && pool.length === 1 ? targetU : cap; const u = Math.min(unitsOf(c), limit, Math.max(0, targetU - cum)); const at = cum; cum += u; return {c, u, at}; });
-    };
-    const filled = (list: V2Candidate[]) => fill(list).reduce((n, x) => n + x.u, 0);
+    const limit = t.tier === 'zdr' && pool.length === 1 ? targetU : cap;
+    const capacity = (c: V2Candidate) => Math.min(unitsOf(c), limit);
+    const filled = (list: V2Candidate[]) => list.reduce((n, c) => n + capacity(c), 0);
+    // Reserve previously credited units first. Otherwise a large vacancy filler
+    // can crowd out a valid incumbent now or by expanding at the next renewal.
     const chosen: V2Candidate[] = [];
+    let retained = 0;
     for (const c of byRank(pool.filter(c => was.has(c.hotkey)))) {
-      if (filled(chosen) >= targetU) break;
+      if (retained >= targetU) break;
       chosen.push(c); take(c);
+      retained += Math.min(capacity(c), was.get(c.hotkey)!);
     }
     for (const challenger of byRank(pool.filter(c => !was.has(c.hotkey) && opts.ready?.has(groupKey(t.model, t.tier) + '|' + c.hotkey)))) {
       if (filled(chosen) < targetU) break; // vacancies are filled below in rank order
@@ -244,11 +245,28 @@ export function planRosterV2(epoch: number, targets: readonly TierTarget[], cand
       if (!next) break;
       chosen.push(next); take(next);
     }
-    let rank = 0;
-    for (const {c, u, at} of fill(chosen)) {
+    // Award remaining room in selection order. Ranking determines dispatch
+    // role, never how much a new member can take from an existing position.
+    let remaining = targetU;
+    const awards = new Map<V2Candidate, number>();
+    for (const c of chosen) {
+      const u = Math.min(remaining, capacity(c), was.get(c.hotkey) ?? 0);
+      awards.set(c, u);
+      remaining -= u;
+    }
+    for (const c of chosen) {
+      const u = awards.get(c)!;
+      const extra = Math.min(remaining, capacity(c) - u);
+      awards.set(c, u + extra);
+      remaining -= extra;
+    }
+    let rank = 0, at = 0;
+    for (const c of byRank(chosen)) {
+      const u = awards.get(c)!;
       if (!(u > 0)) continue;
       members.push({hotkey: c.hotkey, owner: c.owner, person: personOf(c), model: t.model, tier: t.tier, role: at < primaryU ? 'primary' : 'reserve',
         rank: ++rank, slots: slotsFor(t, u), units: u, proven: c.provenSlots, ceiling: c.ceilingUnits, gpus: c.gpus, incumbent: was.has(c.hotkey)});
+      at += u;
       usedKeys.add(c.hotkey); c.gpus.forEach(g => usedGpus.add(g));
     }
   }

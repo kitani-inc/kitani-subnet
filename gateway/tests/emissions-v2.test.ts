@@ -380,3 +380,18 @@ test('a healthy ZDR reserve can renew on sparse paid samples despite nonzero p99
   expect(planRosterV2(epoch+20,targets,[primary,quiet,challenger],{previous,ready}).members.map(m=>m.hotkey))
     .toEqual([primary.hotkey,challenger.hotkey]);
 });
+
+test('GLM: a large vacancy filler gets only the gap, including on renewal', () => {
+  const targets = only(GLM, 'open', 3, 2);
+  const miner = (hotkey:string, uptime7d:number, units:number) => cand({hotkey, uptime7d, model:GLM, provenSlots:units*2, ceilingUnits:units});
+  const incumbents = [miner('86', 1, 8), miner('119', .97, 8)];
+  const previous = planRosterV2(epoch, targets, incumbents);
+  for (const size of [4,16]) {
+    const pool = [...incumbents, miner('254', .99, size)];
+    const next = planRosterV2(epoch+20, targets, pool, {previous});
+    const renewal = planRosterV2(epoch+40, targets, pool, {previous:next});
+    for (const plan of [next,renewal]) {
+      expect(validateV2(plan).members.map(m => [m.hotkey,m.units])).toEqual([['86',8],['254',4],['119',8]]);
+    }
+  }
+});

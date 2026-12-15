@@ -67,3 +67,38 @@ test('provisional evidence cannot bypass a seat exclusion, health check or GPU c
   expect(trialExclusion({...c,ceilingUnits:0},new Set())).toBeTruthy();
   expect(trialExclusion({...c,trialOnly:false},new Set())).toBeTruthy();
 });
+
+test('only healthy near-bar latency misses can recover, without waiving other requirements',()=>{
+  const c={...candidate('a'),requests:133,success:1,p95Seconds:97,ttftP95Ms:6220,ttftMedianMs:750};
+  expect(trialExclusion(c,new Set())).toBeNull();
+  expect(trialExclusion(c,new Set(),5000)).toBeTruthy();
+  expect(trialExclusion(c,new Set(['a']))).toBeTruthy();
+  for (const patch of [{ttftP95Ms:6000},{ttftP95Ms:6601},{ttftMedianMs:6001},{unhealthy:true},
+    {success:.98},{p95Seconds:181},{trialOnly:true},{provenSlots:0}])
+    expect(trialExclusion({...c,...patch},new Set())).toBeTruthy();
+});
+
+test('latency recovery is capped across tiers, snapshot updates and settled evidence after restart',()=>{
+  const {plan,stats}=fixture();
+  const c={...candidate('a'),zdr:true,requests:133,success:1,p95Seconds:97,ttftP95Ms:4210,ttftMedianMs:750};
+  plan.targets.push({...plan.targets[0],tier:'zdr'});
+  stats.miners.push({...stats.miners[0],zdr:true});
+  stats.demand.push({model,zdr:true,count:100});
+  let controller=new QualificationController();
+  const refresh=(time:number)=>controller.update(plan,[c],new Map(),stats,time,300,4000);
+  const picks=(zdr:boolean,n:number,time=now)=>Array.from({length:n},()=>controller.pick(model,zdr,new Set(['a']),time)).filter(Boolean);
+  refresh(now);
+  expect(controller.lookup(c)?.estimated_hours_remaining).toBeNull();
+  expect(picks(false,20)).toHaveLength(4);
+  refresh(now+60000);
+  expect(picks(true,100,now+60000)).toHaveLength(2);
+  expect(controller.lookup(c)?.trial_exclusion).toContain('limit');
+  refresh(now+120000);
+  expect(picks(false,100,now+120000)).toHaveLength(0);
+  refresh(now+3600000);
+  expect(picks(false,100,now+3600000)).toHaveLength(4);
+  controller=new QualificationController();
+  stats.miners[0].completed=5;
+  refresh(now);
+  expect(picks(true,100)).toHaveLength(1);
+});
