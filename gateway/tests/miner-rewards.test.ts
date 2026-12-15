@@ -705,7 +705,7 @@ test('v2 evidence carry-over from the database: same class, new test at or above
   const now = Date.now(), H = 3600000, D = 24 * H, QWEN = 'qwen/qwen4-35b-a3b';
   await sql.unsafe(`ALTER TABLE jobs ADD COLUMN IF NOT EXISTS created_at text, ADD COLUMN IF NOT EXISTS claimed_at text, ADD COLUMN IF NOT EXISTS completed_at text;`);
   const hk = (c: string) => '5' + c.repeat(47);
-  const oldReg = new Date(now - 5 * D), newReg = new Date(now - D);
+  const oldReg = new Date(now - 5 * D), newReg = new Date(now - 20 * H);
   // [hotkey, class before the move, class after, proven on the new hardware (null: not yet tested)]
   const cases = [[hk('p'), 'rtx5090', 'rtx5090', 4], [hk('q'), 'rtx5090', 'rtx5090', 2], [hk('r'), 'rtxpro6000', 'rtx5090', 4], [hk('s'), 'rtx5090', 'rtx5090', null]] as const;
   let job = 0;
@@ -746,6 +746,15 @@ test('v2 evidence carry-over from the database: same class, new test at or above
   expect(by.get(cases[2][0])).toMatchObject({requests: 5, evidenceCarried: false});
   // No test on the new hardware yet: nothing carries over, and the old level does not count.
   expect(by.get(cases[3][0])).toMatchObject({requests: 5, evidenceCarried: false, provenSlots: 0});
+  // Only a superseded registration's connectivity failure clears after a fresh pass.
+  await sql`INSERT INTO subnet_checks(hotkey,epoch,kind,ok,detail,created_at) VALUES
+    (${cases[0][0]},1,'hardware',false,'hardware:ssh_failed',${new Date(now-21*H)}),
+    (${cases[1][0]},1,'hardware',false,'hardware:ssh_failed',${newReg}),
+    (${cases[2][0]},1,'hardware',false,'hardware:gpu_mismatch',${new Date(now-21*H)}),
+    (${cases[3][0]},1,'hardware',false,'hardware:ssh_failed',${new Date(now-15*H)})`;
+  const afterMove = await rosterCandidatesV2(sql,live,now,new Map(),{livenessSeconds:300,wallets:[]});
+  expect(afterMove.map(c=>c.hotkey)).toEqual([cases[0][0]]);
+  await sql`DELETE FROM subnet_checks WHERE epoch=1 AND kind='hardware' AND hotkey IN (${cases[1][0]},${cases[2][0]},${cases[3][0]})`;
   await sql`INSERT INTO subnet_checks(hotkey,epoch,kind,ok,model,detail,created_at)
     VALUES(${cases[0][0]},1,'verifier',false,${QWEN},'known_answer_failed',${new Date(now-H/2)}),
           (${cases[1][0]},1,'verifier',false,${QWEN},'verifier_lied',${new Date(now-H/2)})`;
