@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, beforeEach, expect, test } from 'bun:test';
 import {
-  CLASS_UNITS, LOAD, LoadTester, comparableWitness, corroboratePeer, supportsNegativeVerdict, replayLoadBatch, alignLoadReplay, ceilingUnits, evaluateLevel, hardwareKey, ladder, parseTable, provenAt, provenLevel, provenUnits,
+  CLASS_UNITS, LOAD, LoadTester, launchGap, comparableWitness, corroboratePeer, supportsNegativeVerdict, replayLoadBatch, alignLoadReplay, ceilingUnits, evaluateLevel, hardwareKey, ladder, parseTable, provenAt, provenLevel, provenUnits,
   type LoadTestHub, type LoadTestMiner, type Referee, type ReplayBatch, type StreamResult,
 } from '../src/load-test';
 import { memberCap, planRosterV2, rosterScoresV2, sizeTargets, unitsFor, validateV2, type TierTarget, type V2Candidate } from '../src/emissions-v2';
@@ -432,4 +432,27 @@ test('a shared assistant prefix resumes comparison without excusing out-of-distr
   expect(await alignLoadReplay(referee,observed,batch,()=>[1,2],replay)).toBeNull();
   expect(await alignLoadReplay(referee,observed,batch,ids,async()=>null)).toBeNull();
   expect(await alignLoadReplay(referee,[{...observed[0],token:'!'},...observed.slice(1)],batch,ids,replay)).toBeNull();
+});
+
+test('seven miners at four streams stay within a single 400ms launch window', () => {
+  expect(launchGap(28,500)*27).toBeLessThanOrEqual(400);
+  expect(launchGap(28,0)).toBe(0);
+  expect(launchGap(4,8)).toBe(8);
+});
+
+test('missing overlap at four permits only independently checked trials and never capacity',async()=>{
+  for (const available of [true,false]) {
+    const fleet=new Fleet();
+    fleet.add('a',{capacity:4});
+    let calls=0;
+    const serve=fleet.serveLoadTest.bind(fleet);
+    fleet.serveLoadTest=(...args)=>{
+      fleet.serialize=++calls>3;
+      return serve(...args);
+    };
+    const [r]=await tester(fleet,['rtx5090'],available?honestReferee:async()=>null).runGroup([target('a',1,4)]);
+    expect(r).toMatchObject({conclusive:false,proven:2,output_check:available?'pass':'unavailable'});
+    expect(r.reason==='verified_lower_level').toBe(available);
+    expect((await provenAt(sql,Date.now()+1000)).size).toBe(0);
+  }
 });

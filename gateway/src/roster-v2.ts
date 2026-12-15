@@ -201,7 +201,16 @@ export async function rosterCandidatesV2(sql: SQL, live: readonly Live[], now: n
   const wallets = o.wallets ?? await minerWallets(sql, live, now);
   const rounds = await exists(sql, 'subnet_capacity_rounds');
   const hasEnrollments = await exists(sql, 'provider_sumsub_enrollments');
-  const proven: Map<string, Proven> = await exists(sql, 'subnet_load_tests') ? await provenAt(sql, now + 1) : new Map();
+  const hasTests = await exists(sql, 'subnet_load_tests');
+  const proven: Map<string, Proven> = hasTests ? await provenAt(sql, now + 1) : new Map();
+  const attempts = new Map<string,{hardware:string; tested_at:Date; reason:string; partial:boolean}>();
+  if (hasTests) {
+    for (const r of await sql`SELECT DISTINCT ON (hotkey,model) hotkey,model,hardware,tested_at,reason,
+      (NOT conclusive AND reason='verified_lower_level' AND output_check='pass' AND proven>=2) partial
+      FROM subnet_load_tests WHERE tested_at>=${new Date(now-3600000)} AND tested_at<=${new Date(now)}
+      ORDER BY hotkey,model,tested_at DESC,id DESC`)
+      attempts.set(r.hotkey+'|'+r.model, {hardware:r.hardware,tested_at:r.tested_at,reason:r.reason,partial:r.partial});
+  }
   const expected = Math.max(1, Math.floor(WEEK_MS / (o.livenessSeconds * 1000)));
   const windows: EvidenceWindow[] = [];
   const build: ((e: any) => V2Candidate)[] = [];
@@ -265,10 +274,14 @@ export async function rosterCandidatesV2(sql: SQL, live: readonly Live[], now: n
         // Load-test evidence for the current hardware only. A test older than 72 hours counts only up to what customers confirmed.
         const test = proven.get(`${miner.hotkey}|${model}`), peak = Number(e?.peak ?? 0);
         const current = test && test.hardware === hwKey ? test : undefined;
+        const attempt = attempts.get(miner.hotkey+'|'+model);
+        const recent = !current && attempt?.hardware===hwKey ? attempt : undefined;
         const provenSlots = !current ? 0 : now - current.testedAt <= LOAD.freshMs ? current.proven : Math.min(current.proven, peak);
         return {hotkey: miner.hotkey, owner: miner.owner, person: o.persons?.get(miner.owner), model, gpus, zdr,
-          provenSlots, ceilingUnits: current ? Math.min(current.ceiling, ceiling) : ceiling, loadTestedAt: current ? new Date(current.testedAt).toISOString() : null,
-          loadTestReason: test && !current ? 'Hardware changed since the last load test.' : current?.legacyMismatch ? 'Previous output mismatch awaits a corroborated re-test.' : current?.reason ?? null,
+          provenSlots, ceilingUnits: current ? Math.min(current.ceiling, ceiling) : ceiling, trialOnly:!!recent?.partial,
+          loadTestedAt: current ? new Date(current.testedAt).toISOString() : recent ? new Date(recent.tested_at).toISOString() : null,
+          loadTestReason: recent ? (recent.partial ? 'Lower level verified for trial traffic only. Capacity retest pending.' :
+            'Inconclusive test ('+(recent.reason ?? 'missing evidence')+'). Automatic retry pending.') : test && !current ? 'Hardware changed since the last load test.' : current?.legacyMismatch ? 'Previous output mismatch awaits a corroborated re-test.' : current?.reason ?? null,
           dayCompleted:Number(e?.day_completed ?? 0), concentrated:Number(e?.day_completed)>0 && (Number(e.customers)<3 || Number(e.largest)*2>Number(e.day_completed)),
           lastCompletedAt: e?.last_completed ? new Date(e.last_completed).toISOString() : undefined, observedSlots: peak, attempts: Number(e?.attempts ?? 0),
           requests: Number((o.completedOnly ? e?.requests : e?.attempts) ?? 0), success: Number(e?.success ?? 0), p95Seconds: Number(e?.p95 ?? 0),

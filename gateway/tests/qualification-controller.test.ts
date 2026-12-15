@@ -1,6 +1,6 @@
 import {test,expect} from 'bun:test';
 import {V2_POLICY,type V2Candidate,type V2Roster} from '../src/emissions-v2';
-import {QualificationController,SN132_TRIAL_EPOCH} from '../src/qualification-controller';
+import {QualificationController,SN132_TRIAL_EPOCH,trialExclusion} from '../src/qualification-controller';
 import {PaidRostersV2} from '../src/roster-v2';
 import type {QualificationEvidence} from '../src/qualification-evidence';
 
@@ -57,4 +57,13 @@ test('next epoch switches policy and rejects changed owners and stale data',()=>
   expect(trials(5)).toEqual(['a']);
   time+=181000;
   expect(trials(20)).toEqual([]);
+});
+
+test('provisional evidence cannot bypass a seat exclusion, health check or GPU ceiling',()=>{
+  const c={...candidate('a'),provenSlots:0,trialOnly:true};
+  expect(trialExclusion(c,new Set())).toBeNull();
+  expect(trialExclusion(c,new Set(['a']))).toBeTruthy();
+  expect(trialExclusion({...c,unhealthy:true},new Set())).toBeTruthy();
+  expect(trialExclusion({...c,ceilingUnits:0},new Set())).toBeTruthy();
+  expect(trialExclusion({...c,trialOnly:false},new Set())).toBeTruthy();
 });

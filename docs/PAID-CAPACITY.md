@@ -117,7 +117,11 @@ A failure that happens later, under the group's combined load, lowers an earlier
 - Every claimed GPU must still belong to the hotkey (SSH UUIDs, one GPU per hotkey).
 - A miner is tested only when idle. The gateway holds it, routing no new customers to it, and the test
   stops if any customer request starts. An interrupted test, or one with no referee available, is
-  **inconclusive** and changes nothing; it retries after 30 minutes.
+  **inconclusive** and leaves capacity unchanged. Ordinary interruptions retry after 30 minutes.
+- The gateway schedules all starts in a level within 400 ms. Missing decode overlap retries after
+  10 minutes. A new miner may receive qualification traffic for up to one hour after a non-interrupted
+  test if at least two concurrent streams passed at a lower level and the referee confirmed the samples.
+  This requires the same registered hardware. Only conclusive results establish paid capacity.
 - A busy miner is skipped until it has been due for 6 hours. Then the gateway drains it, waiting up to 90 s
   for in-flight requests.
 - The gateway never takes the last free miner of a model away from customers unless that test has been
