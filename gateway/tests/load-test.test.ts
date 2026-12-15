@@ -456,3 +456,33 @@ test('missing overlap at four permits only independently checked trials and neve
     expect((await provenAt(sql,Date.now()+1000)).size).toBe(0);
   }
 });
+
+test('only the first output mismatch after a same-hardware pass gets a 30 minute retry, even after restart', async () => {
+  const fleet = new Fleet();
+  fleet.add('retry',{capacity:4,advertised:4});
+  const t = target('retry',1,4);
+  let now = Date.now();
+  const make = () => new LoadTester(sql,fleet,honestReferee,hw(['rtx5090']),{startGapMs:0,now:()=>now,log:()=>{}});
+  const live = make();
+  expect((await live.runGroup([t]))[0].proven).toBe(4);
+  now += 1000;
+  fleet.cheap.add('retry');
+  expect((await live.runGroup([t]))[0].reason).toBe('output_mismatch');
+  expect(live.result('retry',QWEN)?.proven).toBe(0);
+  now += 30*60_000-1;
+  expect(live.due('retry',QWEN,t.hardware)).toBe(false);
+  const restarted = make();
+  await restarted.refresh();
+  expect(restarted.due('retry',QWEN,t.hardware)).toBe(false);
+  now++;
+  expect(live.due('retry',QWEN,t.hardware)).toBe(true);
+  expect(restarted.due('retry',QWEN,t.hardware)).toBe(true);
+  await sql`UPDATE subnet_load_tests SET hardware='old' WHERE proven>0`;
+  await restarted.refresh();
+  expect(restarted.due('retry',QWEN,t.hardware)).toBe(false);
+  await sql`UPDATE subnet_load_tests SET hardware=${t.hardware} WHERE proven>0`;
+  expect((await live.runGroup([t]))[0].reason).toBe('output_mismatch');
+  now += 30*60_000;
+  await restarted.refresh();
+  expect(restarted.due('retry',QWEN,t.hardware)).toBe(false);
+});

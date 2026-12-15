@@ -38,6 +38,7 @@ export const LOAD = {
   levelTimeoutMs: 60_000,
   /** Re-test at a random time 12 to 24 hours after the last conclusive test, so at least daily. */
   retestMinMs: 12 * 3_600_000, retestMaxMs: 24 * 3_600_000,
+  mismatchRetryMs: 30 * 60_000,
   inconclusiveRetryMs: 30 * 60_000,
   /** A busy miner is skipped; after it has been due this long, the gateway drains it (no new routing, waits for in-flight) to test. */
   drainAfterMs: 6 * 3_600_000, drainWaitMs: 90_000,
@@ -122,7 +123,7 @@ export async function provenAt(sql: SQL, at: number): Promise<Map<string, Proven
   const rows = await sql`SELECT DISTINCT ON (hotkey,model) hotkey,model,proven,units::float8 units,ceiling_units::float8 ceiling,tested_at,hardware,reason,
     (reason='output_mismatch' AND (levels->0->>'comparison_version') IS DISTINCT FROM '9') AS legacy_mismatch
     FROM subnet_load_tests WHERE conclusive AND tested_at<${new Date(at)} AND tested_at>=${new Date(at - LOAD.maxAgeMs)}
-    ORDER BY hotkey,model,tested_at DESC`;
+    ORDER BY hotkey,model,tested_at DESC,id DESC`;
   return new Map(rows.map((r: any) => [`${r.hotkey}|${r.model}`, {hotkey: r.hotkey, model: r.model, proven: Number(r.proven), units: Number(r.units),
     ceiling: Number(r.ceiling), testedAt: new Date(r.tested_at).getTime(), hardware: r.hardware, reason: r.reason, legacyMismatch: r.legacy_mismatch === true}]));
 }
@@ -321,7 +322,40 @@ export class LoadTester {
   }
   stop() { if (this.timer) clearInterval(this.timer); }
 
-  async refresh() { this.latest = await provenAt(this.sql, this.now() + 1); }
+  private mismatchDue = new Map<string,number>();
+
+  async refresh() {
+    const at = this.now() + 1;
+    const latest = await provenAt(this.sql, at);
+    const failures = [...latest.values()].filter(r => r.reason === 'output_mismatch' && !r.legacyMismatch);
+    const due = new Map<string,number>();
+    if (failures.length) {
+      // Only the first mismatch after a pass earns an expedited retry. Reconstruct
+      // the deadline after restarts, including backoff for interrupted retries.
+      const rows = await this.sql`WITH history AS (
+        SELECT hotkey,model,hardware,tested_at,conclusive,reason,proven,output_check,
+          row_number() OVER w AS attempt,
+          count(*) FILTER (WHERE conclusive) OVER w AS result
+        FROM subnet_load_tests
+        WHERE hotkey IN ${this.sql(failures.map(r=>r.hotkey))}
+          AND tested_at >= ${new Date(at - LOAD.maxAgeMs)} AND tested_at < ${new Date(at)}
+        WINDOW w AS (PARTITION BY hotkey,model ORDER BY tested_at DESC,id DESC)
+      )
+      SELECT a.hotkey,a.model,a.hardware,a.tested_at,a.reason
+      FROM history a JOIN history p USING (hotkey,model,hardware)
+      WHERE a.attempt=1 AND p.conclusive AND p.result=2 AND p.proven>0 AND p.output_check='pass'`;
+      for (const r of rows) {
+        const k = r.hotkey+'|'+r.model;
+        const last = latest.get(k);
+        if (last?.reason !== 'output_mismatch' || last.legacyMismatch || last.hardware !== r.hardware) continue;
+        const delay = r.reason === 'output_mismatch' ? LOAD.mismatchRetryMs :
+          r.reason === 'decode_did_not_overlap' ? 10 * 60_000 : LOAD.inconclusiveRetryMs;
+        due.set(k, new Date(r.tested_at).getTime() + delay);
+      }
+    }
+    this.latest = latest;
+    this.mismatchDue = due;
+  }
   private async compareSample(target: Target, sample: Sample, exclude: Set<string>) {
     const chunks = await this.referee(target.model, sample.body, exclude, sample.positions, target.hotkey, sample.batch).catch(() => null);
     if (chunks === 'unconfirmed_peer_mismatch') return chunks;
@@ -351,6 +385,8 @@ export class LoadTester {
     const cooldown = this.cooldown.get(k);
     if (cooldown?.hardware === hardware && now < cooldown.until) return false;
     if (this.requested(hotkey,model)) return true;
+    const retryAt = this.mismatchDue.get(k);
+    if (retryAt !== undefined && last?.hardware === hardware) return now >= retryAt;
     const at = this.next.get(k) ?? (last && !last.legacyMismatch ? last.testedAt + LOAD.retestMinMs + randomInt(LOAD.retestMaxMs - LOAD.retestMinMs) : 0);
     this.next.set(k, at);
     return !last || last.hardware !== hardware || now >= at;
