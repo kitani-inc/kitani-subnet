@@ -524,10 +524,11 @@
     const verified = o.verification_status === 'verified';
     const restricted = o.verification_status === 'revoked';
     const liveApproved = verified && o.live_sumsub_approved;
+    const manualException = verified && o.miners.some(m => m.manual_exception);
     const flagged = o.verification?.support_review_required === true;
     $('operator-support').classList.toggle('hidden', !flagged);
     $('operator-verification').textContent = flagged ? 'Verification flagged' : restricted ? 'Restricted' : liveApproved ? 'Sumsub verified' : verified ? 'Manually verified' : o.verification_status === 'under_review' ? 'Identity under review' : 'Unverified';
-    const hint = restricted ? verificationHints.revoked : liveApproved ? verificationHints.verified : verified ? verificationHints.manual : verificationHints[o.verification_status] || verificationHints.unverified;
+    const hint = restricted ? verificationHints.revoked : manualException ? 'One-time Sumsub exception for the marked hotkey. Sign the ZDR agreement, accept management terms and switch on ZDR.' : liveApproved ? verificationHints.verified : verified ? verificationHints.manual : verificationHints[o.verification_status] || verificationHints.unverified;
     const statuses = {pending:'Verification in progress',review:'Under review',awaiting_activation:'Coldkey signature required',retry:'More information requested',rejected:'Declined',approved:'Approved'};
     const outcome = statuses[o.verification?.status];
     const latest = o.verification?.reason === 'legacy_identity_review' ? 'A previous manual verification may match. Use the original verified coldkey or contact support about a possible namesake. '
@@ -537,14 +538,14 @@
     $('operator-eligibility').textContent = verified && o.zdr_agreement_signed ? 'Uptime eligibility: identity verified and ZDR agreement signed.'
       : verified ? 'Uptime eligibility: sign the ZDR Operator Agreement.'
       : o.zdr_agreement_signed && !restricted ? 'Uptime eligibility: agreement signed, identity verification required.' : '';
-    $('operator-agreement').classList.toggle('hidden', !liveApproved || !o.zdr_agreement_signed || o.agreement_accepted);
+    $('operator-agreement').classList.toggle('hidden', !(liveApproved || manualException) || !o.zdr_agreement_signed || o.agreement_accepted);
     $('operator-apply').textContent = verified && !o.zdr_agreement_signed ? 'Sign ZDR agreement' : 'Identity verification';
     $('operator-apply').classList.toggle('hidden', restricted || (liveApproved && o.zdr_agreement_signed));
     $('operator-rows').innerHTML = o.miners.map(m => {
-      const disabled = saving || m.blocked || restricted || (!m.enabled && (!liveApproved || !o.zdr_agreement_signed || !o.agreement_accepted));
+      const disabled = saving || m.blocked || restricted || (!m.enabled && (!(liveApproved || m.manual_exception) || !o.zdr_agreement_signed || !o.agreement_accepted));
       return `<tr><td class="tabular-nums">${esc(m.uid)}</td>
         <td class="key-cell"><a class="link font-mono text-xs" href="#account?hotkey=${encodeURIComponent(m.hotkey)}">${esc(m.hotkey)}</a></td>
-        <td><div class="flex items-center justify-end gap-2"><span class="text-xs text-muted">${m.blocked ? 'Restricted' : m.enabled ? 'On' : 'Off'}</span>
+        <td><div class="flex items-center justify-end gap-2"><span class="text-xs text-muted">${m.blocked ? 'Restricted' : m.enabled ? 'On' : m.manual_exception ? 'One-time approval' : 'Off'}</span>
         <button type="button" role="switch" aria-label="ZDR for UID ${esc(m.uid)}" aria-checked="${m.enabled === true}" class="zdr-switch"
           data-hotkey="${esc(m.hotkey)}" ${disabled ? 'disabled' : ''}><span></span></button></div></td></tr>`;
     }).join('') || '<tr><td colspan="3">No hotkeys are currently registered to this coldkey on SN132.</td></tr>';
