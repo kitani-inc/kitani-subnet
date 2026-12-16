@@ -1,3 +1,4 @@
+import {startLaunchWindows} from './launch';
 import { DS1214, validClass, startDeepSeekChecks } from './deepseek1214';
 import {moderateFreeBatch} from './free-moderation';
 import { CLASS_UNITS, DECODE_FLOORS, LOAD, LoadTester, comparableWitness, corroboratePeer, supportsPositiveVerdict, alignLoadReplay, replayLoadBatch, hardwareKey, parseTable, type Referee } from './load-test';
@@ -163,7 +164,8 @@ catch (e: any) { if (e?.errno !== '42501') throw e; }
 try { await references.load(fingerprints); }
 catch (e) { console.error('subnet_references unavailable (apply schema/102-subnet-references.sql); GPU-class references off', e); references = null; }
 // Billing counts tokens with each model's own tokenizer; in production every served model needs one.
-const tokenizers = loadTokenizers(process.env.KITANI_SUBNET_TOKENIZERS ?? join(import.meta.dir, '../tokenizers'), fingerprints.keys());
+const launches = [...new Set((process.env.KITANI_LAUNCH_MODELS ?? DS1214).split(',').map(s=>s.trim()).filter(Boolean))];
+const tokenizers = loadTokenizers(process.env.KITANI_SUBNET_TOKENIZERS ?? join(import.meta.dir, '../tokenizers'), [...fingerprints.keys(), ...launches]);
 const missingTokenizers = [...fingerprints.keys()].filter(m => !tokenizers.has(m));
 if (missingTokenizers.length && config.production) throw new Error(`no tokenizer for ${missingTokenizers.join(', ')}: add <model>.json to the tokenizers directory`);
 const deviceMode = process.env.KITANI_DEVICE_MODE || 'off';
@@ -210,6 +212,7 @@ function activePlan() {
 let previousServing: ServingWindow | undefined;
 let servingInProgress=false;
 const hub: Hub = new Hub({
+  launchOpen: startLaunchWindows(sql,launches.filter(m=>tokenizers.has(m))),
   deepSeekReady: startDeepSeekChecks(sql),
   fairRouting:activePlan,
   qualificationPick:(model,free,zdr)=>rostersV2 && epochs.current() >= rostersV2.from ? rostersV2.trial(model,free,zdr) : paidRosters?.trial(model,free),

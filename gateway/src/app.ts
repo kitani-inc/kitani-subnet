@@ -174,7 +174,9 @@ export async function chat(deps: AppDeps, request: Request, zdr=false, free=fals
     throw new ApiError(403, 'This model requires paid traffic.');
   const priority = free ? {free:deps.freeEligible ?? (() => undefined)} : 'paid';
   const tiers = tiersFor(request, zdr?'open':deps.defaultTier);
-  // `X-Kitani-Routing: ttft` (api2's ttft-first mode): prefer the miner with the lowest measured time to first token.
+  const allowLaunch = !free && !zdr && tiers.has('open') && request.headers.get('x-kitani-allow-unverified')==='true' &&
+    !!deps.tokenizers?.has(body.model);
+  // Prefer the miner with the lowest measured time to first token.
   const fastest = request.headers.get('x-kitani-routing')?.trim().toLowerCase() === 'ttft';
   // Self traffic: api2 sends every wallet linked to the paying account. Miners whose hotkey or
   // coldkey is one of them never serve the request.
@@ -209,9 +211,10 @@ export async function chat(deps: AppDeps, request: Request, zdr=false, free=fals
     const skip = linked.size ? new Set([...linked, ...(exclude ?? [])]) : exclude;
     if (deps.hub.contextFits?.(body.model, contextTokens, tiers, allowed, linked) === false)
       throw new ApiError(400, 'Prompt exceeds max context for this model.', 'context_length_exceeded');
-    return deps.hub.pick(body.model,tiers,skip,allowed,affinityKey(body, customer),fastest,window && !exclude ? hot=>count(hot,'eligible') : undefined, priority, contextTokens);
+    const verified = deps.hub.pick(body.model,tiers,skip,allowed,affinityKey(body, customer),fastest,window && !exclude ? hot=>count(hot,'eligible') : undefined, priority, contextTokens);
+    return verified ?? (allowLaunch ? deps.hub.pickLaunch(body.model,contextTokens,skip) : null);
   };
-  if (!deps.hub.models(tiers).includes(body.model)) throw unavailable(`No subnet miner serves ${body.model}.`);
+  if (!allowLaunch && !deps.hub.models(tiers).includes(body.model)) throw unavailable(`No subnet miner serves ${body.model}.`);
   if (Number(body.n ?? 1) !== 1) throw new ApiError(422, 'n must be 1.');
   const explicit = body.max_tokens !== undefined || body.max_completion_tokens !== undefined;
   let maxOutput = Math.min(Number(body.max_tokens ?? body.max_completion_tokens ?? DEFAULT_OUTPUT), MAX_OUTPUT);
@@ -259,6 +262,7 @@ export async function chat(deps: AppDeps, request: Request, zdr=false, free=fals
   // Wait for the first chunk: a dead miner is then a clean 429 and api2 serves the request elsewhere.
   // The picked miner can fail before its first token: try up to two others.
   let hotkey: string | null = picked, iterator!: AsyncIterator<unknown>, head: unknown[] = [], served = false, tier = deps.hub.tierOf(picked) ?? 'private';
+  let provisional = false;
   const tried = new Set<string>();
   // A miner that rejected the request as malformed (vLLM 400/413/422). It is retried on one other miner only: the same
   // status there means the request is at fault, so the customer gets a 400 and neither miner is charged a failure.
@@ -275,12 +279,13 @@ export async function chat(deps: AppDeps, request: Request, zdr=false, free=fals
       : undefined;
     try {
       dispatchedAt = performance.now(); firstTokenMs = undefined;
+      provisional = allowLaunch && deps.hub.isLaunch(hotkey);
       iterator = deps.hub.serve(hotkey, upstream, deadline === undefined ? abort.signal : AbortSignal.any([abort.signal, firstToken.signal]), {...sampleDecode, passiveTokens, promptTokens:inputTokens,
         draining:()=>!!deps.draining, first:()=>{
           // Same normalization as routing: prompt-adjusted time to first token from dispatch to this miner.
           firstTokenMs = (performance.now()-dispatchedAt) / (1 + Math.max(0, inputTokens-1000)/4000);
           deps.metrics?.observe('kitani_subnet_ttft_seconds', (performance.now()-started)/1000,{tier});
-        }}, priority)[Symbol.asyncIterator]();
+        }}, priority, provisional)[Symbol.asyncIterator]();
       // Served means generated: read (and hold) chunks until one carries output the customer receives. A stream that
       // ends first (no chunk, or only empty, role, finish, usage or malformed chunks) served nothing: next miner.
       head = [];
@@ -338,9 +343,10 @@ export async function chat(deps: AppDeps, request: Request, zdr=false, free=fals
     deps.metrics?.inc('kitani_subnet_usage_source_total', { source: counter.source() });
     // Credit is the amount api2 finally charges for this job, looked up when the epoch closes.
     if (counter.uncheckable()) deps.metrics?.inc('kitani_subnet_uncheckable_total', { tier });
-    else if (!free) await deps.epochs.recordServed(jobId, minerHotkey, body.model, {zdr, region: /^[A-Z]{2}$/.test(country) ? country : undefined, ttftMs: firstTokenMs})
+    else if (!free && !provisional) await deps.epochs.recordServed(jobId, minerHotkey, body.model, {zdr, region: /^[A-Z]{2}$/.test(country) ? country : undefined, ttftMs: firstTokenMs})
       .catch(e => console.error('record served', e));
-    if (!free && counter.missingLogprobs()) {
+    if (provisional) deps.metrics?.inc('kitani_subnet_launch_requests_total',{model:body.model});
+    else if (!free && counter.missingLogprobs()) {
       // A real model server always sends the logprobs it was asked for: this miner is dodging spot checks.
       deps.metrics?.inc('kitani_subnet_missing_logprobs_total', { tier });
       await deps.epochs.recordCheck(minerHotkey, 'spot', false, body.model, 'missing_logprobs').catch(e => console.error('record check', e));
@@ -364,7 +370,7 @@ export async function chat(deps: AppDeps, request: Request, zdr=false, free=fals
       while (true) { const n = await iterator.next(); if (n.done) return; yield n.value; }
     } finally { await iterator.return?.(undefined); }
   };
-  const headers = { 'x-kitani-job': jobId, 'x-kitani-tier': tier, ...(zdr?{'x-kitani-zdr':'true'}:{}) };
+  const headers = { 'x-kitani-job': jobId, ...(provisional?{'x-kitani-verification':'unverified'}:{}), 'x-kitani-tier': tier, ...(zdr?{'x-kitani-zdr':'true'}:{}) };
 
   if (body.stream) {
     const stream = new ReadableStream<Uint8Array>({

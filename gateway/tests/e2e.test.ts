@@ -1220,3 +1220,48 @@ test('a context rejection does not increase the dispatch fault rate', async () =
   expect(r.status).toBe(400);
   expect(hub.supportState(m.hotkey)?.models[0].recent_dispatch).toMatchObject({attempts:0, errors:0});
 });
+
+test('launch before fingerprint is opt-in only, never verified or rewarded, and ends on the same socket',async()=>{
+  const model='new/launch',old=deps.tokenizers;
+  let active=true;
+  hub['o'].launchOpen=id=>id===model && active;
+  deps.tokenizers=new Map([[model,{count:(s:string)=>s.length}]]);
+  try {
+    const {m,verdict}=await join_({...honest,tier:'open'},[model]);
+    expect(verdict.provisional).toBe(true);
+    expect(hub.models()).not.toContain(model);
+    expect(hub.loadTestView().some(v=>v.hotkey===m.hotkey)).toBe(false);
+    expect(hub.pickLaunch(model,5,new Set([m.hotkey]))).toBeNull();
+    const request=(path='',tier='open')=>fetch(base+'/internal/v1/'+path+'chat/completions',{method:'POST',
+      headers:{authorization:'Bearer '+INTERNAL,'content-type':'application/json','x-kitani-job-id':'launch-job',
+        'x-kitani-allow-unverified':'true','x-kitani-tier':tier},body:JSON.stringify({...msg,model})});
+    expect((await chat({...msg,model},INTERNAL,'open')).status).toBe(429);
+    expect((await request('zdr/')).status).toBe(429);
+    expect((await request('free/')).status).toBe(403);
+    expect((await request('','private')).status).toBe(429);
+    const response=await request();
+    expect(response.status).toBe(200);
+    expect(response.headers.get('x-kitani-verification')).toBe('unverified');
+    await response.json();
+    expect((await sql`SELECT * FROM subnet_served WHERE job_id='launch-job'`).length).toBe(0);
+    active=false;
+    expect((await request()).status).toBe(429);
+  } finally {
+    delete hub['o'].launchOpen;deps.tokenizers=old;
+  }
+});
+
+test('launch windows close by age or two proven miners with 100 completed paid jobs each',async()=>{
+  const {launchUntil}=await import('../src/launch');
+  const start=Date.now();
+  await sql`UPDATE models SET status='public',created_at=${new Date(start).toISOString()} WHERE id=${MODEL}`;
+  expect(await launchUntil(sql,MODEL,start)).toBe(start+604800000);
+  expect(await launchUntil(sql,MODEL,start+604800000)).toBe(0);
+  for(const key of ['first','second']){
+    await sql`INSERT INTO subnet_load_tests(hotkey,model,tested_at,conclusive,proven,units,ceiling_units,advertised,hardware,output_check,levels,group_hotkeys)
+      VALUES(${key},${MODEL},now(),true,4,1,1,4,'hardware','pass','[]','[]')`;
+    await sql`INSERT INTO jobs(id,status,charged_cost_usd) SELECT ${key}::text||i,'completed',0.001 FROM generate_series(1,100) i`;
+    await sql`INSERT INTO subnet_served(job_id,hotkey,model,epoch,usd) SELECT ${key}::text||i,${key},${MODEL},1,0 FROM generate_series(1,100) i`;
+    expect(await launchUntil(sql,MODEL,start)).toBe(key==='first'?start+604800000:0);
+  }
+});
