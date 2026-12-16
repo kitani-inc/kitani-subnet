@@ -34,6 +34,7 @@ beforeAll(async () => {
   await sql.unsafe(readFileSync(join(root, 'schema/108-kyc-sessions.sql'), 'utf8'));
   await sql.unsafe(readFileSync(join(root, 'schema/110-kyc-handoffs.sql'), 'utf8'));
   await sql.unsafe(readFileSync(join(root, 'schema/111-fraud-events.sql'), 'utf8'));
+  await sql.unsafe(readFileSync(join(root, 'schema/113-manual-zdr.sql'), 'utf8'));
   const key = randomBytes(32);
   app = createApp(deps = { sql, agreement: readFileSync(join(root, 'agreement/v3.md'), 'utf8'),
     managementAgreement: readFileSync(join(root,'agreement/coldkey-v1.md'),'utf8'),
@@ -45,7 +46,7 @@ beforeAll(async () => {
     gateway: async () => leaderboard, registered: async () => registered, publicDir: join(root, 'public') });
 });
 beforeEach(async () => {
-  await sql`TRUNCATE public.kitani_fraud_events,provider_kyc_handoffs,provider_kyc_attempts,provider_kyc_activity,provider_kyc_challenges,provider_legacy_name_reviews,provider_legacy_identity_refs,provider_legacy_namesake_decisions,provider_identity_bans,provider_sumsub_identity_claims,provider_sumsub_enrollments,provider_audit, provider_documents, provider_applications, subnet_zdr_legacy_migration, subnet_zdr_providers, subnet_zdr_coldkeys, provider_operator_agreements, provider_operator_sessions, provider_operator_challenges, subnet_checks`;
+  await sql`TRUNCATE public.provider_zdr_exceptions, public.kitani_fraud_events,provider_kyc_handoffs,provider_kyc_attempts,provider_kyc_activity,provider_kyc_challenges,provider_legacy_name_reviews,provider_legacy_identity_refs,provider_legacy_namesake_decisions,provider_identity_bans,provider_sumsub_identity_claims,provider_sumsub_enrollments,provider_audit, provider_documents, provider_applications, subnet_zdr_legacy_migration, subnet_zdr_providers, subnet_zdr_coldkeys, provider_operator_agreements, provider_operator_sessions, provider_operator_challenges, subnet_checks`;
   app = createApp(deps); owners.clear(); owners.set(hotkey,coldkey); owners.set(sibling,coldkey);
   leaderboard.miners = []; sent.length = 0; registered = true;
 });
@@ -567,4 +568,43 @@ test('only a returned Kitani-issued device cookie links two signed wallet sessio
   expect(second.device_id).toBe(first.device_id);
   expect(second.session_id).not.toBe(first.session_id);
   expect((await signIn(device+'x')).device_id).toBeNull();
+});
+
+test('one-use manual exception requires both agreements and the same registered operator',async()=>{
+  await verify(coldkey);
+  const c=await operatorCookie();
+  const [audit]=await sql`INSERT INTO provider_audit(actor,action) VALUES('test','exception') RETURNING id`;
+  await sql`INSERT INTO provider_zdr_exceptions(audit_id,hotkey,coldkey) VALUES(${audit.id},${hotkey},${coldkey})`;
+  const d=await (await dashboard(c)).json();
+  expect(d.live_sumsub_approved).toBe(false);
+  expect(d.miners.filter((m:any)=>m.manual_exception).map((m:any)=>m.hotkey)).toEqual([hotkey]);
+  expect((await toggle(c,hotkey,true)).status).toBe(409);
+  expect((await signedApplication()).status).toBe(201);
+  expect((await toggle(c,hotkey,true)).status).toBe(409);
+  expect((await terms(c)).status).toBe(200);
+  expect((await toggle(c,sibling,true)).status).toBe(403);
+  owners.set(hotkey,sibling);
+  expect((await toggle(c,hotkey,true)).status).toBe(403);
+  owners.set(hotkey,coldkey);
+  await sql`INSERT INTO subnet_zdr_providers(hotkey,coldkey,enabled) VALUES(${hotkey},${coldkey},false)`;
+  expect((await toggle(c,hotkey,true)).status).toBe(200);
+  expect(await sql`SELECT * FROM provider_pending_zdr`).toHaveLength(0);
+  expect((await toggle(c,hotkey,false)).status).toBe(200);
+  expect((await toggle(c,hotkey,true)).status).toBe(403);
+});
+
+test('database rejects manual exceptions without consent or after a suspension',async()=>{
+  await verify(coldkey);
+  const [audit]=await sql`INSERT INTO provider_audit(actor,action) VALUES('test','exception') RETURNING id`;
+  await sql`INSERT INTO provider_zdr_exceptions(audit_id,hotkey,coldkey) VALUES(${audit.id},${hotkey},${coldkey})`;
+  const enable=async()=>await sql`INSERT INTO subnet_zdr_providers(hotkey,coldkey,enabled) VALUES(${hotkey},${coldkey},true)`;
+  await expect(enable()).rejects.toThrow('Live Sumsub');
+  expect((await signedApplication()).status).toBe(201);
+  await expect(enable()).rejects.toThrow('Live Sumsub');
+  expect((await terms(await operatorCookie())).status).toBe(200);
+  await sql`INSERT INTO provider_identity_bans(coldkey,reviewed_by,reason) VALUES(${coldkey},'reviewer','test')`;
+  await expect(enable()).rejects.toThrow('Live Sumsub');
+  await sql`DELETE FROM provider_identity_bans WHERE coldkey=${coldkey}`;
+  await sql`UPDATE provider_zdr_exceptions SET revoked_at=now() WHERE audit_id=${audit.id}`;
+  await expect(enable()).rejects.toThrow('Live Sumsub');
 });

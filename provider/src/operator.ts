@@ -96,12 +96,13 @@ export function createOperator(deps: Deps) {
   async function dashboard(coldkey: string) {
     if (!deps.ownedMiners) throw registryUnavailable();
     const miners = await deps.ownedMiners(coldkey).catch(() => { throw registryUnavailable(); });
-    const [verification, agreement, signed, enrollment, rows] = await Promise.all([
+    const [verification, agreement, signed, enrollment, rows, exceptions] = await Promise.all([
       deps.sql`SELECT status,verification_method,verification_source FROM subnet_zdr_coldkeys WHERE coldkey=${coldkey}`,
       deps.sql`SELECT 1 FROM provider_operator_agreements WHERE coldkey=${coldkey} AND version=${managementVersion}`,
       signedOperatorAgreement(deps.sql, coldkey),
       liveVerification(deps.sql, coldkey),
       miners.length ? deps.sql`SELECT hotkey,coldkey,enabled,operator_blocked FROM subnet_zdr_providers WHERE hotkey = ANY(string_to_array(${miners.map(m => m.hotkey).join(',')}, ','))` : [],
+      deps.sql`SELECT hotkey FROM provider_pending_zdr WHERE coldkey=${coldkey}`,
     ]);
     const lookup = new Map(rows.map((row: any) => [row.hotkey, row]));
     const row = verification[0];
@@ -111,7 +112,7 @@ export function createOperator(deps: Deps) {
       zdr_agreement_signed: signed, agreement_version: managementVersion, agreement_accepted: !!agreement.length,
       miners: miners.map(m => {
         const row: any = lookup.get(m.hotkey);
-        return {...m, enabled: status === 'verified' && row?.enabled === true && row?.coldkey === coldkey && !row.operator_blocked,
+        return {...m, ...(exceptions.some((x:{hotkey:string})=>x.hotkey===m.hotkey) ? {manual_exception:true} : {}), enabled: status === 'verified' && row?.enabled === true && row?.coldkey === coldkey && !row.operator_blocked,
           blocked: row?.operator_blocked === true};
       })};
   }
@@ -134,7 +135,8 @@ export function createOperator(deps: Deps) {
           WHERE hotkey=${hotkey} AND coldkey=${coldkey} FOR UPDATE`;
         if (already?.operator_blocked) throw new HttpError(403,'Kitani has suspended this hotkey.');
         if (already?.enabled) return;
-        if (!hasLiveApproval(verification, await liveVerification(tx, coldkey)))
+        if (!hasLiveApproval(verification, await liveVerification(tx, coldkey)) &&
+            !(await tx`SELECT 1 FROM provider_pending_zdr WHERE coldkey=${coldkey} AND hotkey=${hotkey}`).length)
           throw new HttpError(403,'Verify this coldkey with Sumsub before enabling another hotkey.');
         if (!(await signedOperatorAgreement(tx, coldkey))) throw new HttpError(409,'Sign the ZDR Operator Agreement first.');
         const [terms] = await tx`SELECT 1 FROM provider_operator_agreements WHERE coldkey=${coldkey} AND version=${managementVersion}`;

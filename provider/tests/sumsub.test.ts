@@ -14,7 +14,7 @@ const key = randomBytes(32), webhookSecret = randomBytes(24).toString('hex');
 beforeAll(async () => {
   const db = await sql.reserve();
   try { for (const file of ['gateway/schema/100-subnet.sql','gateway/schema/101-subnet-zdr.sql','provider/schema/103-provider.sql',
-    'gateway/schema/104-coldkey-zdr.sql','provider/schema/104-provider-coldkeys.sql','provider/schema/105-sumsub.sql','gateway/schema/106-verified-capacity.sql','provider/schema/107-legacy-identity.sql','provider/schema/108-kyc-sessions.sql','provider/schema/110-kyc-handoffs.sql','provider/schema/111-fraud-events.sql'])
+    'gateway/schema/104-coldkey-zdr.sql','provider/schema/104-provider-coldkeys.sql','provider/schema/105-sumsub.sql','gateway/schema/106-verified-capacity.sql','provider/schema/107-legacy-identity.sql','provider/schema/108-kyc-sessions.sql','provider/schema/110-kyc-handoffs.sql','provider/schema/111-fraud-events.sql','provider/schema/113-manual-zdr.sql'])
     await db.unsafe(readFileSync(resolve(import.meta.dir,'../..',file),'utf8'));
   } finally { db.release(); }
 });

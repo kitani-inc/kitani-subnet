@@ -242,3 +242,13 @@ must be in the past and later than the result being reviewed. A newer
 conclusive result satisfies the request across restarts, while an
 inconclusive attempt follows the usual retry backoff. Remove the variable
 at the next planned deploy. No historical test rows are changed.
+
+### One-time manual ZDR exception
+
+Apply provider/schema/113-manual-zdr.sql after provider 105 and gateway 106 as the schema owner.
+Run deploy/grant-manual-zdr.sql with the provider_role psql variable before updating the provider.
+Only the migration owner may insert into provider_zdr_exceptions. Record the approval in provider_audit
+and use its audit_id with the exact registered hotkey and manually verified coldkey. Check the live
+registry first. Never issue an exception based on UID alone. Set revoked_at to now() to cancel an unused
+exception. The portal checks ownership again at enablement. Both signed agreements are required.
+The first successful enable consumes the grant. An enabled key must be disabled separately to stop routing.
