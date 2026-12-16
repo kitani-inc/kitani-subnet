@@ -2,16 +2,20 @@ import type { SQL } from 'bun';
 
 export const DS1214 = 'openuncensored/deepseek-v4.1-flash-uncensored';
 export const DS_SPEC = {model: DS1214, slots: 8, gpuUnits: 8};
-export const DS_CLASS = Array(8).fill('rtxpro6000').join(',');
+export const validSize = (n: number) => n === 4 || n === 8;
+export function validClass(key: string | null | undefined): boolean {
+  const cards = key?.split(',') ?? [];
+  return validSize(cards.length) && cards.every(c => c === 'rtxpro6000');
+}
 export const dsOperators = new Set((process.env.KITANI_DEEPSEEK_1214_HOTKEYS ?? '').split(',').map(x=>x.trim()).filter(Boolean));
 
 // Never infer eligibility from the unsigned gpu_class field. A synthetic admission
 // can precede SSH, but a customer request or witness replay must not.
 export function validHardware(gpus: unknown): boolean {
-  return Array.isArray(gpus) && gpus.length === 8 &&
+  return Array.isArray(gpus) && validSize(gpus.length) &&
     gpus.every(g => g?.class === 'rtxpro6000' && typeof g.uuid === 'string' && g.uuid &&
       Number.isFinite(g.memory_gib) && g.memory_gib >= 90 && g.memory_gib <= 98) &&
-    new Set(gpus.map(g=>g.uuid.toLowerCase())).size === 8;
+    new Set(gpus.map(g=>g.uuid.toLowerCase())).size === gpus.length;
 }
 
 export function startDeepSeekChecks(sql: SQL) {

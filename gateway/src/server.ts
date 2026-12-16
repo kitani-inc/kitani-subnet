@@ -1,4 +1,4 @@
-import { DS1214, DS_CLASS, startDeepSeekChecks } from './deepseek1214';
+import { DS1214, validClass, startDeepSeekChecks } from './deepseek1214';
 import {moderateFreeBatch} from './free-moderation';
 import { CLASS_UNITS, DECODE_FLOORS, LOAD, LoadTester, comparableWitness, corroboratePeer, supportsPositiveVerdict, alignLoadReplay, replayLoadBatch, hardwareKey, parseTable, type Referee } from './load-test';
 import { PaidRosters } from './paid-roster';
@@ -367,7 +367,7 @@ if (loadTable?.ok && process.env.KITANI_LOAD_TESTS !== 'off') {
     const classes = new Map<string,string|null>(rows.map((r: any) => [r.hotkey, classKey(r.gpus)]));
     const candidateClass = classes.get(candidate);
     const matching = free.filter(m => candidateClass && classes.get(m.hotkey) === candidateClass);
-    if (model === DS1214 && (candidateClass !== DS_CLASS || !matching.length)) return null;
+    if (model === DS1214 && (!validClass(candidateClass) || !matching.length)) return null;
     const pool = matching.length ? matching : free;
     const pick = pool.find(m => hub.teeVerified(m.hotkey)) ?? pool[Math.floor(Math.random() * pool.length)]!;
     console.info(JSON.stringify({event: 'load_test_referee', model, sample,

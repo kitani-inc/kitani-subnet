@@ -1,4 +1,4 @@
-import { DS1214, dsOperators } from './deepseek1214';
+import { DS1214, dsOperators, validSize } from './deepseek1214';
 import { rosterPreference, type RoutedMember } from './paid-roster';
 import { isBlockedMiner } from './miner-bans';
 import { PassivePair, type StreamTap } from './passive-pair';
@@ -191,7 +191,7 @@ export class Hub {
     if (s.tier === 'open' && !this.o.openTier) return this.deny(s.socket, 'open_tier_disabled');
     for (const offer of hello.models) if (offer.id === DS1214 &&
         (!dsOperators.has(hello.hotkey) || !offer.max_model_len || offer.max_model_len > 131072 ||
-         (hello.gpu_work_devices !== undefined && hello.gpu_work_devices !== 8))) return this.deny(s.socket, 'deepseek1214_requires_verified_8gpu_pilot');
+         (hello.gpu_work_devices !== undefined && !validSize(hello.gpu_work_devices)))) return this.deny(s.socket, 'deepseek1214_requires_verified_4_or_8_gpu_pilot');
     s.hello = hello;
     for (const m of hello.models) s.models.set(m.id, { max: m.max_concurrency, active: 0, verified: false });
     const previous = this.byHotkey.get(hello.hotkey);

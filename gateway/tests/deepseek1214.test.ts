@@ -1,13 +1,18 @@
 import {expect, test} from 'bun:test';
-import {DS1214, validHardware} from '../src/deepseek1214';
+import {DS1214, validHardware, validClass} from '../src/deepseek1214';
 import {minerRequest} from '../src/verify';
 import {provenUnits} from '../src/load-test';
 import {Hub} from '../src/hub';
 
-test('1214 requires eight distinct 96GB PRO 6000 cards',()=>{
+test('1214 requires four or eight distinct 96GB PRO 6000 cards',()=>{
   const cards=Array.from({length:8},(_,i)=>({class:'rtxpro6000',uuid:'gpu-'+i,memory_gib:95.5}));
   expect(validHardware(cards)).toBe(true);
-  expect(validHardware(cards.slice(0,4))).toBe(false);
+  expect(validHardware(cards.slice(0,4))).toBe(true);
+  for (const count of [1,2,3,5,6,7]) expect(validHardware(cards.slice(0,count))).toBe(false);
+  expect(validClass(cards.slice(0,4).map(c=>c.class).join(','))).toBe(true);
+  expect(validClass(cards.map(c=>c.class).join(','))).toBe(true);
+  expect(validClass('rtxpro6000,rtxpro6000,rtxpro6000,rtx5090')).toBe(false);
+  expect(validClass(null)).toBe(false);
   expect(validHardware([...cards.slice(1),cards[1]])).toBe(false);
   expect(validHardware([...cards.slice(1),{...cards[0],memory_gib:48}])).toBe(false);
   expect(validHardware([...cards.slice(1),{...cards[0],class:'rtx5090'}])).toBe(false);
