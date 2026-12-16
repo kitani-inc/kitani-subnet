@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, expect, test } from 'bun:test';
 import {
   V2, MODEL_SPECS, groupKey, allocateV2, splitRollover, beats, beatingNow, cleanStreak, concurrencyStats, epochAt, epochsFor, planRosterV2, publicRosterV2,
-  readyChallenges, requiredPositions, rosterScoresV2, sizeTargets, targetUnits, updateChallenges, validateV2,
+  advanceChallenges, readyChallenges, requiredPositions, rosterScoresV2, sizeTargets, targetUnits, updateChallenges, validateV2,
   type Demand, type TierTarget, type V2Candidate,
 } from '../src/emissions-v2';
 import { rosterPreference } from '../src/paid-roster';
@@ -395,4 +395,36 @@ test('GLM: a large vacancy filler gets only the gap, including on renewal', () =
       expect(validateV2(plan).members.map(m => [m.hotkey,m.units])).toEqual([['86',8],['254',4],['119',8]]);
     }
   }
+});
+
+test('recurring vacancies pause eligible challengers without free time, stale clocks, or promotion while paused', () => {
+  const hour = 3_600_000;
+  const inc = [cand({uptime7d: .99}), cand({uptime7d: .95})];
+  const challenger = cand({uptime7d: .98});
+  const roster = planRosterV2(epoch, only(QWEN, 'open', 2, 0), inc);
+  const key = groupKey(QWEN, 'open') + '|' + challenger.hotkey;
+  let state = {clocks:new Map<string,number>(),pauses:new Map<string,number>(),ready:new Set<string>()};
+  const tick = (time:number, vacancy:boolean, c=challenger) => {
+    const gaps = new Set<string>();
+    const beating = beatingNow(roster, [...(vacancy ? inc.slice(0,1) : inc), c], undefined, gaps);
+    state = advanceChallenges(state.clocks,state.pauses,beating,gaps,time * hour);
+    return state;
+  };
+  expect(tick(0,true).clocks.size).toBe(0);
+  expect(tick(1,false).clocks.get(key)).toBe(hour);
+  expect(tick(15,true).pauses.get(key)).toBe(15*hour);
+  expect(tick(16,false).clocks.get(key)).toBe(2*hour);
+  expect(tick(25,true).ready.size).toBe(0);
+  expect(tick(26.5,true).ready.size).toBe(0);
+  expect(tick(27,false).ready.size).toBe(0);
+  expect(tick(28,false).ready.has(key)).toBe(true);
+  expect(tick(29,true).ready.size).toBe(0);
+  expect(tick(32,false).clocks.get(key)).toBe(32*hour);
+  expect(tick(33,true,{...challenger,requests:1}).clocks.size).toBe(0);
+  tick(34,false);
+  tick(35,true);
+  expect(tick(36,false,{...challenger,uptime7d:.92}).clocks.size).toBe(0);
+  tick(37,false);
+  tick(38,true);
+  expect(tick(41,true).clocks.size).toBe(0);
 });

@@ -5,7 +5,7 @@ import type { SQL } from 'bun';
 import { isBlockedMiner } from './miner-bans';
 import {
   splitRollover, V2, V2_POLICY, MODEL_SPECS, TIERS, beatingNow, cleanStreak, compareCandidates, epochsFor, rankKey, groupKey, planRosterV2, retainsLowDemandSeat, publicRosterV2,
-  qualification, readyChallenges, sizeTargets, updateChallenges, validateV2,
+  qualification, advanceChallenges, sizeTargets, validateV2,
   type Demand, type Tier, type TierTarget, type V2Candidate, type V2Roster, unitsFor,
 } from './emissions-v2';
 import { CLASS_UNITS, LOAD, ceilingUnits, hardwareKey, provenAt, type Proven } from './load-test';
@@ -194,6 +194,17 @@ export async function carriedEvidence(sql: SQL, hotkey: string, gpus: unknown, r
   return {since, prior: new Map(prior.map((r: any) => [r.model, Number(r.proven)]))};
 }
 
+// Exclude only gateway-observed paid skips, retaining at least 24 opportunities or a quarter of all rounds
+// (or the entire history if shorter). Historical unannotated misses still count.
+export async function gpuWorkRate(sql:SQL, hotkey:string, now:number):Promise<number> {
+  const [row] = await sql`SELECT count(*) FILTER(WHERE hit)::float8 /
+      nullif(greatest(least(greatest(24,(count(*)+3)/4),count(*)),count(*) FILTER(WHERE hit OR NOT busy)),0) AS rate
+    FROM (SELECT jsonb_exists(coalesce(rates->'rates',rates),${hotkey}) AS hit,
+      coalesce(jsonb_exists(rates->'paid_busy_v1',${hotkey}),false) AS busy
+      FROM subnet_capacity_rounds WHERE observed_at>=${new Date(now-WEEK_MS)} AND observed_at<=${new Date(now)}) samples`;
+  return Number(row?.rate ?? 0);
+}
+
 /**
  * Pass/fail checks and ranking evidence for live miners. Metadata only: no prompt, response, key, IP or email.
  * Open positions need no identity verification. ZDR positions need production Sumsub and a signed agreement.
@@ -257,8 +268,7 @@ export async function rosterCandidatesV2(sql: SQL, live: readonly Live[], now: n
       AND EXISTS(SELECT 1 FROM provider_sumsub_enrollments e WHERE e.coldkey=c.coldkey AND e.environment='production' AND e.status='approved')` : [];
     const [enrolled] = hasEnrollments ? await sql`SELECT bool_or(status='approved' AND environment='production') approved FROM provider_sumsub_enrollments WHERE coldkey=${miner.owner}` : [];
     const kyc: V2Candidate['kyc'] = identity || enrolled?.approved ? 'verified' : enrolled?.approved === false ? 'pending' : 'none';
-    const work = rounds ? (await sql`SELECT count(*) FILTER(WHERE jsonb_exists(coalesce(rates->'rates',rates),${miner.hotkey}))::float8/nullif(count(*),0) r
-      FROM subnet_capacity_rounds WHERE observed_at>=${new Date(now - WEEK_MS)}`)[0]?.r : 0;
+    const work = rounds ? await gpuWorkRate(sql,miner.hotkey,now) : 0;
     // Evidence counts from the current registration. A move to the same GPU class can keep the earlier evidence (see carriedEvidence).
     const regAt = new Date(row.registered_at).getTime();
     const carry = await carriedEvidence(sql, miner.hotkey, row.gpus, regAt, now);
@@ -326,6 +336,7 @@ export class PaidRostersV2 {
   private evidencePrevious?: V2Roster;
   private evidenceTargets: TierTarget[] = [];
   private candidates: V2Candidate[] = []; private progress = new Map<string, string>();
+  private pauses = new Map<string, number>();
   private challenges = new Map<string, number>(); private demand: Demand[] = [];
   private poolPerEpoch = 0; private cash7d = new Map<string, number>();
   private quote?: {epoch: number; tao_usd: number; daily_miner_tao: number; quoted_at: string};
@@ -350,7 +361,7 @@ export class PaidRostersV2 {
       daily_miner_tao: Number(quote.daily_miner_tao), quoted_at: new Date(quote.quoted_at).toISOString()};
   }
 
-  async refresh() {
+  async refresh(reconnecting = false) {
     await this.refreshQuote().catch(() => console.warn('roster_quote_unavailable'));
     if (this.running) return;
     this.running = true;
@@ -358,7 +369,9 @@ export class PaidRostersV2 {
       const now = this.now(), epoch = Math.floor(now / this.epochMs);
       this.current = epoch >= this.from ? await rosterForEpoch(this.sql, epoch, this.epochMs, this.from) : undefined;
       this.currentAsOf=epoch;
-      if (now - this.lastPreview < 300_000) return;
+      // Load published assignments immediately, but don't adjudicate challenges
+      // against a partial fleet during the initial reconnect wave.
+      if (reconnecting || now - this.lastPreview < 300_000) return;
       const next = this.from + Math.max(0, Math.floor((epoch - this.from) / this.term) + 1) * this.term;
       const target = next * this.epochMs - now < DAY_MS ? next + this.term : next;
       const progress = new Map<string, string>();
@@ -376,22 +389,29 @@ export class PaidRostersV2 {
         c.serviceMs = q?.service_ms; c.unhealthy = q?.deprioritized;
       }
       const previous = await rosterForEpoch(this.sql, target - 1, this.epochMs, this.from);
-      // Challenge clocks survive restarts. A lapse in any refresh deletes the row and restarts the 24 hours.
-      const stored = new Map<string, number>((await this.sql`SELECT model,tier,hotkey,since FROM subnet_roster_challenges`)
-        .map((r: any) => [`${r.model}|${r.tier}|${r.hotkey}`, new Date(r.since).getTime()] as [string, number]));
-      const challenges = updateChallenges(stored, beatingNow(previous, candidates, this.o.barMs), now);
-      await this.sql.begin(async tx => {
-        for (const key of stored.keys()) if (!challenges.has(key)) {
-          const [model, tier, hotkey] = splitKey(key);
-          await tx`DELETE FROM subnet_roster_challenges WHERE model=${model} AND tier=${tier} AND hotkey=${hotkey}`;
+      const vacancy = new Set<string>();
+      const beating = beatingNow(previous, candidates, this.o.barMs, vacancy);
+      const {clocks: challenges, pauses, ready} = await this.sql.begin(async tx => {
+        const stored = new Map<string,number>(), pausedAt = new Map<string,number>();
+        for (const r of await tx`SELECT model,tier,hotkey,since,paused_at FROM subnet_roster_challenges`) {
+          const key = `${r.model}|${r.tier}|${r.hotkey}`;
+          stored.set(key, new Date(r.since).getTime());
+          if (r.paused_at) pausedAt.set(key, new Date(r.paused_at).getTime());
         }
-        for (const [key, since] of challenges) if (!stored.has(key)) {
+        const next = advanceChallenges(stored, pausedAt, beating, vacancy, now);
+        // The gateway role has INSERT and DELETE only. Replace changed rows atomically.
+        for (const key of new Set([...stored.keys(), ...next.clocks.keys()])) {
+          const since = next.clocks.get(key), paused = next.pauses.get(key);
+          if (since === stored.get(key) && paused === pausedAt.get(key)) continue;
           const [model, tier, hotkey] = splitKey(key);
-          await tx`INSERT INTO subnet_roster_challenges(model,tier,hotkey,since) VALUES(${model},${tier},${hotkey},${new Date(since)}) ON CONFLICT DO NOTHING`;
+          if (stored.has(key)) await tx`DELETE FROM subnet_roster_challenges WHERE model=${model} AND tier=${tier} AND hotkey=${hotkey}`;
+          if (since !== undefined) await tx`INSERT INTO subnet_roster_challenges(model,tier,hotkey,since,paused_at)
+            VALUES(${model},${tier},${hotkey},${new Date(since)},${paused === undefined ? null : new Date(paused)}) ON CONFLICT DO NOTHING`;
         }
+        return next;
       });
       const targets = sizeTargets(demand, previous?.targets, target, this.epochMs);
-      const preview = planRosterV2(target, targets, candidates, {previous, ready: readyChallenges(challenges, now), barMs: this.o.barMs, now});
+      const preview = planRosterV2(target, targets, candidates, {previous, ready, barMs: this.o.barMs, now});
       // Publish every epoch of the term atomically, at least 24 hours before it starts. Never rewritten.
       if (target * this.epochMs - now <= DAY_MS + this.epochMs && !(await readRosterV2(this.sql, target, this.epochMs))) {
         await this.sql`INSERT INTO subnet_paid_rosters(epoch,published_at,plan)
@@ -405,7 +425,7 @@ export class PaidRostersV2 {
       this.preview = published ?? preview;
       this.frozen = !!published;
       this.evidencePrevious = previous; this.evidenceTargets = targets;
-      this.candidates = candidates; this.progress = progress; this.challenges = challenges; this.demand = demand;
+      this.candidates = candidates; this.progress = progress; this.challenges = challenges; this.pauses = pauses; this.demand = demand;
       this.lastPreview = now;
       this.context = persons ? {wallets,persons} : undefined;
 
@@ -517,9 +537,9 @@ export class PaidRostersV2 {
       const fail = qualification(c, this.o.barMs, retained);
       const tiers = TIERS.filter(t => t === 'open' || c.zdr).map(tier => {
         const rank = this.ranked(c.model, tier).findIndex(x => x.hotkey === hotkey);
-        const since = this.challenges.get(`${groupKey(c.model, tier)}|${hotkey}`);
+        const key = `${groupKey(c.model, tier)}|${hotkey}`, since = this.challenges.get(key), pausedAt = this.pauses.get(key);
         return {tier, rank: rank < 0 ? null : rank + 1, of: this.ranked(c.model, tier).length,
-          challenge: since ? {since: new Date(since).toISOString(), ready_at: new Date(since + V2.challengeMs).toISOString()} : null};
+          challenge: since ? {since: new Date(since).toISOString(), paused: pausedAt !== undefined, ready_at: pausedAt !== undefined ? null : new Date(since + V2.challengeMs).toISOString()} : null};
       });
       const units = member?.units ?? (fail ? 0 : unitsFor(c.model, c.provenSlots, c.ceilingUnits));
       return {model: c.model, load_test: loadTestOf(c), assigned: member ? {tier: member.tier, role: member.role, rank: member.rank, units: member.units, incumbent: member.incumbent} : null,
@@ -554,14 +574,14 @@ export class PaidRostersV2 {
       const i = mine.findIndex((v, k) => v !== theirs[k]);
       gap = i < 0 ? 'tied on ranking criteria' : `${names[i]} ${Math.abs(theirs[i] - mine[i]) / steps[i]}% ${mine[i] < theirs[i] ? 'lower' : 'higher'}`;
     }
-    const since = this.challenges.get(`${groupKey(c.model, tier)}|${hotkey}`);
+    const key = `${groupKey(c.model, tier)}|${hotkey}`, since = this.challenges.get(key), pausedAt = this.pauses.get(key);
     const units = member?.units ?? unitsFor(c.model, c.provenSlots, c.ceilingUnits);
     const p = this.projection(units, hotkey, this.preview);
     return {tier, kyc: c.kyc ?? 'none', agreement: !!c.agreement, uptime_7d: c.uptime7d, ssh_history_days: c.sshHistoryDays ?? 0,
       load_test: loadTestOf(c), vesting: {hours: hours(Math.min(this.streaks.get(hotkey) ?? 0, vest)), of: hours(vest)},
       position: member ? {model: member.model, role: member.role, units: member.units, slots: member.slots} : null,
       rank: at >= 0 ? {model: c.model, rank: at + 1, positions: target ? target.primary + target.reserve : 0, weakest_holder_gap: gap} : null,
-      challenge: since ? {model: c.model, since: new Date(since).toISOString(), hours: Math.floor((this.now() - since) / 3_600_000), of: V2.challengeMs / 3_600_000} : null,
+      challenge: since ? {model: c.model, since: new Date(since).toISOString(), paused: pausedAt !== undefined, hours: Math.floor(((pausedAt ?? this.now()) - since) / 3_600_000), of: V2.challengeMs / 3_600_000} : null,
       projected_usd_per_day: p ? {capacity: p.capacity_usd_day, traffic: p.traffic_usd_day, leftover: p.leftover_usd_day, basis: member ? 'assigned' : 'if_assigned'} : null};
   }
 
@@ -612,7 +632,7 @@ export class PaidRostersV2 {
       }))})),
       active: pub(this.active()), upcoming: pub(this.upcoming), preview: pub(this.preview),
       challenges: [...this.challenges].map(([k, since]) => { const [model, tier, hotkey] = splitKey(k);
-        return {model, tier, hotkey, since: new Date(since).toISOString(), ready_at: new Date(since + V2.challengeMs).toISOString()}; }),
+        return {model, tier, hotkey, since: new Date(since).toISOString(), paused: this.pauses.has(k), ready_at: this.pauses.has(k) ? null : new Date(since + V2.challengeMs).toISOString()}; }),
       miners: [...new Set(this.candidates.map(c => c.hotkey))].sort().map(h => this.lookup(h)),
       no_guaranteed_income: true};
   }

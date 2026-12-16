@@ -302,7 +302,11 @@ Valid candidates for a model and tier are ordered by:
 2. SSH-check pass history: passing active SSH checks divided by all active SSH checks in the last 7 days,
    compared in 1% steps;
 3. verified GPU-work rate: the share of the last 7 days' joint GPU-work rounds in which the hotkey produced
-   a verified rate, compared in 1% steps.
+   a verified rate, compared in 1% steps. A missed sample is excluded only when the gateway
+   recorded a GPU-work capable miner serving paid-priority customer traffic at sampling or interrupted
+   its pending challenge for that traffic. Free work, probes and miner-reported unavailability alone
+   receive no exemption. Unmarked historical rounds still count. The denominator is at least 25% of
+   all rounds (rounded up) or 24 rounds, whichever is larger, capped at the total round count.
 
 Ties on all three are broken by:
 
@@ -322,8 +326,11 @@ Selection is not first-come-first-served, and there is no race at publication ti
 - **Vacancies** go immediately to the best-ranked valid candidates. These are new positions from growth,
   incumbents that left, and incumbents that fail a pass/fail check.
 - A **challenger** replaces the group's **weakest** valid incumbent only after it has been strictly ahead of
-  that incumbent on criteria 1 to 3 at every refresh (every 5 minutes) for **24 continuous hours**. Ties
-  and tiebreaks never count as beating an incumbent. A lapse deletes the challenge, and its 24 hours restart.
+  that incumbent on criteria 1 to 3 at every refresh (every 5 minutes) for **24 hours of active challenge time**. Ties
+  and tiebreaks never count as beating an incumbent. Losing qualification or failing to beat the weakest valid incumbent in
+  a full group resets the clock. During a vacancy, an existing qualified challenger can pause for
+  less than three consecutive hours. Paused time earns no progress. At three hours the clock resets.
+  A paused clock cannot displace anyone. Vacancies are still filled in rank order.
   Each ready challenger replaces at most one incumbent per term.
 - Challenge clocks are stored in `subnet_roster_challenges`, so they survive gateway restarts. They are
   public in the capacity view.
@@ -502,7 +509,7 @@ Everything below is public and contains no coldkeys, GPU ids, emails, IPs or pro
 - `GET /v1/subnet/leaderboard?view=capacity` returns the policy, `activation` and `earliest_start` (both the ISO start of `KITANI_V2_FROM_EPOCH`), `publish_by`, the budget
   split, vesting, latency bar, ranking order, `demand_7d` per model and tier, and the `active`, `upcoming`
   (next published term) and `preview` rosters with targets and shrink notices. It also returns open
-  `challenges` with `since` and `ready_at`, and `miners`, a per-hotkey preview.
+  `challenges` with effective `since`, `paused` and `ready_at` (null during a pause), and `miners`, a per-hotkey preview.
 - `GET /v1/subnet/leaderboard?view=capacity&hotkey=<ss58>` returns, per model, the assignment (tier, role,
   rank, units, incumbent); the rank in each eligible tier and any challenge clock; qualification progress
   (requests, completion, p95, concurrency, `evidence_since`, `carried_from_previous_hardware`); `uptime_7d`, `ssh_pass_rate_7d` and `gpu_work_rate_7d`; normalized

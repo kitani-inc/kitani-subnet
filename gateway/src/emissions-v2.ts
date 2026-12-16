@@ -27,6 +27,7 @@ export const V2 = {
   shrinkNoticeMs: 7 * 86_400_000,
   vestMs: 72 * 3_600_000,
   challengeMs: 24 * 3_600_000,
+  vacancyPauseMs: 3 * 3_600_000,
   /** An epoch with liveness uptime below this, a failed integrity gate, or no liveness at all is an outage. */
   outageUptime: 0.85,
   /** p95 normalized TTFT pass/fail bar, US customers. KITANI_V2_P95_TTFT_MS overrides. */
@@ -275,19 +276,44 @@ export function planRosterV2(epoch: number, targets: readonly TierTarget[], cand
 }
 
 /** Challengers currently strictly ahead of the weakest valid incumbent of their model and tier. */
-export function beatingNow(previous: V2Roster | undefined, candidates: readonly V2Candidate[], barMs?: number) {
+export function beatingNow(previous: V2Roster | undefined, candidates: readonly V2Candidate[], barMs?: number, vacancy?: Set<string>) {
   const out = new Set<string>();
   if (!previous) return out;
   const valid = candidates.filter(c => !qualification(c, barMs));
   for (const t of previous.targets) {
     const was = new Set(previous.members.filter(m => m.model === t.model && m.tier === t.tier).map(m => m.hotkey));
     const incumbents = candidates.filter(c => c.model === t.model && was.has(c.hotkey) && eligibleFor(c,t.tier) && !qualification(c,barMs,retainsLowDemandSeat(c,t,previous))).sort((a, b) => compareCandidates(a, b, t.slots));
-    if (incumbents.reduce((n, c) => n + Math.min(unitsOf(c), memberCap(t)), 0) < (t.primary + t.reserve) * t.gpuUnits) continue; // a vacancy needs no challenge
+    const vacant = incumbents.reduce((n, c) => n + Math.min(unitsOf(c), memberCap(t)), 0) < (t.primary + t.reserve) * t.gpuUnits;
     const weakest = incumbents[incumbents.length - 1];
     const assigned = new Set(previous.members.map(m => m.hotkey));
-    for (const c of valid) if (c.model === t.model && eligibleFor(c, t.tier) && !assigned.has(c.hotkey) && beats(c, weakest)) out.add(groupKey(t.model, t.tier) + '|' + c.hotkey);
+    for (const c of valid) if (c.model === t.model && eligibleFor(c, t.tier) && !assigned.has(c.hotkey)) {
+      const key = groupKey(t.model, t.tier) + '|' + c.hotkey;
+      if (vacant) vacancy?.add(key);
+      else if (weakest && beats(c, weakest)) out.add(key);
+    }
   }
   return out;
+}
+
+/** Only existing qualified challengers can pause. Resume by shifting the effective
+ * start forward by the full gap, including any restart during the pause. */
+export function advanceChallenges(stored: ReadonlyMap<string, number>, pausedAt: ReadonlyMap<string, number>,
+  beating: ReadonlySet<string>, vacancy: ReadonlySet<string>, now: number) {
+  const clocks = updateChallenges(stored, beating, now);
+  const pauses = new Map<string, number>();
+  for (const [key, since] of stored) {
+    const paused = pausedAt.get(key);
+    const gap = paused === undefined ? 0 : Math.max(0, now - paused);
+    if (beating.has(key)) {
+      clocks.set(key, gap >= V2.vacancyPauseMs ? now : since + gap);
+    } else if (vacancy.has(key) && gap < V2.vacancyPauseMs) {
+      pauses.set(key, paused ?? now);
+      clocks.set(key, since);
+    }
+  }
+  const ready = readyChallenges(clocks, now);
+  for (const key of pauses.keys()) ready.delete(key);
+  return {clocks, pauses, ready};
 }
 
 /** Keeps the first time each challenge was seen while it continues; drops any that lapsed. */

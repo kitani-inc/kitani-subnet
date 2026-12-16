@@ -67,7 +67,7 @@ that `/metrics` is not public, and a graceful drain.
 
 ### Spot verifier reviews
 
-Apply `gateway/schema/111-verifier-reviews.sql` as the database owner before deploying the gateway.
+Apply `gateway/schema/111-verifier-reviews.sql` and `gateway/schema/112-challenge-pause.sql` as the database owner before deploying the gateway.
 An operator may append a review for an exact `disagreed_with_majority` verifier check ID after reviewing the evidence.
 Set `restore_vesting` only when the signed uptime and contemporaneous hardware, ban and integrity records establish that this was the only reason for the gate.
 The review affects future eligibility and vesting calculations. Signed epochs, settled payouts and published rosters are retained.

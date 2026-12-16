@@ -776,3 +776,21 @@ test('v2 evidence carry-over from the database: same class, new test at or above
   expect(await epochs.eligible(hotkey, 0)).toBe(true);
   expect((await sql`SELECT ok FROM subnet_checks WHERE id=${disagreement.id}`)[0].ok).toBe(false);
 });
+
+test('GPU work rank ignores known busy misses with bounded evidence and unchanged historical rows',async()=>{
+  const {gpuWorkRate}=await import('../src/roster-v2');
+  const now=Date.UTC(2040,0,1), ms=4320000;
+  const add=async(i:number,busy:boolean,hit:boolean)=>storeCapacityWindow(sql,{
+    started:now-i*ms/4,eligible:4,attempted:3,usable:true,
+    rates:hit?{a:1,b:2,c:3}:{b:2,c:3,d:4},busyHotkeys:busy?['a']:undefined,
+  },ms);
+  await add(0,false,true);
+  await add(1,true,false);
+  expect(await gpuWorkRate(sql,'a',now)).toBe(1/2);
+  for(let i=2;i<25;i++) await add(i,false,false);
+  expect(await gpuWorkRate(sql,'a',now)).toBe(1/24);
+  for(let i=25;i<100;i++) await add(i,true,false);
+  expect(await gpuWorkRate(sql,'a',now)).toBe(1/25);
+  expect(await gpuWorkRate(sql,'b',now)).toBe(1);
+  expect(await gpuWorkRate(sql,'d',now)).toBe(.99);
+});

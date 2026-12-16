@@ -158,10 +158,11 @@ export function allocateRewards(pool: bigint, inputs: RewardInput[], owner: stri
 export async function storeCapacityWindow(sql: SQL, w: CapacityWindow, epochMs: number, serving?: ServingWindow) {
   const slot = Math.floor(w.started / (epochMs / 4));
   let evidence: unknown = w.rates;
-  if (serving || w.partialVerified || (w.usable && w.cappedHotkeys?.length)) {
+  if (serving || w.busyHotkeys?.length || w.partialVerified || (w.usable && w.cappedHotkeys?.length)) {
     evidence = {
       format: w.usable ? 'joint-full-v1' : w.partialVerified ? 'joint-partial-v1' : 'no-joint-work-v1',
       rates: w.rates,
+      ...(w.busyHotkeys?.length && {paid_busy_v1:w.busyHotkeys}),
       ...(serving && {serving_v1:serving}),
       ...(w.cappedHotkeys?.length && { capped_hotkeys: w.cappedHotkeys }),
     };

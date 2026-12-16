@@ -156,15 +156,16 @@
     const count = requests === null ? 'Unknown' : requests.toLocaleString('en-US');
     const name = model(row.model).name;
     return [
-      h('div', {}, goal ? `${count} / ${goal} qualifying paid requests · last 7 days` : 'Request minimum waived for ZDR retention'),
+      h('div', {}, goal ? `${count} / ${goal} qualifying paid requests · last 7 days` : 'Request minimum waived for roster retention'),
       goal > 0 && progress !== null && h('div', { class: 'mg-progress', role: 'progressbar', 'aria-label': name + ' qualifying requests',
         'aria-valuemin': 0, 'aria-valuemax': goal, 'aria-valuenow': progress }, h('i', { style: `width:${progress / goal * 100}%` })),
       h('dl', { class: 'mg-trial' },
         metric('Paid per online hour', valid(rate) ? rate.toLocaleString('en-US', { maximumSignificantDigits: 3 }) : 'Unknown'),
-        metric('Time to minimum', met ? (goal ? 'Reached' : 'Waived') : !valid(hours) ? 'Unknown' : hours < 1 ? '<1h' : '≈ ' + Math.ceil(hours) + 'h'),
+        metric('Time to minimum', met ? (goal ? 'Reached' : 'Waived') : p.trial_exclusion ? 'Unknown' : !valid(hours) ? 'Unknown' : hours < 1 ? '<1h' : '≈ ' + Math.ceil(hours) + 'h'),
         metric('Waiting operators', valid(p.waiting_operators) ? p.waiting_operators : 'Unknown'),
         metric('Shared trial target', valid(p.target_share) ? pct(p.target_share) : 'Unknown')),
       h('div', {}, 'Last qualifying request · ', last && Number.isFinite(Date.parse(last)) ? et(last) : 'Unknown'),
+      p.evidence_since && Number.isFinite(Date.parse(p.evidence_since)) && h('div', {}, 'Evidence window starts · ', et(p.evidence_since)),
       quality.length ? h('div', {}, quality.join(' · ')) : null,
       row.qualification && h('div', { class: 'mg-trial-note' }, row.qualification),
       p.trial_exclusion && h('div', {}, 'Trial routing · ', p.trial_exclusion),
@@ -410,7 +411,12 @@
     else {
       const proven = +lt.proven_concurrency || 0, u = +lt.units || 0, cap = lt.ceiling_units;
       const detail = `Proven ${proven} concurrent stream${proven === 1 ? '' : 's'}${lt.model ? ' on ' + model(lt.model).name : ''} · ${u.toLocaleString('en-US', { maximumFractionDigits: 3 })} unit${u === 1 ? '' : 's'}${cap != null ? ' of a ' + cap + '-unit ceiling' : ''} · last test ${et(lt.last_test_at)}${lt.note ? ' · ' + lt.note : ''}`;
-      if (proven <= 0) add('bad', 'Load test', detail, [h('span', {}, 'The last test passed no level, or its output did not match the pinned model. Check the served config, MTP off, and that vLLM is not out of memory. A new test comes within 12 to 24 hours.')]);
+      const retry = lt.note === 'output_mismatch'
+        ? 'Output differed from the reference. Check the pinned weights and serving configuration. A first mismatch after a pass on the same hardware is eligible for retry after 30 minutes.'
+        : (lt.note === 'decode_below_floor'
+          ? 'Generation was too slow at the gateway. Check sustained token speed, GPU load and connection stability.'
+          : 'Check the pinned configuration and available GPU memory.') + ' Routine retests are scheduled 12–24 hours after a conclusive result. Busy miners may wait longer.';
+      if (proven <= 0) add('bad', 'Load test', detail, [h('span', {}, retry)]);
       else add(cap != null && u < cap ? 'warn' : 'ok', 'Load test', detail, cap != null && u < cap ? [h('span', {}, 'Below your GPU ceiling. Raise the max concurrent requests your miner advertises if the GPU can hold the decode floor; the next random re-test can credit more from the following term.')] : null);
     }
 
@@ -432,7 +438,7 @@
       add(vh >= v2.vesting.of ? 'ok' : 'warn', `Uptime vesting: ${Math.floor(vh)}/${v2.vesting.of} hours`,
         [h('div', { class: 'mg-progress', role: 'progressbar', 'aria-valuemin': 0, 'aria-valuemax': v2.vesting.of, 'aria-valuenow': Math.floor(vh) }, h('i', { style: `width:${vh / v2.vesting.of * 100}%` })),
           h('span', {}, v2.uptime_7d != null ? '7-day uptime ' + pct(v2.uptime_7d) : '')],
-        vh >= v2.vesting.of ? null : [h('span', {}, 'Stay online. Capacity pay is fully yours after 72 hours of uptime.')]);
+        [h('span', {}, 'Capacity credit requires a paid position. A gated epoch or uptime below 85% resets the streak and forfeits pending credit. Eligible traffic pays separately.')]);
     }
 
     // KYC / tier
@@ -447,7 +453,7 @@
     for (const row of evidence) {
       const details = qualificationCard(row);
       if (row === evidence[evidence.length - 1]) details.push(h('div', { class: 'mg-trial-foot' },
-        'Pace uses qualifying requests per online hour over the last 24 hours. Waiting operators and the shared target refer to open traffic from epoch 416036. Demand varies, so timing and a roster position are never guaranteed.'));
+        'Only completed, funded customer requests count. Free traffic, miner-linked jobs and probes can appear in logs without advancing this counter. Estimates use the last 24 hours of activity. Reaching the minimum makes you eligible for consideration if all other checks pass.'));
       const sample = row.progress || row;
       const poorQuality = sample.requests > 0 && ((Number.isFinite(sample.success) && sample.success < RULES.minCompleted) ||
         (sample.p95_completion_seconds ?? sample.p95Seconds) > RULES.maxP95);
@@ -457,9 +463,9 @@
 
     // Rank / position
     if (member) add('ok', 'Paid-roster position', `${member.role === 'primary' ? 'Primary' : 'Paid reserve'} position on ${model(member.model).name} · ${member.units} unit${member.units === 1 ? '' : 's'} · ${planLabel(r)}`);
-    else if (v2 && v2.rank) add(v2.rank.rank <= v2.rank.positions ? 'ok' : 'warn', `Rank #${v2.rank.rank} on ${model(v2.rank.model).name}: ${v2.rank.rank <= v2.rank.positions ? 'inside' : 'outside'} the ${v2.rank.positions} paid positions`,
-      v2.challenge ? `Challenging the weakest holder: ${v2.challenge.hours}/${RULES.challengeHours} hours ahead.` : (v2.rank.weakest_holder_gap ? 'Gap to the weakest holder: ' + v2.rank.weakest_holder_gap : ''),
-      v2.rank.rank <= v2.rank.positions ? null : [h('span', {}, 'Rank is 7-day uptime, then SSH history, then verified GPU work. Beat the weakest holder for 24 hours to take its position, or pick a model with open positions.')]);
+    else if (v2 && v2.rank) add('info', `Rank #${v2.rank.rank} on ${model(v2.rank.model).name} · ${v2.rank.positions} paid positions`,
+      v2.challenge ? `Challenge ${v2.challenge.paused ? 'paused during a vacancy' : 'in progress'} · ${v2.challenge.hours}/${RULES.challengeHours} hours.` : (v2.rank.weakest_holder_gap ? 'Gap to the weakest holder: ' + v2.rank.weakest_holder_gap : ''),
+      [h('span', {}, v2.challenge?.paused ? 'Stay qualified. Progress is held for up to 3 hours. To resume, you must still outrank the weakest holder when the group fills.' : 'A rank alone does not secure a seat. Published rosters are fixed. To challenge a full group, stay qualified and ahead of its weakest holder for 24 hours.')]);
     else add('info', 'Rank and position', 'No published position for this hotkey. Ranking uses 7-day uptime, then SSH history, then verified GPU work.');
 
     // Projected
@@ -553,6 +559,7 @@
       ['How does GLM 5.3 Flash work?', 'A full GLM position is 4 units at 8 streams at once. A single B300 that proves 8 GLM streams earns all 4. Four RTX 5090s also have a ceiling of 4, but earn only what they prove: 4 GLM streams is 2 units.'],
       ['How many Qwen positions are there?', 'It depends on demand. Position counts are sized from the last 7 days of paid traffic and change term to term. See the live open positions on this page for today\'s numbers.'],
       ['How do new miners qualify?', 'From epoch 416036, the gateway targets 5% of eligible paid demand for trials per model and tier, rising to 10% with vacancies. It prioritizes operators with fewer qualifying requests per online hour, then selects a hotkey. Free and miner-linked traffic do not count. Meeting the request minimum alone does not guarantee a position. Reliability, latency and load tests also matter.'],
+      ['Why does my rank change?', 'Ranking compares seven-day uptime, SSH pass rate and verified GPU work, in that order. A temporary vacancy can pause an existing challenge for up to 3 hours. Paused time adds no progress.'],
       ['When do I start earning?', 'Traffic pay starts with eligible paid requests. Capacity pay requires a roster position and vests after ' + RULES.vestingHours + ' hours of uptime.'],
       ['How does vesting work? What does an outage cost?', `Capacity credit vests once a hotkey has run ${RULES.vestingHours} hours without an outage. An outage forfeits only that hotkey's still-pending credit: credit that already vested stays yours, and your other hotkeys are not affected.`],
       ['PRO 6000 Qwen4 checks failing?', 'The reference outputs are being re-taken with MTP off before launch. Keep MTP off per the published config.'],

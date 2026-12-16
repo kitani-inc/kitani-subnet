@@ -18,6 +18,7 @@ export async function initializeTestDatabase(sql: ReturnType<typeof database>) {
     await tx.unsafe(load.replace(/^--.*\n/gm,'').replace(/^BEGIN;\n/m,'').replace(/COMMIT;\s*$/,'').replace(/^(?:GRANT|REVOKE).*(?:kitani_app|PUBLIC);$/gm,''));
   });
   await sql.unsafe(await Bun.file(join(import.meta.dir,'../schema/111-verifier-reviews.sql')).text());
+  await sql.unsafe(await Bun.file(join(import.meta.dir,'../schema/112-challenge-pause.sql')).text());
   await sql.unsafe('TRUNCATE models, jobs, api_keys, subnet_served, subnet_checks, subnet_verifier_reviews, subnet_epochs, subnet_verifications, subnet_zdr_providers, subnet_zdr_coldkeys, subnet_zdr_legacy_migration, subnet_miner_bans, subnet_customer_wallets, subnet_hardware_hosts, subnet_gpu_claims, subnet_hardware_results, subnet_capacity_identity_policy, provider_identity_bans, provider_sumsub_enrollments, provider_sumsub_identity_claims, subnet_paid_rosters, subnet_roster_challenges, subnet_capacity_vesting, subnet_verified_persons, subnet_load_tests');
 }
 
