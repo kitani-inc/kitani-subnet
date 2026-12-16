@@ -9,6 +9,7 @@ export interface CapacityWindow {
   usable: boolean;
   partialVerified?: boolean;
   cappedHotkeys?: string[];
+  busyHotkeys?: string[];
   rates: Record<string, number>;
 }
 
@@ -23,6 +24,7 @@ export class RewardCapacity {
     attempted: number;
     rates: Record<string, number>;
     cappedHotkeys: string[];
+    busyHotkeys: string[];
     localFailure: boolean;
     sending: boolean;
   };
@@ -39,12 +41,14 @@ export class RewardCapacity {
     if (this.active) return;
     const started = this.now();
     const ready = candidates.filter((c) => c.supportsWork && c.idle);
+    const busyHotkeys = candidates.filter(c => c.supportsWork && !c.idle && c.paidBusy).map(c => c.hotkey);
     if (
       candidates.length > 256 ||
       !ready.length ||
       new Set(candidates.map((c) => c.hotkey)).size !== candidates.length
     ) {
-      this.save({ started, eligible: candidates.length, attempted: 0, usable: false, rates: {} });
+      this.save({ started, eligible: candidates.length, attempted: 0, usable: false, rates: {},
+        ...(!ready.length && busyHotkeys.length && candidates.length <= 256 && {busyHotkeys}) });
       return;
     }
     const pending = new Map(ready.map((c) => [c.socket, c.hotkey]));
@@ -54,7 +58,7 @@ export class RewardCapacity {
       attempted: ready.length,
       pending,
       rates: {},
-      cappedHotkeys: [],
+      cappedHotkeys: [], busyHotkeys,
       localFailure: false,
       sending: true,
     };
@@ -79,7 +83,13 @@ export class RewardCapacity {
   receive(socket: Socket, frame: unknown) {
     return this.verifier.receive(socket, frame);
   }
-  interrupt(socket: Socket) {
+  interrupt(socket: Socket, paidDispatch = false) {
+    const round = this.active;
+    const key = round?.pending.get(socket);
+    // Capture only gateway preemption of an outstanding challenge, before
+    // cancel() synchronously completes it. A prior unavailable stays a miss.
+    if (paidDispatch && round && key && this.now() - round.started < GPU_WORK_MS)
+      round.busyHotkeys.push(key);
     const nonce = this.verifier.cancel(socket);
     if (nonce) {
       try {
@@ -112,6 +122,7 @@ export class RewardCapacity {
       started: r.started,
       eligible: r.eligible,
       attempted: r.attempted,
+      ...(r.busyHotkeys.length && {busyHotkeys:r.busyHotkeys.sort()}),
       // Low coverage can still contain sound simultaneous evidence. A local verifier
       // failure or excessive dispatch skew compromises the whole sample.
       rates: r.localFailure || verified < 2 ? {} : r.rates,

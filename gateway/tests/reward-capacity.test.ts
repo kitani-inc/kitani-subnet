@@ -81,3 +81,16 @@ test('a verified capped miner earns a lower bound and the uncapped peer keeps it
   finish(b,30);
   expect(saved[0]).toMatchObject({usable:true,cappedHotkeys:['A'],rates:{A:128/3,B:10}});
 });
+
+test('only gateway-confirmed customer skips and live preemptions become neutral',()=>{
+  const {saved,sampler,miner,finish}=rig();
+  const a=miner('a'), b=miner('b'), c=miner('c'), d=miner('d'), e=miner('e');
+  sampler.start([a,b,c,d,e,{...miner('paid',true),paidBusy:true},miner('probe',true),
+    {...miner('unsupported',true),paidBusy:true,supportsWork:false}]);
+  sampler.interrupt(c.socket,true);
+  sampler.interrupt(d.socket);
+  sampler.receive(e.socket,{type:'gpu_work_unavailable',nonce:e.frames[0].nonce});
+  sampler.interrupt(e.socket,true);
+  finish(a,6); finish(b,3);
+  expect(saved[0].busyHotkeys).toEqual(['c','paid']);
+});

@@ -70,6 +70,7 @@ export type FreeEligibility = (hotkey: string, model: string) => boolean | undef
 type DispatchPriority = { free: FreeEligibility } | "paid";
 interface DispatchTiming { promptTokens: number; first: () => void; draining: () => boolean; firstTokens?: (chunk: unknown) => number; delivered?: () => number; passiveTokens?: () => number | null }
 interface Stream {
+  paidSession?: Session;
   generated?: (chunk: unknown) => void;
   hotkey: string; chunks: unknown[]; done: boolean; error?: string;
   wake?: () => void; idle?: ReturnType<typeof setTimeout>;
@@ -670,11 +671,14 @@ export class Hub {
     const pilot = this.o.gpuWorkPilot;
     if (!pilot) return;
     const fleet = pilot.model === '*';
+    // Gateway state only. A self-reported busy response is never an exemption.
+    const busy = new Set<Session>();
+    for (const st of this.streams.values()) if (st.paidSession && !st.done) busy.add(st.paidSession);
     const candidates = [...this.byHotkey.values()].filter(s => s.state === 'serving' && !s.draining &&
       (fleet ? [...s.models.values()].some(m => m.verified) :
         s.tier === 'open' && !s.essayAudit && s.hello?.version === CAPACITY_PILOT_VERSION && s.models.get(pilot.model)?.verified))
       .map(s => ({hotkey: s.hello!.hotkey, socket: s.socket, supportsWork: s.hello!.gpu_work_v1 === true,
-        declaredDevices: s.hello!.gpu_work_devices, idle: !s.essayAudit && [...s.models.values()].every(slot => !slot.holding && !slot.active)}));
+        declaredDevices: s.hello!.gpu_work_devices, paidBusy: busy.has(s), idle: !s.essayAudit && [...s.models.values()].every(slot => !slot.holding && !slot.active)}));
     if (fleet) console.info(JSON.stringify({event: 'reward_capacity_roster', eligible: candidates.length,
       native: candidates.filter(c => c.supportsWork).length, idle_native: candidates.filter(c => c.supportsWork && c.idle).length}));
     pilot.start(candidates);
@@ -870,11 +874,12 @@ export class Hub {
       const tap=watch.meter.start(s.hello!.hotkey,body.model,timing?.passiveTokens,watch.active());
       if (tap) (taps ??= []).push({tap,signal:watch.signal});
     }
-    this.o.gpuWorkPilot?.interrupt(s.socket);
+    const paid = priority === 'paid' && !!timing && !capacityProbe && !spotReplay;
+    this.o.gpuWorkPilot?.interrupt(s.socket, paid);
     const id = `srv_${++this.seq}_${Math.random().toString(36).slice(2, 10)}`;
     // A chunk carries at least one token; allow some extra (role, finish, empty keep-alive chunks).
     const maxChunks = Number(body.max_tokens ?? 4096) * 2 + 64;
-    const st: Stream = { hotkey: s.hello!.hotkey, chunks: [], done: false, queued: 0, bytes: 0, count: 0, maxChunks, sizes: [] };
+    const st: Stream = { paidSession: paid ? s : undefined, hotkey: s.hello!.hotkey, chunks: [], done: false, queued: 0, bytes: 0, count: 0, maxChunks, sizes: [] };
     const deadline = setTimeout(() => { if (!st.done) { st.done = true; st.error = 'stream_deadline'; cancel(); st.wake?.(); } }, STREAM_DEADLINE_MS);
     this.streams.set(id, st); slot.active++; slot.starts = (slot.starts ?? 0) + 1;
     if (!capacityProbe) s.ordinaryStarts = (s.ordinaryStarts ?? 0) + 1;

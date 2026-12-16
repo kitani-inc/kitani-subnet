@@ -63,7 +63,7 @@ Nothing here has been run. Every production step needs the user's explicit go-ah
 
 1. **Merge** branch `codex/v2-emissions` once it is reviewed.
 2. **Migrations**, as the database owner: `gateway/schema/108-emissions-v2.sql`, then
-   `gateway/schema/109-load-tests.sql`. Both are additive and idempotent. Check that `kitani_app` has SELECT
+   `gateway/schema/109-load-tests.sql`, then `gateway/schema/112-challenge-pause.sql`. All are additive and idempotent. Check that `kitani_app` has SELECT
    and INSERT on `subnet_load_tests` and USAGE on its sequence. The gateway refuses to start with
    `KITANI_V2_FROM_EPOCH` set unless 109 is applied. Check that `kitani_app` has SELECT, INSERT and DELETE on `subnet_roster_challenges`, SELECT
    and INSERT on `subnet_capacity_vesting`, and SELECT on `subnet_verified_persons`.

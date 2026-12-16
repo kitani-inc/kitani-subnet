@@ -300,3 +300,21 @@ test('dividing fixed completed work over ten keys or signing a larger device cou
   expect(clipped.reason).toBe('measurement_ceiling');
   expect(clipped.samples.every(s => s.share_of_tested_work === null)).toBe(true);
 });
+
+test('only active paid customer sessions mark a sampling skip',async()=>{
+  const {hub,pilot,session}=rig();
+  const timing={promptTokens:100,first:()=>{},draining:()=>false};
+  const busy:string[][]=[];
+  pilot.start=cs=>busy.push(cs.filter(c=>c.paidBusy).map(c=>c.hotkey));
+  for(const name of ['paid','free','probe']){
+    const {socket,frames}=session(name);
+    const stream=hub.serve(name,{model:'m'},undefined,name==='probe'?undefined:timing,
+      name==='paid'?'paid':name==='free'?{free:()=>true}:undefined);
+    const first=stream.next();
+    hub.sampleGpuWork();
+    await hub.message(socket,JSON.stringify({type:'done',id:frames.at(-1)!.id}));
+    await first;
+  }
+  hub.sampleGpuWork();
+  expect(busy).toEqual([['paid'],[],[],[]]);
+});

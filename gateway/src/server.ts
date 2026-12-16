@@ -129,7 +129,7 @@ if (v2Setting) {
       Number(v2Setting) < Math.max(rewards.transitionFrom, epochs.versionPolicy.from))
     throw Error('KITANI_V2_FROM_EPOCH needs an earning epoch with active capacity and version policies');
   if (!epochs.servedDetail) throw Error('Apply gateway/schema/108-emissions-v2.sql before setting KITANI_V2_FROM_EPOCH');
-  await sql`SELECT 1 FROM subnet_paid_rosters, subnet_roster_challenges, subnet_capacity_vesting, subnet_verified_persons LIMIT 0`;
+  await sql`SELECT subnet_roster_challenges.paused_at FROM subnet_paid_rosters, subnet_roster_challenges, subnet_capacity_vesting, subnet_verified_persons LIMIT 0`;
   rewards.v2From = Number(v2Setting);
   // v2 is the only paid-roster policy once configured: an earlier v1 start (e.g. 415939, Wed Dec 9) must not
   // pay positions before the public v2 date. v1 published snapshots stay readable for history.
@@ -451,7 +451,8 @@ const server = serve(deps, config.port);
 // Start periodic work after the gateway can accept miners and all callbacks can read deps.
 if (hardwareTick) setInterval(hardwareTick, 15_000).unref();
 if (rostersV2) {
-  const refresh = () => rostersV2!.refresh().catch(e => console.error('v2_roster_refresh_failed', e.message));
+  const reconnectUntil = Date.now() + 90_000;
+  const refresh = () => !deps.draining && rostersV2!.refresh(Date.now() < reconnectUntil).catch(e => console.error('v2_roster_refresh_failed', e.message));
   setInterval(refresh, 30_000).unref();
 }
 
