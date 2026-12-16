@@ -614,3 +614,19 @@ test('only active SSH can reclaim idle rentals after sustained evidence of a mov
   expect(await store.claim(B,[UUID1],true)).toEqual([]);
   expect(await store.claim(A,[UUID1],true)).toEqual([UUID1]);
 });
+
+for (const count of [4,8]) test('1214 accepts fresh claimed '+count+'x only and fails closed after a failure or lost claim', async()=>{
+  const {verifiedOperators}=await import('../src/deepseek1214');
+  const check=async()=> (await verifiedOperators(sql,[A],Date.now()+30000)).has(A);
+  const store=new HardwareStore(sql);
+  const gpus=Array.from({length:count},(_,i)=>({uuid:UUID1.slice(0,-1)+i,name:'RTX PRO 6000',
+    class:'rtxpro6000',memory_gib:95.5,tflops:100,fill_gbps:100}));
+  await store.register(await verifyRegistration(await signed(1,{gpus:gpus.map(g=>g.uuid)})));
+  const verdict={ok:true,gpus,failures:[],warnings:[],zdrFailures:[]};
+  await store.record(A,'active',verdict,'first');
+  expect(await check()).toBe(false);
+  await store.claim(A,gpus.map(g=>g.uuid));
+  expect(await check()).toBe(true);
+  await store.record(A,'active',{...verdict,ok:false},'changed');
+  expect(await check()).toBe(false);
+});

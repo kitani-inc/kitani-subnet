@@ -1,3 +1,4 @@
+import { DS1214, validClass, startDeepSeekChecks } from './deepseek1214';
 import {moderateFreeBatch} from './free-moderation';
 import { CLASS_UNITS, DECODE_FLOORS, LOAD, LoadTester, comparableWitness, corroboratePeer, supportsPositiveVerdict, alignLoadReplay, replayLoadBatch, hardwareKey, parseTable, type Referee } from './load-test';
 import { PaidRosters } from './paid-roster';
@@ -209,6 +210,7 @@ function activePlan() {
 let previousServing: ServingWindow | undefined;
 let servingInProgress=false;
 const hub: Hub = new Hub({
+  deepSeekReady: startDeepSeekChecks(sql),
   fairRouting:activePlan,
   qualificationPick:(model,free,zdr)=>rostersV2 && epochs.current() >= rostersV2.from ? rostersV2.trial(model,free,zdr) : paidRosters?.trial(model,free),
   paidRoster:()=>rostersV2?.active() ?? paidRosters?.active(),
@@ -250,6 +252,7 @@ const hub: Hub = new Hub({
 });
 const context = new ContextLimits(sql);
 const reference = config.referenceUrl ? async (body: Record<string, unknown>) => {
+  if (body.model === DS1214) throw Error('deepseek1214_requires_verified_peer');
   const r = await fetch(config.referenceUrl!.replace(/\/$/, '') + '/v1/chat/completions', { method: 'POST',
     headers: { 'content-type': 'application/json', ...(config.referenceKey ? { authorization: `Bearer ${config.referenceKey}` } : {}) },
     body: JSON.stringify(body), signal: AbortSignal.timeout(120_000) });
@@ -341,7 +344,7 @@ if (loadTable?.ok && process.env.KITANI_LOAD_TESTS !== 'off') {
   let replaying = false;
   const referee: Referee = async (model, body, exclude, observed, candidate, batch) => {
     const sample = (body.messages as {content: string}[])[0].content.match(/reference ([a-f0-9]+)/)?.[1];
-    if (reference) {
+    if (reference && model !== DS1214) {
       console.info(JSON.stringify({event: 'load_test_referee', model, sample, source: 'reference_url'}));
       // The shared reference has no verified like-for-like GPU configuration.
       const chunks = await reference(body).catch(() => null);
@@ -364,6 +367,7 @@ if (loadTable?.ok && process.env.KITANI_LOAD_TESTS !== 'off') {
     const classes = new Map<string,string|null>(rows.map((r: any) => [r.hotkey, classKey(r.gpus)]));
     const candidateClass = classes.get(candidate);
     const matching = free.filter(m => candidateClass && classes.get(m.hotkey) === candidateClass);
+    if (model === DS1214 && (!validClass(candidateClass) || !matching.length)) return null;
     const pool = matching.length ? matching : free;
     const pick = pool.find(m => hub.teeVerified(m.hotkey)) ?? pool[Math.floor(Math.random() * pool.length)]!;
     console.info(JSON.stringify({event: 'load_test_referee', model, sample,
