@@ -41,10 +41,14 @@ export async function readVestingHistory(sql: SQL, epoch: number, lookback: numb
   for (const r of await sql`SELECT epoch,payload FROM subnet_epochs WHERE epoch>=${start} AND epoch<${epoch}`)
     signed.set(Number(r.epoch), JSON.parse(String(r.payload)).stats ?? {});
   for (const r of await sql`SELECT c.epoch,c.hotkey FROM subnet_verifier_reviews r JOIN subnet_checks c ON c.id=r.check_id
-    WHERE r.restore_vesting AND c.kind='verifier' AND NOT c.ok AND c.detail IN ('disagreed_with_majority','known_answer_failed')
+    WHERE r.restore_vesting AND NOT c.ok AND (
+      (c.kind='verifier' AND c.detail IN ('disagreed_with_majority','known_answer_failed'))
+      OR (c.kind='hardware' AND c.detail='hardware:gpu_claimed_by_another_hotkey'
+        AND EXISTS (SELECT FROM subnet_checks pass WHERE pass.hotkey=c.hotkey AND pass.epoch=c.epoch
+          AND pass.kind='hardware' AND pass.ok AND pass.detail='hardware:pass' AND pass.created_at>c.created_at)))
       AND c.epoch>=${start} AND c.epoch<${epoch}
       AND NOT EXISTS (
-        SELECT 1 FROM subnet_checks bad WHERE bad.epoch=c.epoch AND bad.hotkey=c.hotkey AND NOT bad.ok
+        SELECT 1 FROM subnet_checks bad WHERE bad.epoch=c.epoch AND bad.hotkey=c.hotkey AND bad.id<>c.id AND NOT bad.ok
           AND bad.kind NOT IN ('liveness','admission') AND coalesce(bad.detail,'') NOT LIKE 'admission:%'
           AND NOT EXISTS (SELECT 1 FROM subnet_verifier_reviews other WHERE other.check_id=bad.id AND other.restore_vesting
             AND bad.kind='verifier' AND bad.detail IN ('disagreed_with_majority','known_answer_failed'))

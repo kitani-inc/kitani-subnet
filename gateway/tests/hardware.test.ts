@@ -593,3 +593,24 @@ test('foreign process diagnostics keep only bounded names and never enter GPU re
   expect(judge(report(NONCE, undefined, {zdr: Array.from({length: 20}, (_, i) =>
     ({code: 'foreign_gpu_process', tool: 'p' + i}))}), {zdr:true}).foreignProcesses).toHaveLength(8);
 });
+
+test('only active SSH can reclaim idle rentals after sustained evidence of a move', async()=>{
+  const store=new HardwareStore(sql);
+  await store.claim(A,[UUID1]);
+  await sql`UPDATE subnet_gpu_claims SET last_seen=now()-interval '2 days'`;
+  expect(await store.claim(B,[UUID1],true)).toEqual([UUID1]);
+  const evidence=async(hours:number,mode:string,ok:boolean,ids:string[])=>sql`
+    INSERT INTO subnet_hardware_results(hotkey,mode,ok,gpus,trigger,checked_at)
+    VALUES(${A},${mode},${ok},${JSON.stringify(ids.map(uuid=>({uuid})))}::text::jsonb,'random',now()-make_interval(hours=>${hours}))`;
+  await evidence(8,'active',true,[UUID2]);
+  await evidence(6,'shadow',true,[UUID2]);
+  await evidence(5,'active',false,[UUID2]);
+  await evidence(4,'active',true,[UUID2,UUID1]);
+  expect(await store.claim(B,[UUID1],true)).toEqual([UUID1]);
+  await evidence(3,'active',true,[UUID2]);
+  expect(await store.claim(B,[UUID1])).toEqual([UUID1]);
+  await store.claim(A,[UUID2]);
+  expect(await store.claim(B,[UUID1,UUID2],true)).toEqual([UUID2]);
+  expect(await store.claim(B,[UUID1],true)).toEqual([]);
+  expect(await store.claim(A,[UUID1],true)).toEqual([UUID1]);
+});

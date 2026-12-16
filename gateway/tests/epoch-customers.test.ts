@@ -53,3 +53,20 @@ test('explicit vesting review covers an isolated legacy mismatch only and preser
   expect(await blocked()).toBe(true);
   expect((await sql`SELECT payload FROM subnet_epochs WHERE epoch=${epoch}`)[0].payload).toBe(payload);
 });
+
+test('reviewed rental conflict restores only vesting after a same-epoch hardware pass',async()=>{
+  const {readVestingHistory}=await import('../src/roster-v2');
+  const epoch=420000;
+  const payload=JSON.stringify({stats:{miner:{uptime:1,gated:true}}});
+  await sql`INSERT INTO subnet_epochs(epoch,payload,signature) VALUES(${epoch},${payload},'x')`;
+  const [row]=await sql`INSERT INTO subnet_checks(epoch,hotkey,kind,ok,detail,created_at)
+    VALUES(${epoch},'miner','hardware',false,'hardware:gpu_claimed_by_another_hotkey',now()-interval '2 minutes') RETURNING id`;
+  const blocked=async()=> (await readVestingHistory(sql,epoch+1,1))[0]?.miner.gated;
+  await sql`INSERT INTO subnet_verifier_reviews(check_id,reason,restore_vesting) VALUES(${row.id},'reviewed stale rental',true)`;
+  expect(await blocked()).toBe(true);
+  await sql`INSERT INTO subnet_checks(epoch,hotkey,kind,ok,detail) VALUES(${epoch},'miner','hardware',true,'hardware:pass')`;
+  expect(await blocked()).toBe(false);
+  await sql`INSERT INTO subnet_checks(epoch,hotkey,kind,ok,detail) VALUES(${epoch},'miner','verify',false,'spread_mismatch')`;
+  expect(await blocked()).toBe(true);
+  expect((await sql`SELECT payload FROM subnet_epochs WHERE epoch=${epoch}`)[0].payload).toBe(payload);
+});
