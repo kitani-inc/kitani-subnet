@@ -67,8 +67,11 @@ On every check the gateway:
    - you must have at least as many GPUs as you declared.
 7. One GPU belongs to one hotkey, across the whole subnet, whatever the coldkey. The first hotkey to
    pass with a GPU UUID claims it. Any other hotkey that shows the same UUID fails with
-   `gpu_claimed_by_another_hotkey`. A claim lapses after 7 days without a check from its hotkey, so
-   hardware can be sold or moved.
+   `gpu_claimed_by_another_hotkey`. A claim expires after seven days without renewal. A new passing active SSH
+   check can reclaim a rental earlier if the claim has been idle for at least 24 hours and the old
+   holder passed two active checks at least an hour apart on other GPUs since the last renewal.
+   A reviewed isolated rental conflict can be excluded from vesting history after a later hardware
+   pass in the same epoch. Signed results and past payouts stay unchanged.
 
 The gateway checks again at random times (mean 6 hours, at least 1.5 hours apart). It also checks at
 once when your registration (address, port, login, GPUs) or your advertised capacity (models,

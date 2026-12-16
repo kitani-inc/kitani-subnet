@@ -306,11 +306,22 @@ export class HardwareStore {
   }
 
   /** Claim GPU UUIDs for a hotkey. Returns the UUIDs another hotkey already holds (nothing is claimed then). */
-  async claim(hotkey: string, uuids: string[]): Promise<string[]> {
+  async claim(hotkey: string, uuids: string[], activeSsh = false): Promise<string[]> {
     return this.sql.begin(async tx => {
       await tx`SELECT pg_advisory_xact_lock(132053, 0)`;
-      const held = (await tx`SELECT uuid FROM subnet_gpu_claims WHERE hotkey<>${hotkey}
+      const held = (await tx`SELECT uuid FROM subnet_gpu_claims old WHERE hotkey<>${hotkey}
         AND last_seen > now() - make_interval(days => ${CLAIM_IDLE_DAYS})
+        -- A released rental may change hands before the seven-day timeout.
+        -- Only a fresh active SSH proof can take over an idle claim. Require
+        -- two later passes on other hardware, separated by at least an hour.
+        AND NOT (${activeSsh}::boolean AND old.last_seen <= now()-interval '24 hours'
+          AND (SELECT max(r.checked_at)-min(r.checked_at) >= interval '1 hour'
+               FROM subnet_hardware_results r
+               WHERE r.hotkey=old.hotkey AND r.mode='active' AND r.ok
+                 AND r.checked_at>old.last_seen AND r.checked_at<=now()
+                 AND jsonb_array_length(r.gpus)>0
+                 AND NOT EXISTS (SELECT FROM jsonb_array_elements(r.gpus) g
+                   WHERE g->>'uuid' IS NULL OR g->>'uuid'=old.uuid)) IS TRUE)
         AND uuid IN (SELECT jsonb_array_elements_text(${JSON.stringify(uuids)}::text::jsonb))`).map((r: any) => String(r.uuid));
       if (held.length) return held;
       await tx`INSERT INTO subnet_gpu_claims(uuid,hotkey)
@@ -504,7 +515,7 @@ export class HardwareVerifier {
     if (verdict.ok || !verdict.failures.some(f => f.startsWith('ssh_') || f === 'host_not_public')) {
       const uuids = verdict.gpus.map(g => g.uuid);
       if (verdict.ok && uuids.length) {
-        const held = await this.o.store.claim(m.hotkey, uuids);
+        const held = await this.o.store.claim(m.hotkey, uuids, this.o.mode === 'active');
         if (held.length) verdict = { ...verdict, ok: false, failures: [...verdict.failures, 'gpu_claimed_by_another_hotkey'] };
       }
     }
