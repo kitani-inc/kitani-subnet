@@ -33,6 +33,7 @@ export interface Events {
   check(hotkey: string, kind: CheckKind, ok: boolean, model?: string, detail?: string): void | Promise<void>;
 }
 export interface HubOptions {
+  launchOpen?: (model:string)=>boolean;
   deepSeekReady?: (hotkey:string)=>boolean;
   attestor: Attestor | null;              // null only when TEE is off (development)
   fingerprints: Map<string, Fingerprint>;
@@ -43,7 +44,7 @@ export interface HubOptions {
   openDevicePilot?: OpenDevicePilot;
   gpuWorkPilot?: Pick<GpuWorkPilot, 'model' | 'start' | 'interrupt' | 'receive'>;
   attestationTtlMs: number;
-  /** Accept miners without a TEE ('open' tier). Their traffic is only sent to customers who opt in. */
+  /** Accept miners without a TEE ('open' tier). Private-only requests remain excluded. */
   openTier?: boolean;
   qualificationPick?: (model:string,healthy:[string,number][],zdr:boolean)=>string|undefined;
   paidRoster?: () => {members: readonly RoutedMember[]} | undefined;
@@ -85,7 +86,7 @@ export const MAX_FRAME = 256 * 1024;
 /** Per stream: unread bytes (a slow customer), total bytes, and an absolute deadline. */
 const MAX_QUEUED = 4 * 1024 * 1024, MAX_STREAM_BYTES = 32 * 1024 * 1024, STREAM_DEADLINE_MS = 30 * 60_000;
 interface Session {
-  socket: Socket; nonce: string; state: 'challenged' | 'attesting' | 'verifying' | 'serving' | 'closed';
+  socket: Socket; nonce: string; state: 'challenged' | 'attesting' | 'verifying' | 'launch' | 'serving' | 'closed';
   ip: string; tier: Tier; owner?: string;
   draining?: boolean; ordinaryStarts?: number;
   essayAudit?: { controller: AbortController; pauseRouting: boolean };
@@ -98,7 +99,8 @@ interface Session {
 
 /**
  * Miner sessions. A miner dials in, answers a challenge with an sr25519-signed hello, proves
- * its TEE, then passes a token-spread test for each model before it gets any customer traffic.
+ * its TEE and passes a token-spread test for normal traffic. Provisional open sessions
+ * remain separate and can only serve eligible launch traffic.
  */
 /** The model server's HTTP status when a miner rejected a request as malformed (400, 413 or 422), else undefined. */
 export function clientRejection(error: unknown): string | undefined {
@@ -151,7 +153,7 @@ export class Hub {
       case 'attestation': return this.attestation(s, f as AttestationFrame);
       case 'chunk': case 'done': case 'error': return this.streamFrame(s, f, raw.length);
       case 'drain':
-        if (s.state === 'serving') {
+        if (s.state === 'serving' || s.state === 'launch') {
           for (const watch of s.observers ?? []) watch.stop('miner_draining');
           s.essayAudit?.controller.abort('miner_draining');
           s.spotReplay?.abort('miner_draining');
@@ -189,14 +191,28 @@ export class Hub {
     if (isBlockedMiner(hello.hotkey, s.owner)) return this.deny(s.socket, 'miner_blocked');
     s.tier = hello.tier ?? 'private';
     if (s.tier === 'open' && !this.o.openTier) return this.deny(s.socket, 'open_tier_disabled');
+    // A provisional session never acquires verified slots or joins standard routing.
+    const only = hello.models.length === 1 ? hello.models[0] : undefined;
+    const launch = only && s.tier === 'open' && this.o.launchOpen?.(only.id) &&
+      (!this.o.fingerprints.has(only.id) || (only.id === DS1214 && !dsOperators.has(hello.hotkey)));
     for (const offer of hello.models) if (offer.id === DS1214 &&
-        (!dsOperators.has(hello.hotkey) || !offer.max_model_len || offer.max_model_len > 131072 ||
+        ((!launch && !dsOperators.has(hello.hotkey)) || !offer.max_model_len || offer.max_model_len > 131072 ||
          (hello.gpu_work_devices !== undefined && !validSize(hello.gpu_work_devices)))) return this.deny(s.socket, 'deepseek1214_requires_verified_4_or_8_gpu_pilot');
     s.hello = hello;
     for (const m of hello.models) s.models.set(m.id, { max: m.max_concurrency, active: 0, verified: false });
     const previous = this.byHotkey.get(hello.hotkey);
+    if (launch && previous && previous.state !== 'launch') {
+      s.hello = undefined;
+      return this.deny(s.socket,'verified_session_active');
+    }
     if (previous && previous !== s) this.deny(previous.socket, 'replaced');
     this.byHotkey.set(hello.hotkey, s);
+    if (launch && only) {
+      s.state = 'launch';
+      s.socket.send(JSON.stringify({type:'admit', models:[only.id], provisional:true,
+        results:{[only.id]:{pass:false,reason:'launch_unverified'}}}));
+      return;
+    }
     if (this.o.attestor && s.tier === 'private') { s.state = 'attesting'; s.socket.send(JSON.stringify({ type: 'attest', nonce: s.nonce })); }
     else await this.verifyModels(s);
   }
@@ -824,9 +840,29 @@ export class Hub {
   /** A request-shaped rejection that no other miner confirmed: count it as an ordinary dispatch failure. */
   dispatchFault(hotkey: string, model: string) { this.routeHealth.record(hotkey + '|' + model, false, true); }
 
+  // Only used after verified capacity. An empty approval set denies every ZDR fallback.
+  launchEnabled(model:string) { return this.o.launchOpen?.(model) === true; }
+
+  pickLaunch(model:string, tokens:number, skip?:ReadonlySet<string>, allowed?:ReadonlySet<string>) {
+    if (!this.o.launchOpen?.(model)) return null;
+    const candidates: string[] = [];
+    for (const [key,s] of this.byHotkey) {
+      const slot=s.models.get(model);
+      if (s.state!=='launch' || s.draining || !slot || slot.active>=Math.min(2,slot.max) ||
+          (allowed && !allowed.has(key)) || skip?.has(key) || isBlockedMiner(key,s.owner) || this.contextLimit(key,model)<tokens) continue;
+      candidates.push(key);
+    }
+    return candidates[Math.floor(Math.random()*candidates.length)] ?? null;
+  }
+
+  isLaunch(key:string) { return this.byHotkey.get(key)?.state === 'launch'; }
+
   /** Customer traffic: stream chunks from a specific miner. Throws if it fails before the first chunk. */
-  serve(hotkey: string, body: Frame, signal?: AbortSignal, timing?: DispatchTiming, priority?: DispatchPriority) {
+  serve(hotkey: string, body: Frame, signal?: AbortSignal, timing?: DispatchTiming, priority?: DispatchPriority, allowLaunch=false) {
     const s = this.byHotkey.get(hotkey);
+    if (s?.state==='launch' && priority==='paid' && allowLaunch && this.o.launchOpen?.(body.model) &&
+        !isBlockedMiner(hotkey,s.owner) && s.models.has(body.model) && s.models.get(body.model)!.active<2)
+      return this.run(s,body,signal,timing,false,priority);
     if (!s || s.state !== 'serving' || !s.models.get(body.model)?.verified) throw new Error('miner_unavailable');
     return this.run(s, body, signal, timing, false, priority);
   }
@@ -959,7 +995,7 @@ export class Hub {
   }
 
   private reportDrain(s: Session) {
-    if (!s.draining || s.state !== 'serving') return;
+    if (!s.draining || (s.state !== 'serving' && s.state !== 'launch')) return;
     const active = [...s.models.values()].reduce((n, slot) => n + slot.active, 0);
     s.socket.send(JSON.stringify({type: 'draining', active}));
   }
