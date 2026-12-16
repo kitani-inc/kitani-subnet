@@ -1,3 +1,4 @@
+import { DS1214, DS_SPEC } from './deepseek1214';
 /**
  * Gateway-run load tests for SN132 v2 capacity (docs/PAID-CAPACITY.md, "Proven concurrency").
  *
@@ -30,7 +31,7 @@ export const CLASS_UNITS: Readonly<Record<string, number>> = {
 /** Minimum decode tokens/s of the 10th-percentile stream at a level. Override with KITANI_LOAD_TEST_FLOORS=model:tps,... */
 export const DECODE_FLOORS: Readonly<Record<string, number>> = {
   'qwen/qwen4-35b-a3b': 20, 'qwen/qwen4-35b-a3b-uncensored': 20, 'qwen/qwen4-35b-a3b-abliterated': 20,
-  'qwen/qwen3.8-27b-uncensored': 12, 'z-ai/glm-5.3-flash-uncensored': 12,
+  [DS1214]: 12, 'qwen/qwen3.8-27b-uncensored': 12, 'z-ai/glm-5.3-flash-uncensored': 12,
 };
 export const LOAD = {
   /** Each stream asks for this many tokens; at least `minTokens` must arrive. */
@@ -51,7 +52,7 @@ export const LOAD = {
 } as const;
 
 const unitStep = (x: number) => Math.floor(x * 8 + 1e-9) / 8;
-const specOf = (model: string) => MODEL_SPECS.find(s => s.model === model);
+const specOf = (model: string) => model === DS1214 ? DS_SPEC : MODEL_SPECS.find(s => s.model === model);
 
 export function parseTable(value: string | undefined, base: Readonly<Record<string, number>>, label: string) {
   const out: Record<string, number> = {...base};
@@ -222,7 +223,7 @@ const TOPICS = ['a lighthouse keeper', 'a deep-sea survey', 'a mountain rail lin
 function syntheticBody(model: string, tokenBudget: number = LOAD.maxTokens, staggered = false) {
   const tag = randomBytes(6).toString('hex');
   let content: string;
-  if (model.startsWith('qwen/')) {
+  if (model === DS1214 || model.startsWith('qwen/')) {
     const start = randomInt(10, 200);
     const deltas = Array.from({length: 16}, () => randomInt(-12, 15));
     content = `An inventory ledger (reference ${tag}) opens with ${start} items. The signed changes in order are ${deltas.join(', ')}. Return a JSON array of the sixteen balances, one integer after each change, in chronological order. Then explain how you checked the final balance. Begin directly with the array.`;

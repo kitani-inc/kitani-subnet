@@ -1,3 +1,4 @@
+import { DS1214 } from './deepseek1214';
 import { readdirSync, readFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -197,6 +198,15 @@ export function minerRequest(body: Record<string, unknown>, maxTokens: number, t
   if ('reasoning_effort' in kept) {
     const effort = minerEffort(kept.reasoning_effort, body.model);
     if (effort === undefined) delete kept.reasoning_effort; else kept.reasoning_effort = effort;
+  }
+  if (body.model === DS1214) {
+    const opts = body.chat_template_kwargs as Record<string,unknown> | undefined;
+    const reasoning = body.reasoning as Record<string,unknown> | undefined;
+    const raw = kept.reasoning_effort ?? minerEffort(reasoning?.effort ?? reasoning?.enabled ??
+      opts?.reasoning_effort ?? opts?.thinking ?? opts?.enable_thinking);
+    const effort = raw === 'max' || raw === 'xhigh' ? 'max' : raw === 'high' ? 'high' : raw && raw !== 'none' ? 'low' : 'none';
+    kept.chat_template_kwargs = {thinking: effort !== 'none', reasoning_effort: effort};
+    delete kept.reasoning_effort;
   }
   return { ...kept, stream: true, max_tokens: maxTokens, stream_options: { include_usage: true }, logprobs: true, top_logprobs: topLogprobs };
 }
