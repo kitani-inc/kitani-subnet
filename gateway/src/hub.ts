@@ -1,3 +1,4 @@
+import { DS1214, dsOperators } from './deepseek1214';
 import { rosterPreference, type RoutedMember } from './paid-roster';
 import { isBlockedMiner } from './miner-bans';
 import { PassivePair, type StreamTap } from './passive-pair';
@@ -32,6 +33,7 @@ export interface Events {
   check(hotkey: string, kind: CheckKind, ok: boolean, model?: string, detail?: string): void | Promise<void>;
 }
 export interface HubOptions {
+  deepSeekReady?: (hotkey:string)=>boolean;
   attestor: Attestor | null;              // null only when TEE is off (development)
   fingerprints: Map<string, Fingerprint>;
   isRegistered: (hotkey: string) => boolean | {owner: string} | Promise<boolean | {owner: string}>;
@@ -187,6 +189,9 @@ export class Hub {
     if (isBlockedMiner(hello.hotkey, s.owner)) return this.deny(s.socket, 'miner_blocked');
     s.tier = hello.tier ?? 'private';
     if (s.tier === 'open' && !this.o.openTier) return this.deny(s.socket, 'open_tier_disabled');
+    for (const offer of hello.models) if (offer.id === DS1214 &&
+        (!dsOperators.has(hello.hotkey) || !offer.max_model_len || offer.max_model_len > 131072 ||
+         (hello.gpu_work_devices !== undefined && hello.gpu_work_devices !== 8))) return this.deny(s.socket, 'deepseek1214_requires_verified_8gpu_pilot');
     s.hello = hello;
     for (const m of hello.models) s.models.set(m.id, { max: m.max_concurrency, active: 0, verified: false });
     const previous = this.byHotkey.get(hello.hotkey);
@@ -214,7 +219,7 @@ export class Hub {
       const fp = this.o.fingerprints.get(model);
       if (!fp) { results[model] = { pass: false, reason: 'unknown_model' }; logScore('admission', s.hello!.hotkey, model, results[model]); continue; }
       let score = await this.verify(s, fp);
-      if (!score.pass && score.observed) score = awaitingFirstHost(fp) ? await this.adoptFirstHost(s, model, fp, score) : await this.seed(s, model, fp, score);
+      if (model !== DS1214 && !score.pass && score.observed) score = awaitingFirstHost(fp) ? await this.adoptFirstHost(s, model, fp, score) : await this.seed(s, model, fp, score);
       delete score.observed; delete (score as { reasoned?: boolean }).reasoned;
       results[model] = score;
       slot.verified = score.pass;
@@ -466,6 +471,7 @@ export class Hub {
     for (const s of this.byHotkey.values()) {
       const m = s.models.get(model);
       if (s.state !== 'serving' || s.draining || !m?.verified || m.holding || !tiers.has(s.tier) || exclude?.has(s.hello!.hotkey) || (allowed && !allowed.has(s.hello!.hotkey))) continue;
+      if (model === DS1214 && !this.o.deepSeekReady?.(s.hello!.hotkey)) continue;
       if (isBlockedMiner(s.hello!.hotkey, s.owner) || this.contextLimit(s.hello!.hotkey, model) < contextTokens) continue;
       if (priority && priority !== 'paid') {
         const tested = priority.free(s.hello!.hotkey, model);
@@ -713,7 +719,7 @@ export class Hub {
   miners() {
     return [...this.byHotkey.values()].filter(s => s.state === 'serving').map(s => ({
       hotkey: s.hello!.hotkey, version: /^\d{1,4}\.\d{1,4}\.\d{1,4}$/.test(s.hello!.version) ? s.hello!.version : null, draining: !!s.draining, tier: s.tier, since: s.servingSince ?? null,
-      models: [...s.models].filter(([, m]) => m.verified).map(([id]) => id).sort(),
+      models: [...s.models].filter(([id, m]) => m.verified && (id !== DS1214 || this.o.deepSeekReady?.(s.hello!.hotkey))).map(([id]) => id).sort(),
       gpu: s.hello!.gpu_class ? gpuType(s.hello!.gpu_class) : null,
       dispatch_qualification: Object.fromEntries([...s.models].filter(([, m]) => m.verified).map(([id]) => {
         const {attempts, failed, failure_rate, deprioritized} = this.routeHealth.qualification(s.hello!.hotkey+'|'+id);
@@ -849,12 +855,13 @@ export class Hub {
   loadTestView() {
     return [...this.byHotkey.values()].filter(s => s.state === 'serving' && !s.draining && s.hello).map(s => ({
       hotkey: s.hello!.hotkey, ip: s.ip, owner: s.owner, busy: !!s.essayAudit,
-      models: [...s.models].map(([id, m]) => ({id, max: m.max, active: m.active, holding: !!m.holding, verified: m.verified}))}));
+      models: [...s.models].map(([id, m]) => ({id, max: m.max, active: m.active, holding: !!m.holding, verified: m.verified && (id !== DS1214 || !!this.o.deepSeekReady?.(s.hello!.hotkey))}))}));
   }
 
   private async *run(s: Session, body: Frame, signal?: AbortSignal, timing?: DispatchTiming, capacityProbe: boolean | 'load' = false, priority?: DispatchPriority, onSend?: (at:number)=>void): AsyncGenerator<unknown> {
     if (signal?.aborted) throw new Error('cancelled');
     if (s.draining) throw new Error('miner_draining');
+    if (body.model === DS1214 && s.state === 'serving' && !this.o.deepSeekReady?.(s.hello!.hotkey)) throw new Error('deepseek1214_hardware_unverified');
     const slot = s.models.get(body.model);
     if (!slot) throw new Error('model_not_offered');
     const free = priority && priority !== 'paid' ? priority.free : undefined;
