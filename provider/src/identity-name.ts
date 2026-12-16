@@ -16,6 +16,17 @@ function canonicalName(value: unknown): string | null {
 }
 export function namesOnApprovedDocument(info: Record<string,unknown>): string[] {
   const names = new Set<string>();
+  // Some Vietnamese licenses have a single full-name field. Require both
+  // approved OCR forms to agree before using this layout for a correction.
+  if (info.country==='VNM' && info.idDocType==='DRIVERS' &&
+      ['lastName','lastNameEn','middleName','middleNameEn'].every(k=>info[k]==null || info[k]==='') &&
+      typeof info.firstName==='string' && typeof info.firstNameEn==='string') {
+    const native=canonicalName(info.firstName);
+    if (native && native.split(' ').length>=3 && native===canonicalName(info.firstNameEn)) {
+      names.add(info.firstName);
+      names.add(info.firstNameEn);
+    }
+  }
   const nativeHasMiddle = typeof info.middleName === 'string' && !!info.middleName.trim();
   for (const suffix of ['', 'En']) {
     const first=info['firstName'+suffix], middle=info['middleName'+suffix], last=info['lastName'+suffix];
