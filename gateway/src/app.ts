@@ -174,7 +174,7 @@ export async function chat(deps: AppDeps, request: Request, zdr=false, free=fals
     throw new ApiError(403, 'This model requires paid traffic.');
   const priority = free ? {free:deps.freeEligible ?? (() => undefined)} : 'paid';
   const tiers = tiersFor(request, zdr?'open':deps.defaultTier);
-  const allowLaunch = !free && !zdr && tiers.has('open') && request.headers.get('x-kitani-allow-unverified')==='true' &&
+  const allowLaunch = !free && tiers.has('open') && deps.hub.launchEnabled(body.model) &&
     !!deps.tokenizers?.has(body.model);
   // Prefer the miner with the lowest measured time to first token.
   const fastest = request.headers.get('x-kitani-routing')?.trim().toLowerCase() === 'ttft';
@@ -209,10 +209,15 @@ export async function chat(deps: AppDeps, request: Request, zdr=false, free=fals
     const linked = deps.hub.linkedHotkeys(avoid);
     if (linked.size && !exclude) deps.metrics?.inc('kitani_subnet_self_linked_skips_total');
     const skip = linked.size ? new Set([...linked, ...(exclude ?? [])]) : exclude;
+    const verified = deps.hub.pick(body.model,tiers,skip,allowed,affinityKey(body, customer),fastest,window && !exclude ? hot=>count(hot,'eligible') : undefined, priority, contextTokens);
+    if (verified) return verified;
+    if (allowLaunch && (!zdr || allowed?.size)) {
+      const launch = deps.hub.pickLaunch(body.model,contextTokens,skip,allowed);
+      if (launch) return launch;
+    }
     if (deps.hub.contextFits?.(body.model, contextTokens, tiers, allowed, linked) === false)
       throw new ApiError(400, 'Prompt exceeds max context for this model.', 'context_length_exceeded');
-    const verified = deps.hub.pick(body.model,tiers,skip,allowed,affinityKey(body, customer),fastest,window && !exclude ? hot=>count(hot,'eligible') : undefined, priority, contextTokens);
-    return verified ?? (allowLaunch ? deps.hub.pickLaunch(body.model,contextTokens,skip) : null);
+    return null;
   };
   if (!allowLaunch && !deps.hub.models(tiers).includes(body.model)) throw unavailable(`No subnet miner serves ${body.model}.`);
   if (Number(body.n ?? 1) !== 1) throw new ApiError(422, 'n must be 1.');

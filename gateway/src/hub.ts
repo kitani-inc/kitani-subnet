@@ -44,7 +44,7 @@ export interface HubOptions {
   openDevicePilot?: OpenDevicePilot;
   gpuWorkPilot?: Pick<GpuWorkPilot, 'model' | 'start' | 'interrupt' | 'receive'>;
   attestationTtlMs: number;
-  /** Accept miners without a TEE ('open' tier). Their traffic is only sent to customers who opt in. */
+  /** Accept miners without a TEE ('open' tier). Private-only requests remain excluded. */
   openTier?: boolean;
   qualificationPick?: (model:string,healthy:[string,number][],zdr:boolean)=>string|undefined;
   paidRoster?: () => {members: readonly RoutedMember[]} | undefined;
@@ -100,7 +100,7 @@ interface Session {
 /**
  * Miner sessions. A miner dials in, answers a challenge with an sr25519-signed hello, proves
  * its TEE and passes a token-spread test for normal traffic. Provisional open sessions
- * remain separate and can only serve explicitly opted-in launch traffic.
+ * remain separate and can only serve eligible launch traffic.
  */
 /** The model server's HTTP status when a miner rejected a request as malformed (400, 413 or 422), else undefined. */
 export function clientRejection(error: unknown): string | undefined {
@@ -840,14 +840,16 @@ export class Hub {
   /** A request-shaped rejection that no other miner confirmed: count it as an ordinary dispatch failure. */
   dispatchFault(hotkey: string, model: string) { this.routeHealth.record(hotkey + '|' + model, false, true); }
 
-  // Only used by the authenticated open-tier opt-in path, after verified capacity.
-  pickLaunch(model:string, tokens:number, skip?:ReadonlySet<string>) {
+  // Only used after verified capacity. An empty approval set denies every ZDR fallback.
+  launchEnabled(model:string) { return this.o.launchOpen?.(model) === true; }
+
+  pickLaunch(model:string, tokens:number, skip?:ReadonlySet<string>, allowed?:ReadonlySet<string>) {
     if (!this.o.launchOpen?.(model)) return null;
     const candidates: string[] = [];
     for (const [key,s] of this.byHotkey) {
       const slot=s.models.get(model);
       if (s.state!=='launch' || s.draining || !slot || slot.active>=Math.min(2,slot.max) ||
-          skip?.has(key) || isBlockedMiner(key,s.owner) || this.contextLimit(key,model)<tokens) continue;
+          (allowed && !allowed.has(key)) || skip?.has(key) || isBlockedMiner(key,s.owner) || this.contextLimit(key,model)<tokens) continue;
       candidates.push(key);
     }
     return candidates[Math.floor(Math.random()*candidates.length)] ?? null;

@@ -1221,7 +1221,7 @@ test('a context rejection does not increase the dispatch fault rate', async () =
   expect(hub.supportState(m.hotkey)?.models[0].recent_dispatch).toMatchObject({attempts:0, errors:0});
 });
 
-test('launch before fingerprint is opt-in only, never verified or rewarded, and ends on the same socket',async()=>{
+test('paid launch is automatic, never verified or rewarded, and ends on the same socket',async()=>{
   const model='new/launch',old=deps.tokenizers;
   let active=true;
   hub['o'].launchOpen=id=>id===model && active;
@@ -1234,8 +1234,11 @@ test('launch before fingerprint is opt-in only, never verified or rewarded, and 
     expect(hub.pickLaunch(model,5,new Set([m.hotkey]))).toBeNull();
     const request=(path='',tier='open')=>fetch(base+'/internal/v1/'+path+'chat/completions',{method:'POST',
       headers:{authorization:'Bearer '+INTERNAL,'content-type':'application/json','x-kitani-job-id':'launch-job',
-        'x-kitani-allow-unverified':'true','x-kitani-tier':tier},body:JSON.stringify({...msg,model})});
-    expect((await chat({...msg,model},INTERNAL,'open')).status).toBe(429);
+        'x-kitani-tier':tier},body:JSON.stringify({...msg,model})});
+    deps.defaultTier='open';
+    const automatic=await chat({...msg,model});
+    expect(automatic.status).toBe(200);
+    await automatic.text();
     expect((await request('zdr/')).status).toBe(429);
     expect((await request('free/')).status).toBe(403);
     expect((await request('','private')).status).toBe(429);
@@ -1263,5 +1266,40 @@ test('launch windows close by age or two proven miners with 100 completed paid j
     await sql`INSERT INTO jobs(id,status,charged_cost_usd) SELECT ${key}::text||i,'completed',0.001 FROM generate_series(1,100) i`;
     await sql`INSERT INTO subnet_served(job_id,hotkey,model,epoch,usd) SELECT ${key}::text||i,${key},${MODEL},1,0 FROM generate_series(1,100) i`;
     expect(await launchUntil(sql,MODEL,start)).toBe(key==='first'?start+604800000:0);
+  }
+});
+
+test('launch ZDR requires current approval, excludes unapproved peers and fails closed on retry',async()=>{
+  const model='new/zdr', old=deps.tokenizers, registration=hub['o'].isRegistered;
+  hub['o'].launchOpen=id=>id===model;
+  hub['o'].isRegistered=()=>({owner});
+  deps.tokenizers=new Map([[model,{count:(s:string)=>s.length}]]);
+  const send=()=>fetch(base+'/internal/v1/zdr/chat/completions',{method:'POST',
+    headers:{authorization:'Bearer '+INTERNAL,'content-type':'application/json','x-kitani-job-id':'launch-zdr-'+ ++jobSeq},
+    body:JSON.stringify({...msg,model})});
+  try {
+    const {m}=await join_({...honest,tier:'open'},[model]);
+    const other=(await join_({...honest,tier:'open'},[model])).m;
+    const owners={ [m.hotkey]:owner,[other.hotkey]:owner };
+    deps.zdrPolicy=new DatabaseZdrPolicy(sql,async()=>({owners,block:100,synced_at:Date.now()/1000+0.2}));
+    expect((await send()).status).toBe(429);
+    await enableZdr(sql,m.hotkey,owner);
+    const res=await send();
+    expect(res.status).toBe(200);
+    expect(res.headers.get('x-kitani-zdr')).toBe('true');
+    expect(res.headers.get('x-kitani-verification')).toBe('unverified');
+    await res.text();
+    owners[m.hotkey]=nextOwner;
+    expect((await send()).status).toBe(429);
+    deps.zdrPolicy={approvedHotkeys:async()=>{throw Error('unavailable')}};
+    expect((await send()).status).toBe(429);
+    const bad=(await join_({...honest,tier:'open',emptyOnTraffic:true},[model])).m;
+    let reads=0;
+    deps.zdrPolicy={approvedHotkeys:async()=>new Set(++reads===1?[bad.hotkey]:[])};
+    expect((await send()).status).toBe(429);
+    expect(reads).toBe(2);
+    expect(other.events.some(e=>e.type==='serve')).toBe(false);
+  } finally {
+    delete hub['o'].launchOpen;hub['o'].isRegistered=registration;deps.tokenizers=old;deps.zdrPolicy=undefined;
   }
 });
