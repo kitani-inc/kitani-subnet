@@ -19,3 +19,12 @@ test('native unspaced family-first and complete document transliterations work',
   for (const signer_name of ['王小明','小明 王','Wang Xiaoming']) expect(signerMismatch({...business,signer_name},doc)).toBeNull();
   expect(signerMismatch({...business,signer_name:'Wang Xiaoming'},{...doc,middleName:'明'})).toBe('identity_name_mismatch');
 });
+
+test('incomplete or conflicting OCR fields remain on hold',()=>{
+  const doc={country:'VNM',idDocType:'DRIVERS',firstName:'TRẦN MINH AN',firstNameEn:'TRAN MINH AN'};
+  const party={entity:'individual',legal_name:'Tran An',signer_name:'Tran Minh An'};
+  expect(signerMismatch(party,doc)).toBe('identity_name_mismatch');
+  for(const patch of [{country:'USA'},{idDocType:'PASSPORT'},{firstNameEn:undefined},{firstNameEn:'Tran Minh Anh'},
+    {firstName:'Tran An',firstNameEn:'Tran An'},{middleName:'Minh'}])
+    expect(signerMismatch(party,{...doc,...patch})).toBe('identity_name_unavailable');
+});

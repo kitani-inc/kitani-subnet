@@ -312,3 +312,16 @@ test('owner status directs actionable reviews to support and preserves other nex
     expect((await f.service.status(f.coldkey)).support_review_required).toBe(expected);
   }
 });
+
+test('single-field Vietnamese license requires a complete corrected agreement and still requires activation',async()=>{
+  const f=await fixture();
+  const doc:any=f.applicant.info.idDocs[0];
+  delete doc.lastName;
+  Object.assign(doc,{country:'VNM',idDocType:'DRIVERS',firstName:'TRẦN MINH AN',firstNameEn:'TRAN MINH AN'});
+  const first=await signed(f.coldkey,'Tran An');
+  await f.service.webhook(eventRequest(f.event));
+  expect(await f.service.status(f.coldkey)).toMatchObject({reason:'identity_name_mismatch',action:'correct_agreement'});
+  await sql`UPDATE provider_applications SET status='withdrawn' WHERE id=${first}`;
+  await signed(f.coldkey,'Tran Minh An');
+  expect((await f.service.recheck(f.coldkey)).action).toBe('activate');
+});
