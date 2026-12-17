@@ -211,9 +211,10 @@ function activePlan() {
 }
 let previousServing: ServingWindow | undefined;
 let servingInProgress=false;
+const deepSeek = startDeepSeekChecks(sql,()=>hub.deepSeekCandidates(),()=>hub.reconcileDeepSeek());
 const hub: Hub = new Hub({
   launchOpen: startLaunchWindows(sql,launches.filter(m=>tokenizers.has(m))),
-  deepSeekReady: startDeepSeekChecks(sql),
+  deepSeekReady: deepSeek.ready,
   fairRouting:activePlan,
   qualificationPick:(model,free,zdr)=>rostersV2 && epochs.current() >= rostersV2.from ? rostersV2.trial(model,free,zdr) : paidRosters?.trial(model,free),
   paidRoster:()=>rostersV2?.active() ?? paidRosters?.active(),
@@ -280,7 +281,7 @@ const minerUids = registryDisabled ? undefined : async () => {
 };
 // SSH hardware verification (docs/HARDWARE.md). Off unless KITANI_HARDWARE_MODE is shadow or active.
 const hwConfig = hardwareConfig(process.env);
-let hardware: { config: NonNullable<typeof hwConfig>; store: HardwareStore; checker: Awaited<ReturnType<typeof loadChecker>> } | undefined;
+let hardware: { onRegistered: (key:string)=>void; config: NonNullable<typeof hwConfig>; store: HardwareStore; checker: Awaited<ReturnType<typeof loadChecker>> } | undefined;
 let hardwareTick: (() => Promise<void>) | undefined;
 if (hwConfig) {
   try { await sql.unsafe(await Bun.file(join(import.meta.dir, '../schema/106-hardware.sql')).text()); }
@@ -289,7 +290,12 @@ if (hwConfig) {
     await sql`SELECT 1 FROM subnet_hardware_hosts, subnet_gpu_claims, subnet_hardware_results LIMIT 0`;
   }
   if (!(await Bun.file(hwConfig.keyFile).exists())) throw new Error('KITANI_HARDWARE_SSH_KEY_FILE not found: the operator installs the checker key');
-  hardware = { config: hwConfig, store: new HardwareStore(sql), checker: await loadChecker() };
+  const invalidateDeepSeek = (key:string) => {
+    if (!hub.deepSeekCandidates().includes(key)) return;
+    deepSeek.invalidate(key);
+    hub.reconcileDeepSeek();
+  };
+  hardware = { onRegistered: invalidateDeepSeek, config: hwConfig, store: new HardwareStore(sql), checker: await loadChecker() };
   if (hwConfig.requiredFrom !== undefined) epochs.hardwareRequired = { from: hwConfig.requiredFrom, passed: (a, b) => hardware!.store.passed(a, b) };
   const runner = new SshRunner(hwConfig.keyFile, hwConfig.stateDir);
   let zdrMiners: ReadonlySet<string> = new Set();
@@ -300,7 +306,10 @@ if (hwConfig) {
     hooks: {
       miners: () => hub.hardwareView().map(m => ({ ...m, zdr: zdrMiners.has(m.hotkey) })),
       hold: (hotkey, waitMs) => hub.holdForCheck(hotkey, waitMs),
-      record: (hotkey, ok, detail) => epochs.recordCheck(hotkey, 'hardware', ok, undefined, detail),
+      record: (hotkey, ok, detail) => {
+        if (!ok) invalidateDeepSeek(hotkey);
+        return epochs.recordCheck(hotkey, 'hardware', ok, undefined, detail);
+      },
     },
   });
   hardwareTick = async () => {

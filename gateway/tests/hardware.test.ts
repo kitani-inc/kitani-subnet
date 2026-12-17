@@ -630,3 +630,41 @@ for (const count of [4,8]) test('1214 accepts fresh claimed '+count+'x only and 
   await store.record(A,'active',{...verdict,ok:false},'changed');
   expect(await check()).toBe(false);
 });
+
+test('1214 provisional candidate receives an active SSH tick, then launch-only access with no verified slots',async()=>{
+  const {Hub}=await import('../src/hub');
+  const {DS1214,verifiedOperators}=await import('../src/deepseek1214');
+  const cards=Array.from({length:4},(_,i)=>gpu(UUID1.slice(0,-1)+i,'0000:0'+(i+1)+':00.0',
+    {name:'NVIDIA RTX PRO 6000 Blackwell',total:95.5*GiB}));
+  let count=0;
+  const hub=new Hub({deepSeekReady:(_:string,n:number)=>n===count,launchOpen:()=>true,fingerprints:new Map()} as any);
+  (hub as any).byHotkey.set(A,{hello:{hotkey:A,gpu_work_devices:4,models:[{id:DS1214,max_model_len:131072}]},
+    state:'launch',tier:'open',models:new Map([[DS1214,{verified:false,max:4,active:0}]])});
+  const box=new FakeBox(n=>report(n,cards));
+  const {store,verifier}=await setup({box,miners:hub.hardwareView().map(v=>({...v,zdr:false}))});
+  await store.register(await verifyRegistration(await signed(1,{gpus:cards.map(c=>c.uuid),issued_at:Date.now()+1000})));
+  await verifier.tick();
+  expect(box.calls).toHaveLength(1);
+  expect(await store.latest(A)).toMatchObject({ok:true});
+  const sync=async()=>{
+    count=(await verifiedOperators(sql,[A],Date.now()+30000)).get(A)?.count??0;
+    hub.reconcileDeepSeek();
+  };
+  await sync();
+  expect(hub.deepSeekStatus(A)).toBe('hardware_verified');
+  expect(hub.pickLaunch(DS1214,1)).toBe(A);
+  expect(hub.miners()).toHaveLength(0);
+  expect(hub.loadTestView()).toHaveLength(0);
+  await sql`UPDATE subnet_gpu_claims SET hotkey=${B} WHERE uuid=${cards[0]!.uuid}`;
+  await sync();
+  expect(hub.pickLaunch(DS1214,1)).toBeNull();
+  await sql`UPDATE subnet_gpu_claims SET hotkey=${A}`;
+  await sql`UPDATE subnet_hardware_results SET gpus=jsonb_set(gpus,'{0,class}','"rtx5090"') WHERE hotkey=${A}`;
+  await sync();
+  expect(hub.pickLaunch(DS1214,1)).toBeNull();
+  await sql`UPDATE subnet_hardware_results SET gpus=jsonb_set(gpus,'{0,class}','"rtxpro6000"'),
+    checked_at=now()-interval '25 hours' WHERE hotkey=${A}`;
+  await sql`UPDATE subnet_hardware_hosts SET registered_at=now()-interval '26 hours' WHERE hotkey=${A}`;
+  await sync();
+  expect(hub.pickLaunch(DS1214,1)).toBeNull();
+});

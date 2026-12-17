@@ -21,7 +21,7 @@ test('1214 requires four or eight distinct 96GB PRO 6000 cards',()=>{
 test('pilot routing and load tests require SSH eligibility and honor effective context',()=>{
   let ready=false;
   const hub=new Hub({deepSeekReady:()=>ready} as any);
-  (hub as any).byHotkey.set('pilot',{hello:{hotkey:'pilot',models:[{id:DS1214,max_model_len:8192}]},
+  (hub as any).byHotkey.set('pilot',{hello:{hotkey:'pilot',gpu_work_devices:8,models:[{id:DS1214,max_model_len:8192}]},
     state:'serving',tier:'open',models:new Map([[DS1214,{verified:true,max:8,active:0}]])});
   const pick=(tokens:number)=>hub.pick(DS1214,new Set(['open']),undefined,undefined,undefined,false,undefined,undefined,tokens);
   expect(pick(1)).toBeNull();
@@ -37,4 +37,13 @@ test('1214 template defaults to chat for ledger probes and preserves tool defini
   const r=minerRequest({model:DS1214,tools,reasoning_effort:'high'},512);
   expect(r).toMatchObject({tools,chat_template_kwargs:{thinking:true,reasoning_effort:'high'}});
   expect(r).not.toHaveProperty('reasoning_effort');
+});
+
+test('emergency list is optional, deny wins and lockdown explicitly requires an allow',async()=>{
+  const {operatorPolicy}=await import('../src/deepseek1214');
+  expect(operatorPolicy('legacy')('new')).toBe(true);
+  expect(operatorPolicy('allow-only,+first,legacy')('first')).toBe(true);
+  expect(operatorPolicy('allow-only,+first,legacy')('legacy')).toBe(true);
+  expect(operatorPolicy('allow-only,+first')('other')).toBe(false);
+  expect(operatorPolicy('+first,-first')('first')).toBe(false);
 });

@@ -129,7 +129,7 @@ export function createApp(deps: Deps) {
     const owner = zdr[0]?.enabled ? await operator.ownerOf(hotkey).catch(() => null) : null;
     const enabled = !!owner && zdr[0]?.coldkey === owner && zdr[0]?.status === 'verified' && !zdr[0]?.operator_blocked;
     return {
-      hotkey, registered,
+      hotkey, registered, connection:board?.connections?.find((x:any)=>x.hotkey===hotkey)?.status,
       epoch: board?.epoch ?? null,
       miner: m && { online: m.online, version: m.miner_version, draining: m.draining, active_requests: Object.values(m.slots ?? {}).reduce<number>((sum, slot: any) => sum + Number(slot.active ?? 0), 0), tier: m.tier, models: m.models, online_since: m.online_since, epoch_requests: m.epoch_requests,
         last_weight: m.last_weight, last_uptime: m.last_uptime, last_gated: m.last_gated },

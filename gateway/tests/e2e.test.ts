@@ -1303,3 +1303,36 @@ test('launch ZDR requires current approval, excludes unapproved peers and fails 
     delete hub['o'].launchOpen;hub['o'].isRegistered=registration;deps.tokenizers=old;deps.zdrPolicy=undefined;
   }
 });
+
+test('1214 signed open session waits for matching SSH, promotes via fingerprint and loses routing on failure',async()=>{
+  const {DS1214}=await import('../src/deepseek1214');
+  const miner={...honest,tier:'open',gpuWorkDevices:4,contextLimit:131072};
+  const o=hub['o'];
+  let proof=0;
+  o.gpuWorkPilot=new GpuWorkPilot(MODEL,()=>{});
+  o.launchOpen=id=>id===DS1214;
+  o.deepSeekReady=(_,n)=>n===proof;
+  try {
+    expect((await join_({...miner,contextLimit:131073},[DS1214])).verdict.type).toBe('deny');
+    const {m,verdict}=await join_(miner,[DS1214]);
+    expect(verdict.provisional).toBe(true);
+    expect(hub.hardwareView().some(v=>v.hotkey===m.hotkey)).toBe(true);
+    for(const count of [0,8]){
+      proof=count;hub.reconcileDeepSeek();
+      expect(hub.deepSeekStatus(m.hotkey)).toBe('awaiting_ssh');
+      expect(hub.pickLaunch(DS1214,1)).toBeNull();
+      expect(()=>hub.serve(m.hotkey,{model:DS1214},undefined,undefined,'paid',true)).toThrow();
+      expect(hub.loadTestView().some(v=>v.hotkey===m.hotkey)).toBe(false);
+    }
+    o.fingerprints.set(DS1214,makeFingerprint(DS1214,honest.seed));
+    proof=4;hub.reconcileDeepSeek();
+    for(let i=0;i<100 && hub.deepSeekStatus(m.hotkey)!=='verified';i++) await Bun.sleep(10);
+    expect(hub.miners().find(v=>v.hotkey===m.hotkey)?.models).toEqual([DS1214]);
+    expect(hub.pick(DS1214,new Set(['open']))).toBe(m.hotkey);
+    proof=0;hub.reconcileDeepSeek();
+    expect(hub.pick(DS1214,new Set(['open']))).toBeNull();
+    expect(hub.pickLaunch(DS1214,1)).toBeNull();
+  } finally {
+    o.fingerprints.delete(DS1214);delete o.gpuWorkPilot;delete o.launchOpen;delete o.deepSeekReady;
+  }
+});
