@@ -122,7 +122,8 @@ export class Hub {
     const nonce = this.challenges.issue();
     this.sessions.set(socket, { socket, nonce, state: 'challenged', ip, tier: 'private', models: new Map() });
     const features = ['drain', 'serving_probe_v1'];
-    if (this.o.gpuWorkPilot || this.o.deepSeekReady) features.push('gpu_work_v1');
+    if (this.o.deepSeekReady) features.push('ds1214_devices_v1');
+    if (this.o.gpuWorkPilot) features.push('gpu_work_v1');
     socket.send(JSON.stringify({ type: 'challenge', nonce, tee: this.o.attestor !== null, open_tier: !!this.o.openTier, protocol: 'kitani-subnet/v1', features, recommended_version: RECOMMENDED_MINER_VERSION }));
   }
 
@@ -786,7 +787,11 @@ export class Hub {
   deepSeekStatus(key:string) {
     const s=this.byHotkey.get(key);
     if (!s?.hello || !s.models.has(DS1214)) return undefined;
-    if (!this.dsReady(s.hello)) return 'awaiting_ssh';
+    if (!this.dsReady(s.hello)) {
+      if (this.o.deepSeekReady?.(key,4) || this.o.deepSeekReady?.(key,8))
+        return s.hello.gpu_work_devices === undefined ? 'missing_device_count' : 'device_count_mismatch';
+      return 'awaiting_ssh';
+    }
     if (s.state==='serving' && s.models.get(DS1214)?.verified) return 'verified';
     if (s.state==='pilot' && this.launchEnabled(DS1214)) return 'hardware_verified';
     return 'awaiting_fingerprint';

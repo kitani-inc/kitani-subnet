@@ -2,6 +2,8 @@ import { createHash, randomBytes } from 'node:crypto';
 import { cryptoWaitReady, signatureVerify, decodeAddress } from '@polkadot/util-crypto';
 import { u8aToHex } from '@polkadot/util';
 
+import { DS1214, validSize } from './deepseek1214';
+
 export const ready = cryptoWaitReady();
 
 export const sha256hex = (value: string | Uint8Array) => createHash('sha256').update(value).digest('hex');
@@ -58,7 +60,9 @@ export function validHotkey(address: string) {
 /** Verify a hello frame's sr25519 signature by the hotkey over the challenge. */
 export async function verifyHello(nonce: string, hello: Hello) {
   await ready;
-  if (hello.gpu_work_devices !== undefined && (hello.gpu_work_v1 !== true || !Number.isInteger(hello.gpu_work_devices) ||
+  const assignmentOnly = hello.tier === 'open' && Array.isArray(hello.models) && hello.models.length === 1 &&
+    hello.models[0]?.id === DS1214 && validSize(hello.gpu_work_devices ?? 0);
+  if (hello.gpu_work_devices !== undefined && ((!assignmentOnly && hello.gpu_work_v1 !== true) || !Number.isInteger(hello.gpu_work_devices) ||
       hello.gpu_work_devices < 1 || hello.gpu_work_devices > 16)) return false;
   if (hello.gpu_work_v1 !== undefined && typeof hello.gpu_work_v1 !== 'boolean') return false;
   if (hello.serving_probe_v1 !== undefined && typeof hello.serving_probe_v1 !== 'boolean') return false;

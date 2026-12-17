@@ -395,7 +395,12 @@
       add('ok', 'Registered on SN132', 'Signed miner session connected.');
       if (connection === 'awaiting_ssh') add('warn', 'Connected, awaiting SSH hardware check',
         hw?.ok ? 'Check that the signed GPU count matches the registered devices and the result is current.' : 'No customer traffic until hardware passes.');
-      else if (connection === 'hardware_verified') add('ok', 'Online · SSH verified', 'Launch traffic only. Model verification is pending.');
+      else if (connection === 'missing_device_count' || connection === 'device_count_mismatch') {
+        const count = hw?.gpus?.length;
+        const devices = count === 4 || count === 8 ? Array.from({length: count}, (_, i) => i).join(',') : '<device indices>';
+        add('warn', connection === 'missing_device_count' ? 'SSH passed · signed GPU count missing' : 'SSH passed · GPU count mismatch',
+          'Update kitani-miner and restart only the connector with --gpu-work-devices ' + devices + ' for the registered GPUs.');
+      } else if (connection === 'hardware_verified') add('ok', 'Online · SSH verified', 'Launch traffic only. Model verification is pending.');
       else add('warn', 'Connected · SSH verified', 'Awaiting model verification.');
     } else if (!miner && acct?.registered === false) add('bad', 'Not registered on SN132', 'Check the hotkey and network before registering.');
     else if (!miner) add('warn', acct?.registered ? 'Registered on SN132' : 'No current gateway session',

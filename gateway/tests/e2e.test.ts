@@ -1306,7 +1306,7 @@ test('launch ZDR requires current approval, excludes unapproved peers and fails 
 
 test('1214 signed open session waits for matching SSH, promotes via fingerprint and loses routing on failure',async()=>{
   const {DS1214}=await import('../src/deepseek1214');
-  const miner={...honest,tier:'open',gpuWorkDevices:4,contextLimit:131072};
+  const miner={...honest,tier:'open',gpuWorkDevices:4,deviceCountOnly:true,contextLimit:131072};
   const o=hub['o'];
   let proof=0;
   o.gpuWorkPilot=new GpuWorkPilot(MODEL,()=>{});
@@ -1314,12 +1314,17 @@ test('1214 signed open session waits for matching SSH, promotes via fingerprint 
   o.deepSeekReady=(_,n)=>n===proof;
   try {
     expect((await join_({...miner,contextLimit:131073},[DS1214])).verdict.type).toBe('deny');
+    const missing=await join_({...miner,gpuWorkDevices:undefined},[DS1214]);
+    proof=4;hub.reconcileDeepSeek();
+    expect(hub.deepSeekStatus(missing.m.hotkey)).toBe('missing_device_count');
+    expect(hub.pickLaunch(DS1214,1)).toBeNull();
+    proof=0;
     const {m,verdict}=await join_(miner,[DS1214]);
     expect(verdict.provisional).toBe(true);
     expect(hub.hardwareView().some(v=>v.hotkey===m.hotkey)).toBe(true);
     for(const count of [0,8]){
       proof=count;hub.reconcileDeepSeek();
-      expect(hub.deepSeekStatus(m.hotkey)).toBe('awaiting_ssh');
+      expect(hub.deepSeekStatus(m.hotkey)).toBe(count ? 'device_count_mismatch' : 'awaiting_ssh');
       expect(hub.pickLaunch(DS1214,1)).toBeNull();
       expect(()=>hub.serve(m.hotkey,{model:DS1214},undefined,undefined,'paid',true)).toThrow();
       expect(hub.loadTestView().some(v=>v.hotkey===m.hotkey)).toBe(false);
