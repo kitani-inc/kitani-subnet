@@ -210,7 +210,7 @@ export async function gpuWorkRate(sql:SQL, hotkey:string, now:number):Promise<nu
  * Open positions need no identity verification. ZDR positions need production Sumsub and a signed agreement.
  */
 export async function rosterCandidatesV2(sql: SQL, live: readonly Live[], now: number, progress: Map<string, string>,
-  o: {completedOnly?:boolean; demand?: Demand[]; livenessSeconds: number; persons?: ReadonlyMap<string, string>; wallets?: string[]; ceilings?: Readonly<Record<string, number>>}): Promise<V2Candidate[]> {
+  o: {awaitingProbe?: Set<string>; completedOnly?:boolean; demand?: Demand[]; livenessSeconds: number; persons?: ReadonlyMap<string, string>; wallets?: string[]; ceilings?: Readonly<Record<string, number>>}): Promise<V2Candidate[]> {
   const miners = live.filter(m => !isBlockedMiner(m.hotkey, m.owner));
   if (!miners.length && !o.demand) return [];
   const wallets = o.wallets ?? await minerWallets(sql, live, now);
@@ -252,7 +252,12 @@ export async function rosterCandidatesV2(sql: SQL, live: readonly Live[], now: n
       !row.ok || new Date(row.checked_at).getTime() < Math.max(now - DAY_MS, new Date(row.registered_at).getTime()) ? 'A fresh passing SSH check (within 24 hours) is required for your current registration.' :
       !row.live ? 'Waiting for a successful liveness check.' :
       row.recent_failure ? 'Review the failed verification in the last 24 hours.' : undefined;
-    if (reason) { progress.set(miner.hotkey, reason); continue; }
+    if (reason) {
+      if (o.awaitingProbe && row?.registered_at && row.ok && !row.live && !row.recent_failure &&
+          new Date(row.checked_at).getTime() >= Math.max(now-DAY_MS,new Date(row.registered_at).getTime()))
+        o.awaitingProbe.add(miner.hotkey);
+      progress.set(miner.hotkey, reason); continue;
+    }
     const gpus = (Array.isArray(row.gpus) ? row.gpus : []).map((g: any) => String(g.uuid));
     if (!gpus.length) continue;
     const [claims] = await sql`SELECT count(*)::int AS n FROM subnet_gpu_claims WHERE hotkey=${miner.hotkey}
@@ -332,6 +337,7 @@ export class PaidRostersV2 {
   current?: V2Roster; preview?: V2Roster; upcoming?: V2Roster;
   quality?: (hotkey: string, model: string) => {service_ms: number | null; deprioritized: boolean};
   persons?: () => Promise<ReadonlyMap<string, string>>;
+  private readonly startedAt: number;
   private running = false; private lastPreview = 0; private frozen = false;
   private evidencePrevious?: V2Roster;
   private evidenceTargets: TierTarget[] = [];
@@ -346,6 +352,7 @@ export class PaidRostersV2 {
   constructor(private sql: SQL, readonly from: number, private epochMs: number, private live: () => Live[],
     private o: {qualificationFrom?:number; livenessSeconds: number; barMs: number; ceilings?: Readonly<Record<string, number>>}, private now = Date.now) {
     if (!Number.isSafeInteger(from) || from <= 0) throw Error('invalid_paid_roster_cutover');
+    this.startedAt = this.now();
     this.term = Math.ceil(DAY_MS / epochMs);
   }
   /** Earliest publication of the activation term: 24 hours before its first epoch. */
@@ -376,13 +383,14 @@ export class PaidRostersV2 {
       const target = next * this.epochMs - now < DAY_MS ? next + this.term : next;
       const progress = new Map<string, string>();
       const persons = await this.persons?.().catch(() => undefined);
-      const {candidates, demand, wallets} = await this.sql.begin(async tx => {
+      const awaitingProbe = new Set<string>();
+      const {candidates, demand, wallets, live} = await this.sql.begin(async tx => {
         await tx`SET LOCAL statement_timeout='20s'`;
         const live = this.live(), wallets = await minerWallets(tx as unknown as SQL, live, now);
         const demand: Demand[] = [];
         const candidates = await rosterCandidatesV2(tx as unknown as SQL, live, now, progress,
-          {livenessSeconds: this.o.livenessSeconds, persons, wallets, completedOnly:this.newTrials(), ceilings: this.o.ceilings, demand});
-        return {candidates, demand, wallets};
+          {awaitingProbe, livenessSeconds: this.o.livenessSeconds, persons, wallets, completedOnly:this.newTrials(), ceilings: this.o.ceilings, demand});
+        return {candidates, demand, wallets, live};
       });
       for (const c of candidates) {
         const q = this.quality?.(c.hotkey, c.model);
@@ -397,6 +405,12 @@ export class PaidRostersV2 {
           const key = `${r.model}|${r.tier}|${r.hotkey}`;
           stored.set(key, new Date(r.since).getTime());
           if (r.paused_at) pausedAt.set(key, new Date(r.paused_at).getTime());
+        }
+        // Hold existing clocks only. Never admit a miner or grant ready time on missing evidence.
+        for (const key of stored.keys()) {
+          const [model,,hotkey] = splitKey(key);
+          if (awaitingProbe.has(hotkey) && live.some(m=>m.hotkey===hotkey && m.models.includes(model)) &&
+              await restartProbePending(tx as unknown as SQL,hotkey,this.startedAt,now)) vacancy.add(key);
         }
         const next = advanceChallenges(stored, pausedAt, beating, vacancy, now);
         // The gateway role has INSERT and DELETE only. Replace changed rows atomically.
@@ -641,4 +655,14 @@ export class PaidRostersV2 {
 function splitKey(key: string): [string, Tier, string] {
   const i = key.lastIndexOf('|'), j = key.lastIndexOf('|', i - 1);
   return [key.slice(0, j), key.slice(j + 1, i) as Tier, key.slice(i + 1)];
+}
+
+// The first scheduled probe can take 5 minutes + 2.5 minutes of jitter plus
+// the stream timeout. Bound repeated restarts by the last real successful probe.
+export async function restartProbePending(sql: SQL, hotkey: string, started: number, now: number) {
+  if (now < started || now-started >= 10*60_000) return false;
+  const [last] = await sql`SELECT ok,created_at FROM subnet_checks
+    WHERE hotkey=${hotkey} AND kind='liveness' AND created_at>=${new Date(now-30*60_000)} AND created_at<=${new Date(now)}
+    ORDER BY created_at DESC,id DESC LIMIT 1`;
+  return last?.ok === true && new Date(last.created_at).getTime()<started;
 }

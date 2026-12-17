@@ -70,3 +70,26 @@ test('reviewed rental conflict restores only vesting after a same-epoch hardware
   expect(await blocked()).toBe(true);
   expect((await sql`SELECT payload FROM subnet_epochs WHERE epoch=${epoch}`)[0].payload).toBe(payload);
 });
+
+test('restart liveness gap holds an existing challenge without credit or eligibility',async()=>{
+  const {restartProbePending}=await import('../src/roster-v2');
+  const {advanceChallenges}=await import('../src/emissions-v2');
+  const minute=60_000, boot=start+12*minute, key='model|open|miner';
+  const check=(at:number,ok:boolean)=>sql`INSERT INTO subnet_checks(epoch,hotkey,kind,ok,created_at)
+    VALUES(1,'miner','liveness',${ok},${new Date(at)})`;
+  await check(start,true);
+  const gap=boot+7*minute;
+  expect(await restartProbePending(sql,'miner',boot,gap)).toBe(true);
+  expect(await restartProbePending(sql,'offline',boot,gap)).toBe(false);
+  expect(await restartProbePending(sql,'miner',boot,boot+10*minute)).toBe(false);
+  expect(await restartProbePending(sql,'miner',start+28*minute,start+31*minute)).toBe(false);
+  const held=advanceChallenges(new Map([[key,start]]),new Map(),new Set(),new Set([key]),gap);
+  expect(held.ready.size).toBe(0);
+  expect(held.pauses.get(key)).toBe(gap);
+  await check(gap+1,true);
+  expect(await restartProbePending(sql,'miner',boot,gap+2)).toBe(false);
+  const resumed=advanceChallenges(held.clocks,held.pauses,new Set([key]),new Set(),gap+5*minute);
+  expect(resumed.clocks.get(key)).toBe(start+5*minute);
+  await check(gap+3,false);
+  expect(await restartProbePending(sql,'miner',boot,gap+4)).toBe(false);
+});
