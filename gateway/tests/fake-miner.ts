@@ -40,6 +40,7 @@ export interface MinerBehaviour {
   forgeOtherStream?: boolean;// try to inject frames into a stream id it did not get
   openGpuEvidence?: unknown[];
   gpuWorkDevices?: number;
+  deviceCountOnly?: boolean;
   version?: string;
   attestation?: (nonce: string, sessionKey: string) => object;
   tier?: 'private' | 'open';
@@ -70,7 +71,8 @@ export async function connectMiner(url: string, models: string[], b: MinerBehavi
     const f = JSON.parse(String(ev.data));
     events.push(f);
     if (f.type === 'challenge') {
-      const work = b.gpuWorkDevices && f.features?.includes('gpu_work_v1')
+      const work = b.deviceCountOnly && f.features?.includes('ds1214_devices_v1')
+        ? {gpu_work_devices:b.gpuWorkDevices} : b.gpuWorkDevices && f.features?.includes('gpu_work_v1')
         ? {gpu_work_v1: true, gpu_work_devices: b.gpuWorkDevices} : {};
       const hello = { hotkey, session_key: sessionKey, ...work, models: models.map(id => ({ id, max_concurrency: b.slots ?? 4, ...(b.contextLimit === undefined ? {} : {max_model_len:b.contextLimit}) })), tier: b.tier };
       const signed = { ...hello, tier: b.signedTier ?? b.tier };
