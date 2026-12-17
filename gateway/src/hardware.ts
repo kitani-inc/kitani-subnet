@@ -604,6 +604,8 @@ const json = (body: unknown, status = 200) => Response.json(body, { status, head
 /** Public endpoints. Returns undefined for paths that are not ours. */
 export async function hardwareRoutes(request: Request, url: URL, d: {
   config?: HardwareConfig; store?: HardwareStore; checker?: { sha256: string };
+  connection?: (hotkey:string)=>string|undefined;
+  onRegistered?: (hotkey:string)=>void;
   resolve?: (host: string) => Promise<string>; allow?: () => boolean;
 }): Promise<Response | undefined> {
   if (!url.pathname.startsWith('/v1/subnet/hardware')) return undefined;
@@ -626,15 +628,17 @@ export async function hardwareRoutes(request: Request, url: URL, d: {
     }
     const stored = await d.store.register(r);
     if (!stored) return json({ error: { message: 'a newer registration is already stored', type: 'conflict' } }, 409);
+    d.onRegistered?.(r.hotkey);
     return json({ registered: true, hotkey: r.hotkey, host: r.host, port: r.port, user: r.user, checker_sha256: d.checker.sha256 });
   }
   const m = /^\/v1\/subnet\/hardware\/([1-9A-HJ-NP-Za-km-z]{47,48})$/.exec(url.pathname);
   if (m && request.method === 'GET') {
     const latest = await d.store.latest(m[1]!);
-    if (!latest) return json({ hotkey: m[1], checked: false });
+    const connection = d.connection?.(m[1]!);
+    if (!latest) return json({ hotkey: m[1], connection, checked: false });
     // GPU UUIDs are identifiers of the miner's hardware: keep them out of the public answer.
     const gpus = (Array.isArray(latest.gpus) ? latest.gpus : []).map(({ uuid: _uuid, ...g }: any) => g);
-    return json({ hotkey: m[1], checked: true, ...latest, gpus });
+    return json({ hotkey: m[1], connection, checked: true, ...latest, gpus });
   }
   return json({ error: { message: 'Not found', type: 'not_found' } }, 404);
 }

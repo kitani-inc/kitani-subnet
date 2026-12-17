@@ -390,12 +390,20 @@
     const add = (state, title, detail, fix) => items.push({ state, title, detail, fix });
 
     // Registered and online
-    if (!miner) add('bad', 'Registered and seen on SN132', 'This hotkey has not connected to the Kitani gateway recently.',
-      [h('span', {}, 'Register it, then start the miner (step 3 and 4 of setup):'), code('btcli subnet register --netuid 132 --wallet.name miner --wallet.hotkey default')]);
+    const connection = hw?.connection || acct?.connection || lb.connections?.find(c => c.hotkey === hotkey)?.status;
+    if (connection && connection !== 'verified') {
+      add('ok', 'Registered on SN132', 'Signed miner session connected.');
+      if (connection === 'awaiting_ssh') add('warn', 'Connected, awaiting SSH hardware check',
+        hw?.ok ? 'Check that the signed GPU count matches the registered devices and the result is current.' : 'No customer traffic until hardware passes.');
+      else if (connection === 'hardware_verified') add('ok', 'Online · SSH verified', 'Launch traffic only. Model verification is pending.');
+      else add('warn', 'Connected · SSH verified', 'Awaiting model verification.');
+    } else if (!miner && acct?.registered === false) add('bad', 'Not registered on SN132', 'Check the hotkey and network before registering.');
+    else if (!miner) add('warn', acct?.registered ? 'Registered on SN132' : 'No current gateway session',
+      'Check the miner connection and admission logs. A missing leaderboard entry alone does not mean you need to register.');
     else add('ok', 'Registered on SN132', `UID ${miner.uid ?? '—'}${miner.gpu ? ' · ' + miner.gpu.replace('rtxpro', 'RTX PRO ').replace('rtx', 'RTX ') : ''}${miner.models && miner.models.length ? ' · ' + miner.models.map(x => model(x).name).join(', ') : ''}`);
 
     // SSH hardware
-    if (!hw || hw.checked === false) add('bad', 'SSH hardware check', 'No passing SSH hardware check on record.',
+    if (!hw || hw.checked === false) add(connection ? 'warn' : 'bad', 'SSH hardware check', 'No passing SSH hardware check on record.',
       [h('span', {}, 'Create the restricted checker login and register your GPUs (setup step 2):'), code('kitani-miner-hardware register --wallet <wallet> --hotkey <hotkey> \\\n  --host <public ip> --port 22 --user kitani-check \\\n  --gpu GPU-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx --inference-port 8000')]);
     else {
       const age = hw.checked_at ? (Date.now() - new Date(hw.checked_at)) / 36e5 : 0;
@@ -421,7 +429,7 @@
     }
 
     // Version
-    if (miner) {
+    if (miner && (!connection || connection === 'verified')) {
       const minV = lb.version_policy && lb.version_policy.minimum || RULES.minVersion;
       if (vcmp(miner.miner_version, minV) < 0) add('bad', 'Miner version ' + minV + ' or newer', `You run ${miner.miner_version || 'an unknown version'}. Outdated miners lose 50% of their pay.`,
         [h('span', {}, 'Upgrade, then restart the miner:'), code('pip install -U "kitani-miner @ git+https://github.com/kitani-inc/kitani-subnet-miner.git@558344fdb795e79a45c423cbb154136063177302"')]);

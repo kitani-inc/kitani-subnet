@@ -453,17 +453,19 @@ export function leaderboard(deps: AppDeps) {
     const closed = last ? JSON.parse(last.payload) as { epoch: number; weights: { hotkey: string; weight: number }[];
       stats: Record<string, { uptime: number; usd: number; gated: boolean }> } : null;
     const online = new Map(deps.hub.miners().map(m => [m.hotkey, m]));
+    const connections = deps.hub.deepSeekConnections();
+    const pilots = new Map(connections.filter(c=>c.status==='hardware_verified').map(c=>[c.hotkey,c]));
     const served = new Map<string, { requests: number; usd: number }>(live.miners.map((m: { hotkey: string; requests: number; usd: number }) => [m.hotkey, m]));
     const weight = new Map((closed?.weights ?? []).map(w => [w.hotkey, w.weight]));
-    const hotkeys = new Set([...online.keys(), ...served.keys(), ...Object.keys(closed?.stats ?? {})]);
+    const hotkeys = new Set([...online.keys(), ...pilots.keys(), ...served.keys(), ...Object.keys(closed?.stats ?? {})]);
     const miners = [...hotkeys].map(hotkey => {
       const o = online.get(hotkey), s = served.get(hotkey), st = closed?.stats[hotkey];
-      return { hotkey, uid: uids?.[hotkey] ?? null, online: !!o, miner_version: o?.version ?? null, draining: o?.draining ?? false, tier: o?.tier ?? null, models: o?.models ?? [], online_since: o?.since ?? null,
+      return { hotkey, uid: uids?.[hotkey] ?? null, online: !!o || pilots.has(hotkey), miner_version: o?.version ?? null, draining: o?.draining ?? false, tier: o?.tier ?? null, models: o?.models ?? (pilots.has(hotkey)?[pilots.get(hotkey)!.model]:[]), online_since: o?.since ?? null,
         epoch_requests: s?.requests ?? 0, gpu: o?.gpu ?? null, slots: o?.slots ?? {}, dispatch_qualification: o?.dispatch_qualification ?? {},
         last_weight: weight.get(hotkey) ?? 0, last_uptime: st?.uptime ?? null, last_gated: st?.gated ?? null,
         ...(deps.rostersV2 ? { v2: deps.rostersV2.brief(hotkey) } : {}) };
     }).sort((a, b) => b.last_weight - a.last_weight || b.epoch_requests - a.epoch_requests || a.hotkey.localeCompare(b.hotkey));
-    return { updated: Date.now(), recommended_miner_version: RECOMMENDED_MINER_VERSION,
+    return { connections, updated: Date.now(), recommended_miner_version: RECOMMENDED_MINER_VERSION,
       version_policy: deps.epochs.versionPolicy ? { from_epoch: deps.epochs.versionPolicy.from, minimum: MINIMUM_REWARD_VERSION, outdated_factor: OUTDATED_FACTOR } : null,
       epoch: { current: live.epoch, started: live.started, ends: live.ends, last_closed: closed?.epoch ?? null }, miners };
   })();
@@ -514,7 +516,7 @@ export function serve(deps: AppDeps, port: number) {
         }
         if (url.pathname.startsWith('/v1/subnet/hardware')) {
           const ip = clientIp(request, server.requestIP(request)?.address ?? '', !!deps.trustProxy);
-          return (await hardwareRoutes(request, url, { ...deps.hardware, allow: () => !deps.limits || deps.limits.handshakes.take(ip) }))!;
+          return (await hardwareRoutes(request, url, { ...deps.hardware, connection: key=>deps.hub.deepSeekStatus(key), allow: () => !deps.limits || deps.limits.handshakes.take(ip) }))!;
         }
         if (url.pathname === '/v1/subnet/epochs/latest' && request.method === 'GET') return Response.json(await deps.epochs.latest());
         if (url.pathname === '/v1/subnet/leaderboard' && request.method === 'GET' && url.searchParams.get('view') === 'capacity')

@@ -360,6 +360,9 @@
       if (revision !== lookupRevision) return;
       history.replaceState(null, '', '#account?hotkey=' + encodeURIComponent(hk));
       const m = a.miner;
+      const pilot = a.connection === 'awaiting_ssh' ? 'Connected, awaiting SSH hardware check' :
+        a.connection === 'hardware_verified' ? 'Online · SSH verified · launch only' :
+        a.connection === 'awaiting_fingerprint' ? 'Connected · awaiting model verification' : '';
       const zdr = a.zdr.approved ? '<span class="ok">Enabled</span>' : '<span class="muted">Off</span>';
       const stat = (label, value) => `<div><dt>${label}</dt><dd>${value}</dd></div>`;
       let html = `<div class="flex flex-wrap items-end justify-between gap-x-8 gap-y-3">
@@ -367,10 +370,10 @@
         <a class="link text-[13px]" href="https://taostats.io/hotkey/${encodeURIComponent(a.hotkey)}" target="_blank" rel="noopener">View on taostats ↗</a></div>
         <dl class="stats mt-6">
           ${stat('Registered on SN132', yes(a.registered))}
-          ${stat('Connected to gateway', m ? yes(m.online, 'Online', 'Offline') : '<span class="muted">Never seen</span>')}
+          ${stat('Connected to gateway', pilot || (m ? yes(m.online, 'Online', 'Offline') : '<span class="muted">No current session</span>'))}
           ${stat('ZDR', zdr)}
           ${stat('Requests this epoch', m ? m.epoch_requests.toLocaleString() : 0)}
-          ${stat('Miner software', m?.online ? (m.draining ? 'Draining · ' + m.active_requests + ' active' : 'Serving') + (m.version ? ' · ' + esc(m.version) : '') + (m.version === '0.1.0' ? ' · Update available' : '') : 'Offline')}
+          ${stat('Miner software', pilot ? 'Connected' : m?.online ? (m.draining ? 'Draining · ' + m.active_requests + ' active' : 'Serving') + (m.version ? ' · ' + esc(m.version) : '') + (m.version === '0.1.0' ? ' · Update available' : '') : 'Offline')}
           ${stat('Weight, last epoch' + (a.epoch?.last_closed ? ' (' + a.epoch.last_closed + ')' : ''), m ? (m.last_weight * 100).toFixed(1) + '%' : '–')}
           ${stat('Uptime, last epoch', m && m.last_uptime !== null ? Math.round(m.last_uptime * 100) + '%' : '–')}
         </dl>`;
@@ -1047,7 +1050,7 @@
   show();
 })();
 </script>
-<script src="/miner-guide.js?v=a23a3077"></script>
+<script src="/miner-guide.js?v=5f8ed191"></script>
 <script>KitaniMinerGuide.mount({api:{leaderboard:'/api/subnet/leaderboard',capacity:'/api/subnet/capacity',
   lookup:hk=>'/api/subnet/capacity?hotkey='+encodeURIComponent(hk),hardware:hk=>'/api/subnet/hardware/'+encodeURIComponent(hk),
   economics:'/api/subnet/economics',account:hk=>'/api/account?hotkey='+encodeURIComponent(hk)}});</script>
