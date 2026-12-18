@@ -107,3 +107,13 @@ test('only paid requests advance qualification trials', () => {
   hub.pick(model, OPEN, undefined, undefined, undefined, true, undefined, 'paid');
   expect(tiers).toEqual([true]);
 });
+
+test('a dropped gateway send frees its slot and cannot charge the miner',async()=>{
+  const {hub,add}=setup();
+  const slot=add('a','owner');
+  hub['byHotkey'].get('a')!.socket.send=()=>0;
+  const stream=hub.serve('a',{model},undefined,{promptTokens:1,first(){},draining:()=>false},'paid');
+  await expect(stream.next()).rejects.toThrow('gateway_send');
+  expect(slot.active).toBe(0);
+  expect(hub.qualificationQuality('a',model).attempts).toBe(0);
+});

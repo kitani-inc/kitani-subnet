@@ -1,3 +1,4 @@
+import { dispatchReason } from './route-health';
 import type { PaidRosters } from './paid-roster';
 import type { PaidRostersV2 } from './roster-v2';
 import { MINIMUM_REWARD_VERSION, OUTDATED_FACTOR } from './version-weights';
@@ -269,13 +270,14 @@ export async function chat(deps: AppDeps, request: Request, zdr=false, free=fals
   let hotkey: string | null = picked, iterator!: AsyncIterator<unknown>, head: unknown[] = [], served = false, tier = deps.hub.tierOf(picked) ?? 'private';
   let provisional = false;
   const tried = new Set<string>();
-  // A miner that rejected the request as malformed (vLLM 400/413/422). It is retried on one other miner only: the same
-  // status there means the request is at fault, so the customer gets a 400 and neither miner is charged a failure.
-  // Otherwise (another miner serves it, or fails differently, or none is left) the rejection counts as a miner fault,
-  // so a miner cannot dodge work by answering 400.
-  let rejected: {hotkey: string; status: string} | undefined;
+  // Keep input rejections pending across retries. Only a second distinct miner can
+  // corroborate them. Transport errors and 5xx are accounted independently in Hub.
+  const rejected = new Map<string,string>();
   let contextRejections = 0;
-  const charge = () => { if (rejected) deps.hub.dispatchFault(rejected.hotkey, body.model); rejected = undefined; };
+  const outcomes:string[] = [];
+  const report = (result:string) => {
+    if (outcomes.length && !free) console.info(JSON.stringify({event:'dispatch_retry',model:body.model,outcomes,result}));
+  };
   for (let attempt = 0; attempt < 3 && hotkey && !abort.signal.aborted; attempt++) {
     tried.add(hotkey); tier = deps.hub.tierOf(hotkey) ?? tier;
     const firstToken = new AbortController();
@@ -303,30 +305,48 @@ export async function chat(deps: AppDeps, request: Request, zdr=false, free=fals
       served = true;
       break;
     } catch (error) {
+      if (abort.signal.aborted || deps.draining) {
+        outcomes.push(deps.draining ? 'gateway_draining' : 'cancelled');
+        break;
+      }
       const status = clientRejection(error);
       if (status === '400' && (String(error).endsWith('upstream_400:context_length') ||
           contextTokens > (deps.hub.contextLimit?.(hotkey, body.model) ?? Infinity))) {
-        charge();
+        outcomes.push('context_length');
         contextRejections++;
         deps.metrics?.inc('kitani_subnet_context_rejections_total');
-        hotkey = await pick(tried);
-        continue;
+      } else {
+        if (free) throw unavailable('Free subnet capacity is unavailable.');
+        const reason = firstToken.signal.aborted ? 'first_token_deadline' : dispatchReason(error);
+        outcomes.push(reason);
+        if (status) {
+          const matched = [...rejected.values()].includes(status);
+          rejected.set(hotkey, status);
+          if (matched && rejected.size >= 2) break;
+        } else if (!['gateway_stall','gateway_send','dispatch_unavailable','first_token_deadline'].includes(reason)) {
+          deps.metrics?.inc('kitani_subnet_miner_failures_total', { tier: deps.hub.tierOf(hotkey) ?? 'gone' });
+        }
       }
-      if (free) throw unavailable('Free subnet capacity is unavailable.');
-      if (status && rejected?.status === status) {
-        rejected = undefined;
-        deps.metrics?.inc('kitani_subnet_client_rejections_total', { status });
-        throw new ApiError(400, 'The model server rejected the request parameters.');
-      }
-      charge();
-      if (status) rejected = {hotkey, status};
-      deps.metrics?.inc('kitani_subnet_miner_failures_total', { tier: deps.hub.tierOf(hotkey) ?? 'gone' });
-      hotkey = await pick(tried);
+      if (attempt < 2) hotkey = await pick(tried);
     } finally {
       clearTimeout(deadline);
     }
   }
-  charge();
+  if (!served && (abort.signal.aborted || deps.draining)) {
+    report('interrupted');
+    throw unavailable('Subnet dispatch interrupted.');
+  }
+  if (!served && rejected.size >= 2) {
+    const codes = new Set(rejected.values());
+    deps.metrics?.inc('kitani_subnet_client_rejections_total', {status:codes.size===1 ? [...codes][0]! : 'mixed'});
+    report('client_rejection');
+    throw new ApiError(400, 'The model server rejected the request parameters.');
+  }
+  for (const [key,status] of rejected) {
+    deps.hub.dispatchFault(key, body.model, status);
+    deps.metrics?.inc('kitani_subnet_miner_failures_total', {tier:deps.hub.tierOf(key) ?? 'gone'});
+  }
+  report(served ? 'served' : 'exhausted');
   if (!served || !hotkey) {
     if (contextRejections && contextRejections === tried.size) throw new ApiError(400, 'Prompt exceeds max context for this model.', 'context_length_exceeded');
     throw unavailable('Subnet miners did not respond.');

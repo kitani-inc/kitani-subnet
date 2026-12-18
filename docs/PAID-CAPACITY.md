@@ -222,7 +222,13 @@ A candidate must pass all of these checks. None of them is a ranking.
    - at least 99% of settled requests completed;
    - p95 completion time of 180 s or less;
    - a passing gateway load test on the current hardware (proven concurrency of 1 or more and a known GPU class);
-   - gateway dispatch failures at or below 1% when there are 20 or more attempts.
+   - gateway dispatch failures at or below 1% at 20 or more attempts, and below 50% at
+     5–19 attempts. Fewer than five attempts are inconclusive. The gateway uses the current
+     and preceding 23 hourly buckets since restart. Context rejections, gateway send failures,
+     delayed gateway timers (at least one second late), and corroborated input rejections
+     (400/413/422 from two distinct miners with no successful retry) are excluded.
+     A successful retry counts prior input refusals against the refusing miners. Timeouts
+     and server errors still count even if every attempted miner fails.
 6. **Latency bar.** The p95 of normalized TTFT must be at or below `KITANI_V2_P95_TTFT_MS` (default
    6,000 ms). Normalized TTFT is `(time from dispatch to first token) / (1 + max(0, prompt tokens − 1000) /
    4000)`. The bar uses **US customers'** requests (the country api2 forwards in `x-kitani-customer-country`)
