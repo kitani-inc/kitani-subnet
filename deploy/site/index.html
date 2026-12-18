@@ -6,7 +6,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Kitani Subnet 132</title>
 <link rel="preload" href="/fonts/inter-variable.woff2" as="font" type="font/woff2" crossorigin>
-<meta name="description" content="Mine Bittensor subnet 132 for Kitani: how miners are paid, open paid positions per model, a hotkey checklist, setup steps and the v2 timeline.">
+<meta name="description" content="Mine Bittensor subnet 132 for Kitani: how miners are paid, available capacity units per model, a hotkey checklist, setup steps and the v2 timeline.">
 <style>
   @font-face { font-family:"Kitani Inter"; src:url("/fonts/inter-variable.woff2") format("woff2"); font-weight:100 900; font-display:swap; }
   @font-face { font-family:"Kitani Sans"; src:url("/fonts/kitani-sans.woff2") format("woff2"); font-weight:600; font-display:swap; }
@@ -329,7 +329,7 @@
     <p class="lede">Serve real Kitani API customers from your GPU and get paid in SN132 alpha.</p>
     <ol class="tldr" aria-label="SN132 v2 in one minute">
       <li><a class="card" href="#pay"><span>1 · How you get paid</span><b>Hold a position, earn by units</b><small>41% of emissions go to miners.</small></a></li>
-      <li><a class="card" href="#rent"><span>2 · Before you rent</span><b>Check open positions</b><small>If a model is full, don't rent for it.</small></a></li>
+      <li><a class="card" href="#rent"><span>2 · Before you rent</span><b>Check available units</b><small>If a model is full, don't rent for it.</small></a></li>
       <li><a class="card" href="#stand"><span>3 · Where you stand</span><b>Paste your hotkey</b><small>A checklist with the fix for each item.</small></a></li>
       <li><a class="card" href="#timeline"><span>4 · Dates</span><b>v2 live <time id="tldr-launch" datetime="2026-12-11T17:00:00Z">Fri Dec 11, 12:00 PM EST</time></b><small>Assignments by Thu Dec 10, 11:48 AM.</small></a></li>
     </ol>
@@ -348,7 +348,7 @@
   </section>
 
   <section id="rent" aria-labelledby="rent-title">
-    <div class="head"><h2 id="rent-title">Should I rent a GPU?</h2><div class="meta">Live paid-roster positions per model</div></div>
+    <div class="head"><h2 id="rent-title">Should I rent a GPU?</h2><div class="meta">Capacity units by model and tier</div></div>
     <div data-mg="rent"></div>
   </section>
 
@@ -896,7 +896,7 @@
   load(); setInterval(load, 30000); setInterval(countdown, 1000);
 })();
 </script>
-<script src="/miner-guide.js?v=217bd89e"></script>
+<script src="/miner-guide.js?v=394a4b74"></script>
 <script>KitaniMinerGuide.mount();</script>
 </body>
 </html>
