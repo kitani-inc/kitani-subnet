@@ -261,10 +261,37 @@ test('a reply that leaves the greedy path within a few tokens is inconclusive: n
     expect(s.records).toEqual([]); expect(s.credits).toEqual([]);
   }
 });
-test('a miner token outside the trusted top-5 fails even on the first position', async () => {
+test('matching top five with a sampled tail is inconclusive even with a reference', async () => {
+  for (const reference of [undefined, 'real']) for (const temperature of [undefined, 0.7]) {
+    const miner = gen('real'); miner[5].token = 'sampled-tail';
+    const hub = fakeHub({ V1: 'real', V2: 'real' }, ['V1', 'V2']), s = fakeStore();
+    expect(await make(hub, s.store, reference).check('m', {...req, temperature}, 'M', 'open', miner)).toBe('inconclusive');
+    expect(s.records).toEqual([]); expect(s.credits).toEqual([]);
+  }
+});
+test('wide customer logprobs compare only the five most likely tokens', async () => {
+  const miner = gen('real');
+  for (const p of miner) for (let i=0; i<15; i++) p.top.unshift({token: 'extra'+i, logprob: -100});
+  const hub = fakeHub({ V1: 'real' }, ['V1']), s = fakeStore();
+  expect(await make(hub, s.store).check('m', {...req, top_logprobs:20}, 'M', 'open', miner)).toBe('agreed');
+  expect(miner[0].top).toHaveLength(20);
+});
+test('wrong distributions still gate and record both retries without customer content', async () => {
+  const hub = fakeHub({ V1: 'real', V2: 'real' }, ['V1','V2']), s = fakeStore(), events: any[] = [];
+  const c = new SpotChecker({hub, store:s.store, fingerprints:new Map([['m',fp]]), rate:1, knownAnswerRate:0,
+    log: event => events.push(event)});
+  const miner = gen('cheap'); miner[0].token = 'secret-token';
+  expect(await c.check('m', req, 'M', 'open', miner)).toBe('miner_caught');
+  const retries = events.filter(e=>e.spot==='idle_verifier_retry');
+  expect(retries).toHaveLength(2);
+  for (const r of retries) expect(r).toMatchObject({first:{verdict:'fail'}, second:{verdict:'fail'}});
+  expect(events.find(e=>e.spot==='comparison')).toMatchObject({reference:null, mutual:{verdict:'pass'}, sampled:true});
+  expect(JSON.stringify(events)).not.toMatch(/secret-token|customer prompt/);
+});
+test('a greedy miner token outside the trusted top-5 fails even on the first position', async () => {
   const miner = gen('real'); miner[0] = { ...miner[0], token: 'never-predicted' };
   const hub = fakeHub({ V1: 'real', V2: 'real' }, ['V1', 'V2']), s = fakeStore();
-  expect(await make(hub, s.store).check('m', req, 'M', 'open', miner)).toBe('miner_caught');
+  expect(await make(hub, s.store).check('m', {...req, temperature:0}, 'M', 'open', miner)).toBe('miner_caught');
 });
 test('replies too short to compare are not spot-checked', async () => {
   const hub = fakeHub({ V1: 'real' }, ['V1']);

@@ -21,8 +21,8 @@ import { agreement, MIN_SPOT_POSITIONS, DEFAULT_THRESHOLDS, greedy, minerRequest
  *
  * Comparisons use the model's calibrated cross-GPU limits (honest miners on other cards drift further than
  * the defaults allow). A match over fewer than MIN_COMPARED positions (the miner sampled away from the greedy
- * path at once) is inconclusive: nobody is credited or penalised on it. A miner token outside the trusted
- * top-5, or a spread far outside the limits, fails at any length.
+ * path at once) is inconclusive: nobody is credited or penalised on it. A sampled token outside the trusted top-5
+ * with a matching distribution is also inconclusive. Greedy outliers still fail.
  *
  * Verifiers are themselves checked with known-answer tasks: fingerprint probes sent exactly like
  * spot checks, so a verifier cannot tell which of its checks are being graded.
@@ -104,14 +104,17 @@ export class SpotChecker {
   /** The model's calibrated cross-GPU limits (as for seeded references), not the same-GPU defaults. */
   private thresholds(model: string) { return seededThresholds(this.o.fingerprints.get(model)?.thresholds ?? DEFAULT_THRESHOLDS); }
 
-  private judge(model: string, trusted: Position[] | null, other: Position[]): Verdict | null {
+  private compare(model: string, trusted: Position[] | null, other: Position[], sampled = false) {
     if (!trusted) return null;
     const t = this.thresholds(model), a = agreement(trusted, other, t);
-    if (a.outside > 0) return 'fail';
-    if (a.compared >= MIN_COMPARED) return a.pass ? 'pass' : 'fail';
-    // Up to the first divergence both ran on the same context, so a spread that is far off is a real mismatch;
-    // a short match, though, proves little.
-    return a.overlap < t.overlap / 2 || a.distance > t.distance * 2 ? 'fail' : 'short';
+    let verdict: Verdict;
+    // A customer can sample the tail even when the top five match exactly. This
+    // alone proves neither correctness nor fraud. Peer-to-peer replays are greedy.
+    if (a.outside > 0) verdict = sampled && a.overlap >= t.overlap && a.distance <= t.distance ? 'short' : 'fail';
+    else if (a.compared >= MIN_COMPARED) verdict = a.pass ? 'pass' : 'fail';
+    else verdict = a.overlap < t.overlap / 2 || a.distance > t.distance * 2 ? 'fail' : 'short';
+    return { verdict, compared: a.compared, overlap: a.overlap, distance: Number.isFinite(a.distance) ? a.distance : null,
+      outside: a.outside, reason: a.reason };
   }
 
   /** The reference only needs the compared positions: ask it for just those. */
@@ -159,35 +162,55 @@ export class SpotChecker {
       return 'known_answer_failed';
     }
     const [v1, v2] = verifiers, rerun = greedy(request);
+    // Customer logprobs may be wider than the five requested on replays.
+    // Compare equal widths without mutating the response sent to the customer.
+    const topFive = (ps: Position[]) => ps.map(p => p.top.length <= 5 ? p :
+      { token: p.token, top: [...p.top].sort((a,b) => b.logprob - a.logprob).slice(0,5) });
+    const candidate = topFive(observed);
+    const sampled = request.temperature !== 0 && request.top_k !== 1;
+    const evaluate = (sample: Position[] | null) => this.compare(model, sample, candidate, sampled);
     const replay = async (verifier: string | undefined) => {
       if (!verifier) return null;
-      const sample = await this.run(verifier, miner, tier, rerun, tokens);
-      if (this.judge(model, sample, observed) !== 'fail') return sample;
-      const retry = await this.run(verifier, miner, tier, rerun, tokens);
-      this.o.log?.({spot: 'idle_verifier_retry', model, verifier, verdict: this.judge(model, retry, observed) ?? 'unavailable'});
+      const run = async () => {
+        const result = await this.run(verifier, miner, tier, rerun, tokens);
+        return result && topFive(result);
+      };
+      const sample = await run(), first = evaluate(sample);
+      if (first?.verdict !== 'fail') return sample;
+      const retry = await run(), second = evaluate(retry);
+      this.o.log?.({spot: 'idle_verifier_retry', model, miner, verifier, first, second, verdict: second?.verdict ?? 'unavailable'});
       return retry;
     };
-    const r1 = await replay(v1), j1 = this.judge(model, r1, observed);
+    const reference = async () => {
+      const ref = await this.referee(request, tokens);
+      return ref && topFive(ref);
+    };
+    const r1 = await replay(v1), j1 = evaluate(r1)?.verdict;
     if (j1 === 'pass') {
       await this.o.store.record(miner, 'spot', true, model);
       await this.o.store.credit(v1, model);
       return 'agreed';
     }
     // v1 disagreed (or failed, or there is none): escalate. A verifier that does not answer is not credited, not punished.
-    const r2 = await replay(v2), j2 = this.judge(model, r2, observed);
+    const r2 = await replay(v2), j2 = evaluate(r2)?.verdict;
     if (j2 === 'pass') {
       await this.o.store.record(miner, 'spot', true, model);
       await this.o.store.credit(v2, model);
       if (j1 !== 'fail' || !r1) return 'agreed';
-      const ref = await this.referee(request, tokens);
-      if (this.judge(model, ref, observed) !== 'pass' || this.judge(model, ref, r1) !== 'fail') return 'inconclusive';
+      const ref = await reference();
+      if (evaluate(ref)?.verdict !== 'pass' || this.compare(model, ref, r1)?.verdict !== 'fail') return 'inconclusive';
       await this.o.store.record(v1, 'verifier', false, model, 'contradicted_by_reference');
       return 'verifier_lied';
     }
-    const ref = await this.referee(request, tokens), jr = this.judge(model, ref, observed);
+    const ref = await reference(), jr = evaluate(ref)?.verdict;
+    const mutual = r2 && this.compare(model, r1, r2);
+    if (j1 === 'fail' || j2 === 'fail' || jr === 'fail') {
+      this.o.log?.({spot: 'comparison', model, miner, sampled, thresholds: this.thresholds(model),
+        first: evaluate(r1), second: evaluate(r2), mutual, reference: evaluate(ref) });
+    }
     if (!ref) {
       // No reference: two independent verifiers that agree with each other and not with the miner settle it.
-      if (!model.startsWith('qwen/qwen4-35b-a3b') && j1 === 'fail' && j2 === 'fail' && this.judge(model, r1, r2!) === 'pass') {
+      if (!model.startsWith('qwen/qwen4-35b-a3b') && j1 === 'fail' && j2 === 'fail' && mutual?.verdict === 'pass') {
         await this.o.store.record(miner, 'spot', false, model, 'verifiers_confirmed_mismatch');
         await this.o.store.credit(v1, model); await this.o.store.credit(v2, model);
         this.o.onCaught?.(miner, model);
@@ -203,14 +226,14 @@ export class SpotChecker {
       await this.o.store.record(miner, 'spot', true, model, 'reference_cleared');
       let contradicted = false;
       for (const [v, j, sample] of [[v1, j1, r1], [v2, j2, r2]] as const) {
-        if (!v || j !== 'fail' || !sample || this.judge(model, ref, sample) !== 'fail') continue;
+        if (!v || j !== 'fail' || !sample || this.compare(model, ref, sample)?.verdict !== 'fail') continue;
         await this.o.store.record(v, 'verifier', false, model, 'contradicted_by_reference');
         contradicted = true;
       }
       return contradicted ? 'verifier_lied' : 'reference_agreed';
     }
     await this.o.store.record(miner, 'spot', false, model, 'reference_confirmed_mismatch');
-    for (const [v, r] of [[v1, r1], [v2, r2]] as const) if (v && r && this.judge(model, ref, r) === 'pass') await this.o.store.credit(v, model);
+    for (const [v, r] of [[v1, r1], [v2, r2]] as const) if (v && r && this.compare(model, ref, r)?.verdict === 'pass') await this.o.store.credit(v, model);
     this.o.onCaught?.(miner, model);
     return 'miner_caught';
   }
