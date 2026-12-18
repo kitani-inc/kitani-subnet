@@ -303,3 +303,53 @@ test('greedy() drops sampling knobs and keeps everything else', () => {
   expect(greedy({ model: 'm', temperature: 1.3, top_p: 0.9, top_k: 40, min_p: 0.1, seed: 3, frequency_penalty: 0.2 }))
     .toEqual({ model: 'm', temperature: 0, frequency_penalty: 0.2 });
 });
+
+test('Qwen3.8 sampling boundary is auditable across restarts without retaining customer data',async()=>{
+  const {SpotAudit}=await import('../src/spot-audit');
+  const {Database}=await import('bun:sqlite');
+  const {mkdtempSync,rmSync}=await import('node:fs');
+  const dir=mkdtempSync('/tmp/kitani-spot-'), path=dir+'/audit.sqlite';
+  let now=Date.now();
+  const audit=new SpotAudit(path,()=>now);
+  try {
+    const model='qwen/qwen3.8-27b-uncensored';
+    const hub=fakeHub({V1:'real',V2:'real'},['V1','V2']);
+    const s=fakeStore();
+    const checker=new SpotChecker({hub,store:s.store,rate:1,knownAnswerRate:0,
+      fingerprints:new Map([[model,{...fp,model,thresholds:{top1:.85,overlap:.85,distance:.25}}]]),
+      audit:(trace,outcome)=>audit.record(123,trace,outcome)});
+    // Two nearly tied alternatives swap at the fifth-place cutoff. All four
+    // leading probabilities are unchanged, and the customer samples the fifth.
+    const observed=gen('real');
+    observed[0].top[4]={token:'private-fifth-choice',logprob:observed[0].top[4].logprob+.0001};
+    observed[0].token=observed[0].top[4].token;
+    expect(await checker.check(model,req,'M','open',observed)).toBe('miner_caught');
+    expect(await checker.check(model,req,'N','open',gen('cheap'))).toBe('miner_caught');
+    expect(await checker.check(model,req,'P','open',gen('real'))).toBe('agreed');
+    audit.close();
+    const db=new Database(path,{readonly:true});
+    const rows=db.query('SELECT miner,outcome,evidence FROM spot_audit ORDER BY id').all() as any[];
+    db.close();
+    expect(rows).toHaveLength(3);
+    expect(JSON.stringify(rows)).not.toMatch(/private-fifth-choice|customer prompt|logprob|messages/);
+    const result=JSON.parse(rows[0].evidence);
+    expect(result.thresholds.overlap).toBe(.82);
+    expect(result.checks.filter((x:any)=>x.score?.sampledTailBoundary)).toHaveLength(4);
+    expect(result.checks[0].score).toMatchObject({compared:1,overlap:4/6,distance:0,outside:1});
+    expect(result.checks.at(-1)).toMatchObject({source:'mutual',score:{verdict:'pass'}});
+    expect(JSON.parse(rows[1].evidence).checks.some((x:any)=>x.score?.sampledTailBoundary)).toBe(false);
+    now+=15*86400000;
+    new SpotAudit(path,()=>now).close();
+    const reopened=new Database(path,{readonly:true});
+    expect(reopened.query('SELECT count(*) n FROM spot_audit').get()).toEqual({n:0});
+    reopened.close();
+  } finally {rmSync(dir,{force:true,recursive:true});}
+});
+
+test('audit storage failure never changes a spot result or leaks the error',async()=>{
+  const s=fakeStore(), events:unknown[]=[];
+  const checker=new SpotChecker({hub:fakeHub({V1:'real'},['V1']),store:s.store,rate:1,knownAnswerRate:0,
+    fingerprints:new Map(),audit:()=>{throw Error('private details')},log:e=>events.push(e)});
+  expect(await checker.check('m',req,'M','open',gen('real'))).toBe('agreed');
+  expect(events).toEqual([{spot:'audit_unavailable'}]);
+});

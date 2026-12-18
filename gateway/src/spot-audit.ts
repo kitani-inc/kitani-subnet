@@ -1,0 +1,56 @@
+import { Database } from 'bun:sqlite';
+import type { Outcome } from './spot';
+import type { Thresholds } from './verify';
+
+export type SpotScore = {
+  verdict?: 'pass'|'fail'|'short'; pass?: boolean; compared: number; overlap: number;
+  distance: number|null; outside?: number; sampledTailBoundary?: boolean;
+};
+export type SpotTrace = {
+  model: string; miner: string; sampled: boolean; thresholds: Thresholds;
+  checks: {source: 'peer'|'retry'|'mutual'|'reference'|'known'; verifier?: string; score: SpotScore|null}[];
+};
+export type SpotResult = Outcome|'error';
+const retention = 14 * 86_400_000;
+const limit = 50_000;
+
+// Project each field explicitly. Never serialize a request, check object, error or token.
+function project(trace: SpotTrace) {
+  const {top1,overlap,distance} = trace.thresholds;
+  return JSON.stringify({version:1, sampled:trace.sampled, thresholds:{top1,overlap,distance},
+    checks:trace.checks.map(({source, verifier, score})=>({source, verifier,
+      score:score && {verdict:score.verdict, pass:score.pass, compared:score.compared, overlap:score.overlap,
+        distance:score.distance, outside:score.outside, sampledTailBoundary:score.sampledTailBoundary}}))});
+}
+
+/** Private, bounded storage on the gateway's persistent capacity volume. */
+export class SpotAudit {
+  private db: Database;
+  private nextSweep = 0;
+  constructor(path:string, private now = Date.now) {
+    this.db = new Database(path,{create:true});
+    this.db.exec(`PRAGMA journal_mode=WAL;
+      PRAGMA synchronous=NORMAL;
+      PRAGMA busy_timeout=50;
+      CREATE TABLE IF NOT EXISTS spot_audit (
+        id INTEGER PRIMARY KEY, at_ms INTEGER NOT NULL, epoch INTEGER NOT NULL,
+        model TEXT NOT NULL, miner TEXT NOT NULL, outcome TEXT NOT NULL, evidence TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS spot_audit_miner ON spot_audit(miner,at_ms);
+      CREATE INDEX IF NOT EXISTS spot_audit_time ON spot_audit(at_ms);`);
+    this.sweep();
+  }
+  sweep() {
+    const now=this.now();
+    this.db.query('DELETE FROM spot_audit WHERE at_ms < ?').run(now-retention);
+    this.nextSweep=now+3_600_000;
+  }
+  record(epoch:number, trace:SpotTrace, outcome:SpotResult) {
+    if(this.now()>=this.nextSweep) this.sweep();
+    const {lastInsertRowid}=this.db.query('INSERT INTO spot_audit(at_ms,epoch,model,miner,outcome,evidence) VALUES(?,?,?,?,?,?)')
+      .run(this.now(),epoch,trace.model,trace.miner,outcome,project(trace));
+    const id=Number(lastInsertRowid);
+    if(id>limit) this.db.query('DELETE FROM spot_audit WHERE id<=?').run(id-limit);
+  }
+  close() { this.db.close(); }
+}

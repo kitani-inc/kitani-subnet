@@ -1,3 +1,4 @@
+import { SpotAudit } from './spot-audit';
 import {startLaunchWindows} from './launch';
 import { DS1214, validClass, startDeepSeekChecks } from './deepseek1214';
 import {moderateFreeBatch} from './free-moderation';
@@ -271,7 +272,16 @@ metrics.describe('kitani_subnet_spot_checks_total', 'Spot-check outcomes');
 for (const tier of ['private', 'open'] as const) metrics.gauge('kitani_subnet_miners', () => hub.stats()[tier], { tier });
 metrics.gauge('kitani_subnet_miners_pending', () => hub.stats().pending);
 metrics.gauge('kitani_subnet_active_streams', () => hub.stats().streams);
-const spot = new SpotChecker({ hub, store: epochs, fingerprints, rate: config.spotRate, knownAnswerRate: config.knownAnswerRate,
+let spotAudit: SpotAudit | undefined;
+if (config.production) {
+  try {
+    spotAudit = new SpotAudit('/var/lib/kitani-capacity/spot-audit.sqlite');
+    setInterval(() => {
+      try { spotAudit?.sweep(); } catch { console.warn('spot_audit_cleanup_failed'); }
+    }, 3_600_000).unref();
+  } catch { console.error('spot_audit_unavailable'); }
+}
+const spot = new SpotChecker({ audit: (trace,outcome) => spotAudit?.record(epochs.current(),trace,outcome), hub, store: epochs, fingerprints, rate: config.spotRate, knownAnswerRate: config.knownAnswerRate,
   reference, log: e => console.log(JSON.stringify(e)), onCaught: (miner, model) => hub.penalize(miner, model, 'spot_check_failed'),
   onOutcome: (outcome, model, tier) => metrics.inc('kitani_subnet_spot_checks_total', { outcome, model, tier }) });
 const minerUids = registryDisabled ? undefined : async () => {

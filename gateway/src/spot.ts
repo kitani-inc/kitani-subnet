@@ -1,3 +1,4 @@
+import type { SpotResult, SpotTrace } from './spot-audit';
 import type { Hub } from './hub';
 import type { Tier } from './identity';
 import { agreement, MIN_SPOT_POSITIONS, DEFAULT_THRESHOLDS, greedy, minerRequest, positionsFromChunks, probeBody, scoreAny, seededThresholds, type Fingerprint, type Position } from './verify';
@@ -40,6 +41,7 @@ export interface SpotOptions {
   reference?: (body: Record<string, unknown>) => Promise<unknown[]>;
   random?: () => number;
   log?: (event: Record<string, unknown>) => void;
+  audit?: (trace: SpotTrace, outcome: SpotResult) => void;
   onOutcome?: (outcome: Outcome, model: string, tier: Tier) => void;
   /** A confirmed cheat: the gateway stops routing that model to the miner. */
   onCaught?: (miner: string, model: string) => void;
@@ -60,7 +62,7 @@ export class SpotChecker {
     if (this.random() >= this.o.rate || observed.length < MIN_COMPARED) return;
     void this.check(model, request, miner, tier, observed)
       .then(outcome => this.o.onOutcome?.(outcome, model, tier))
-      .catch(e => this.o.log?.({ spot: 'error', error: String(e) }));
+      .catch(() => this.o.log?.({ spot: 'error' }));
   }
 
 
@@ -113,7 +115,18 @@ export class SpotChecker {
     if (a.outside > 0) verdict = sampled && a.overlap >= t.overlap && a.distance <= t.distance ? 'short' : 'fail';
     else if (a.compared >= MIN_COMPARED) verdict = a.pass ? 'pass' : 'fail';
     else verdict = a.overlap < t.overlap / 2 || a.distance > t.distance * 2 ? 'fail' : 'short';
-    return { verdict, compared: a.compared, overlap: a.overlap, distance: Number.isFinite(a.distance) ? a.distance : null,
+    // Diagnostic only. A sampled fifth choice may change membership at the
+    // cutoff even though the four leading choices agree on the shared prefix.
+    const sampledTailBoundary = sampled && verdict === 'fail' && a.outside === 1 &&
+      a.distance <= t.distance && trusted.slice(0,a.compared).every((p,i)=>{
+        const q = other[i];
+        if (p.top.length !== 5 || q.top.length !== 5) return false;
+        const ranked = (v: Position) => [...v.top].sort((x,y)=>y.logprob-x.logprob);
+        const left = ranked(p), right = ranked(q);
+        return left.slice(0,4).every((x,j)=>x.token===right[j].token) &&
+          (left.some(x=>x.token===q.token) || right[4].token===q.token);
+      });
+    return { verdict, sampledTailBoundary, compared: a.compared, overlap: a.overlap, distance: Number.isFinite(a.distance) ? a.distance : null,
       outside: a.outside, reason: a.reason };
   }
 
@@ -124,10 +137,24 @@ export class SpotChecker {
       const positions = positionsFromChunks(await this.o.reference(minerRequest(greedy(body), tokens)));
       return positions.length ? positions : null;
     }
-    catch (e) { this.o.log?.({ spot: 'reference_error', error: String(e) }); return null; }
+    catch { this.o.log?.({ spot: 'reference_error' }); return null; }
   }
 
   async check(model: string, request: Record<string, unknown>, miner: string, tier: Tier, observed: Position[]): Promise<Outcome> {
+    const trace: SpotTrace = {model, miner, thresholds:this.thresholds(model), checks:[],
+      sampled:request.temperature !== 0 && request.top_k !== 1};
+    let outcome: SpotResult = 'error';
+    try {
+      outcome = await this.decide(trace, request, tier, observed);
+      return outcome;
+    } finally {
+      try { this.o.audit?.(trace, outcome); }
+      catch { this.o.log?.({spot:'audit_unavailable'}); }
+    }
+  }
+
+  private async decide(trace:SpotTrace, request:Record<string,unknown>, tier:Tier, observed:Position[]):Promise<Outcome> {
+    const {model,miner,sampled}=trace;
     const verifiers = await this.candidates(model, miner, tier);
     const tokens = Math.min(SPOT_TOKENS, observed.length);
     const fp = this.o.fingerprints.get(model);
@@ -139,6 +166,7 @@ export class SpotChecker {
         if (!got || got.length < p.positions.length) return null;
         const score = scoreAny(fp, new Map([[p.id, got]]), [p.id]);
         const ref = [fp,...(fp.variants ?? [])].find(r => (r.hardware ?? 'primary') === score.reference);
+        trace.checks.push({source:'known',verifier:v,score});
         return {...score, thresholds: ref?.thresholds};
       };
       const first = await grade(probe);
@@ -167,7 +195,6 @@ export class SpotChecker {
     const topFive = (ps: Position[]) => ps.map(p => p.top.length <= 5 ? p :
       { token: p.token, top: [...p.top].sort((a,b) => b.logprob - a.logprob).slice(0,5) });
     const candidate = topFive(observed);
-    const sampled = request.temperature !== 0 && request.top_k !== 1;
     const evaluate = (sample: Position[] | null) => this.compare(model, sample, candidate, sampled);
     const replay = async (verifier: string | undefined) => {
       if (!verifier) return null;
@@ -176,14 +203,18 @@ export class SpotChecker {
         return result && topFive(result);
       };
       const sample = await run(), first = evaluate(sample);
+      trace.checks.push({source:'peer',verifier,score:first});
       if (first?.verdict !== 'fail') return sample;
       const retry = await run(), second = evaluate(retry);
+      trace.checks.push({source:'retry',verifier,score:second});
       this.o.log?.({spot: 'idle_verifier_retry', model, miner, verifier, first, second, verdict: second?.verdict ?? 'unavailable'});
       return retry;
     };
     const reference = async () => {
       const ref = await this.referee(request, tokens);
-      return ref && topFive(ref);
+      const result = ref && topFive(ref);
+      trace.checks.push({source:'reference',score:evaluate(result)});
+      return result;
     };
     const r1 = await replay(v1), j1 = evaluate(r1)?.verdict;
     if (j1 === 'pass') {
@@ -204,6 +235,7 @@ export class SpotChecker {
     }
     const ref = await reference(), jr = evaluate(ref)?.verdict;
     const mutual = r2 && this.compare(model, r1, r2);
+    if (mutual) trace.checks.push({source:'mutual',score:mutual});
     if (j1 === 'fail' || j2 === 'fail' || jr === 'fail') {
       this.o.log?.({spot: 'comparison', model, miner, sampled, thresholds: this.thresholds(model),
         first: evaluate(r1), second: evaluate(r2), mutual, reference: evaluate(ref) });

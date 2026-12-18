@@ -252,3 +252,27 @@ and use its audit_id with the exact registered hotkey and manually verified cold
 registry first. Never issue an exception based on UID alone. Set revoked_at to now() to cancel an unused
 exception. The portal checks ownership again at enablement. Both signed agreements are required.
 The first successful enable consumes the grant. An enabled key must be disabled separately to stop routing.
+
+### Private verifier audit
+
+Production stores spot-check summaries in `/var/lib/kitani-capacity/spot-audit.sqlite`
+on the existing `capacity_reviews` volume. Preserve that volume when replacing the gateway.
+Retention is 14 days with hourly cleanup and a 50,000-row cap. Monitor logs for
+`spot_audit_unavailable`, `audit_unavailable` and `spot_audit_cleanup_failed`.
+Audit failures leave scoring unchanged. No customer content, tokens, job IDs or IPs are stored.
+The existing ZDR exclusion still applies.
+
+For staff review, run this from the Compose directory with the production project selected.
+Use the public miner hotkey and epoch. Times are UTC at check completion.
+
+```sh
+docker compose exec -T gateway bun -e '
+  import {Database} from "bun:sqlite";
+  const db=new Database("/var/lib/kitani-capacity/spot-audit.sqlite",{readonly:true});
+  console.log(db.query("SELECT at_ms, model, outcome, evidence FROM spot_audit WHERE miner=? AND epoch=? ORDER BY at_ms DESC LIMIT 30").all(process.argv[1],Number(process.argv[2])));
+' "$HOTKEY" "$EPOCH"
+```
+
+The `sampledTailBoundary` marker means the leading four choices agreed while a sampled fifth
+choice fell outside the verifier's top five, with low distance on shared choices.
+It is a review signal only. It does not establish the cause or change the verdict.
