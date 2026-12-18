@@ -22,7 +22,13 @@ const recoveryPause = 'Hourly latency recovery limit reached.';
 // The relaxed bar is only for access to recovery trials. Roster selection
 // still evaluates the original bar and the entire paid evidence window.
 function latencyRecovery(c: V2Candidate, barMs: number) {
-  return !c.trialOnly && c.ttftP95Ms !== null && c.ttftP95Ms > barMs &&
+  if (c.trialOnly || c.ttftP95Ms === null) return false;
+  if (c.p95Seconds > V2.completionBarSeconds) {
+    // Test the recent sample against every normal gate. Never mutate the roster candidate.
+    return Number.isFinite(c.p95Seconds) && !!c.freshLoadPass && c.recentCompletionP95 !== undefined &&
+      !qualification({...c, p95Seconds: c.recentCompletionP95}, barMs);
+  }
+  return c.ttftP95Ms > barMs &&
     c.ttftMedianMs !== null && c.ttftMedianMs > 0 && c.ttftMedianMs <= barMs &&
     !qualification(c, barMs * 1.1);
 }

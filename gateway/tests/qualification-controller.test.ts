@@ -1,5 +1,5 @@
 import {test,expect} from 'bun:test';
-import {V2_POLICY,type V2Candidate,type V2Roster} from '../src/emissions-v2';
+import {qualification,V2_POLICY,type V2Candidate,type V2Roster} from '../src/emissions-v2';
 import {QualificationController,SN132_TRIAL_EPOCH,trialExclusion} from '../src/qualification-controller';
 import {PaidRostersV2} from '../src/roster-v2';
 import type {QualificationEvidence} from '../src/qualification-evidence';
@@ -101,4 +101,26 @@ test('latency recovery is capped across tiers, snapshot updates and settled evid
   stats.miners[0].completed=5;
   refresh(now);
   expect(picks(true,100)).toHaveLength(1);
+});
+
+test('completion recovery requires a clean recent sample and cannot award a seat',()=>{
+  const c={...candidate('a'),requests:440,success:1,p95Seconds:274.44,recentCompletionP95:29.4,
+    freshLoadPass:true,ttftP95Ms:660,ttftMedianMs:90};
+  expect(trialExclusion(c,new Set())).toBeNull();
+  expect(trialExclusion({...c,recentCompletionP95:180},new Set())).toBeNull();
+  expect(qualification(c)).toContain('completion time');
+  expect(c.p95Seconds).toBe(274.44);
+  expect(trialExclusion(c,new Set(['a']))).toBeTruthy();
+  for(const patch of [{recentCompletionP95:undefined},{recentCompletionP95:180.01},{recentCompletionP95:0},
+    {recentCompletionP95:NaN},{p95Seconds:Infinity},{p95Seconds:180},{freshLoadPass:false},
+    {unhealthy:true},{trialOnly:true},{ttftP95Ms:6001},{success:.98},{gpus:[]},{provenSlots:0}])
+    expect(trialExclusion({...c,...patch},new Set())).toBeTruthy();
+  const {plan,stats}=fixture(true);
+  stats.demand[0].count=200; // Full group permits ten trial opportunities, recovery permits six.
+  const controller=new QualificationController();
+  controller.update(plan,[c],new Map(),stats,now,300);
+  const picks=()=>Array.from({length:300},()=>controller.pick(model,false,new Set(['a']),now)).filter(Boolean);
+  expect(picks()).toHaveLength(6);
+  controller.update(plan,[{...c,p95Seconds:60,ttftP95Ms:6100}],new Map(),stats,now+1000,300);
+  expect(picks()).toHaveLength(0);
 });

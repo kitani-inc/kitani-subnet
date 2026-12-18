@@ -88,7 +88,7 @@ const linkedFilter = (sql: SQL, wallets: string[]) => sql`NOT EXISTS(SELECT 1 FR
 // Scan funded, non-miner-linked activity once per refresh. Only aggregates leave
 // Postgres. The per-model start includes registration and any proven carry-over.
 type EvidenceWindow = {hotkey: string; model: string; since: Date};
-async function weeklyEvidence(sql: SQL, now: number, wallets: string[], windows: EvidenceWindow[]) {
+export async function weeklyEvidence(sql: SQL, now: number, wallets: string[], windows: EvidenceWindow[]) {
   const from = new Date(now - WEEK_MS), end = new Date(now);
   const rows = await sql`WITH funded_jobs AS MATERIALIZED (
       SELECT job_id FROM subnet_funding_events GROUP BY job_id HAVING sum(delta)>0
@@ -96,7 +96,7 @@ async function weeklyEvidence(sql: SQL, now: number, wallets: string[], windows:
       SELECT s.job_id,s.hotkey,s.created_at,s.model,coalesce(s.zdr,false) zdr,s.normalized_ttft_ms ttft,s.region
       FROM subnet_served s JOIN funded_jobs USING(job_id) WHERE s.created_at>=${from}
     ), paid AS MATERIALIZED (
-      SELECT s.hotkey,s.model,s.zdr,s.created_at,s.ttft,s.region,j.status,k.user_id,
+      SELECT s.job_id,s.hotkey,s.model,s.zdr,s.created_at,s.ttft,s.region,j.status,k.user_id,
         coalesce(nullif(j.claimed_at,''),j.created_at)::timestamptz started,nullif(j.completed_at,'')::timestamptz ended
       FROM served s JOIN jobs j ON j.id=s.job_id JOIN api_keys k ON k.id=j.api_key_id
       WHERE j.charged_cost_usd>0 AND ${linkedFilter(sql, wallets)}
@@ -119,6 +119,17 @@ async function weeklyEvidence(sql: SQL, now: number, wallets: string[], windows:
         percentile_cont(.5) WITHIN GROUP(ORDER BY ttft) FILTER(WHERE region='US') us_p50,
         count(ttft)::int all_n,percentile_cont(.95) WITHIN GROUP(ORDER BY ttft) all_p95,percentile_cont(.5) WITHIN GROUP(ORDER BY ttft) all_p50
       FROM j GROUP BY hotkey,model
+    ), recent AS (
+      -- Only sort histories that miss the completion bar. Reuse the exact funded evidence window.
+      SELECT hotkey,model,percentile_cont(.95) WITHIN GROUP(ORDER BY extract(epoch FROM ended-started)) recent_p95
+      FROM (
+        SELECT hotkey,model,j.started,j.ended,j.status,
+          row_number() OVER (PARTITION BY hotkey,model ORDER BY j.created_at DESC,j.job_id DESC) rn
+        FROM j JOIN stats USING(hotkey,model)
+        WHERE stats.p95 > ${V2.completionBarSeconds} AND stats.requests >= ${V2.minRequests}
+      ) ranked WHERE rn <= ${V2.recoverySampleSize}
+      GROUP BY hotkey,model
+      HAVING count(*) FILTER(WHERE status='completed' AND ended>started) = ${V2.recoverySampleSize}
     ), ev AS (
       SELECT hotkey,model,started at,1 d FROM j WHERE ended>started AND status='completed'
       UNION ALL SELECT hotkey,model,ended,-1 FROM j WHERE ended>started AND status='completed'
@@ -141,7 +152,7 @@ async function weeklyEvidence(sql: SQL, now: number, wallets: string[], windows:
       SELECT model,zdr,max(active)::int peak,coalesce(max(active) FILTER(WHERE above>interval '7 days' * 0.01),0)::int p99
       FROM distribution GROUP BY model,zdr
     )
-    SELECT 'evidence' kind,to_jsonb(e) data FROM (SELECT stats.*,peaks.peak,daily.day_completed,daily.customers,daily.largest FROM stats LEFT JOIN peaks USING(hotkey,model) LEFT JOIN daily USING(hotkey,model)) e
+    SELECT 'evidence' kind,to_jsonb(e) data FROM (SELECT stats.*,recent.recent_p95,peaks.peak,daily.day_completed,daily.customers,daily.largest FROM stats LEFT JOIN recent USING(hotkey,model) LEFT JOIN peaks USING(hotkey,model) LEFT JOIN daily USING(hotkey,model)) e
     UNION ALL SELECT 'demand',to_jsonb(demand) FROM demand`;
   const evidence = new Map<string, any>(), measured = new Map<string, {p99:number; peak:number}>();
   for (const {kind,data} of rows) {
@@ -309,6 +320,7 @@ export async function rosterCandidatesV2(sql: SQL, live: readonly Live[], now: n
           dayCompleted:Number(e?.day_completed ?? 0), concentrated:Number(e?.day_completed)>0 && (Number(e.customers)<3 || Number(e.largest)*2>Number(e.day_completed)),
           lastCompletedAt: e?.last_completed ? new Date(e.last_completed).toISOString() : undefined, observedSlots: peak, attempts: Number(e?.attempts ?? 0),
           requests: Number((o.completedOnly ? e?.requests : e?.attempts) ?? 0), success: Number(e?.success ?? 0), p95Seconds: Number(e?.p95 ?? 0),
+          recentCompletionP95: e?.recent_p95 == null ? undefined : Number(e.recent_p95),
           uptime7d: Math.min(1, Number(row.up) / expected), sshPassRate: Number(row.ssh ?? 0), gpuWorkRate: Number(work ?? 0),
           ttftP95Ms: us ? Number(e.us_p95) : all ? Number(e.all_p95) : null, ttftMedianMs: us ? Number(e.us_p50) : all ? Number(e.all_p50) : null,
           latencyBasis: us ? 'us' : all ? 'all' : 'none', evidenceSince: (kept ? carriedSince! : regSince).toISOString(), evidenceCarried: kept, kyc, agreement: !!row.agreement, sshHistoryDays: Number(row.ssh_days ?? 0)};

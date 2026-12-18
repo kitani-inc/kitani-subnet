@@ -34,6 +34,8 @@ export const V2 = {
   ttftBarMs: 6_000,
   minTimedSamples: 20,
   minRequests: 100,
+  completionBarSeconds: 180,
+  recoverySampleSize: 50,
 } as const;
 
 export const epochsFor = (ms: number, epochMs: number) => Math.ceil(ms / epochMs);
@@ -123,7 +125,7 @@ export type V2Candidate = {
   /** Current production Sumsub verification and a signed operator agreement. */
   zdr: boolean;
   /** Peak customer concurrency over 7 days (display, and confirmation of an older load test). */
-  observedSlots: number; requests: number; success: number; p95Seconds: number;
+  observedSlots: number; requests: number; success: number; p95Seconds: number; recentCompletionP95?: number;
   /** Highest concurrency the gateway's own load test proved on the current hardware, and the GPU-class unit ceiling. */
   provenSlots: number; ceilingUnits: number; freshLoadPass?: boolean; loadTestedAt?: string | null; loadTestReason?: string | null;
   /** Start of the counted evidence window, and whether it reaches back before a same-class re-registration. */
@@ -140,7 +142,7 @@ export function qualification(c: V2Candidate, barMs: number = V2.ttftBarMs, reta
   if (c.unhealthy) return 'Recent dispatch failures above 1%.';
   if (!retainLowDemandZdr && !(c.requests >= V2.minRequests)) return `Accumulating eligible requests (${c.requests}/${V2.minRequests}).`;
   if ((!retainLowDemandZdr || (c.attempts ?? c.requests) > 0) && !(Number.isFinite(c.success) && c.success >= .99 && c.success <= 1)) return 'Completion below 99%.';
-  if ((!retainLowDemandZdr || (c.attempts ?? c.requests) > 0) && !(Number.isFinite(c.p95Seconds) && c.p95Seconds > 0 && c.p95Seconds <= 180)) return 'p95 completion time above 180 s.';
+  if ((!retainLowDemandZdr || (c.attempts ?? c.requests) > 0) && !(Number.isFinite(c.p95Seconds) && c.p95Seconds > 0 && c.p95Seconds <= V2.completionBarSeconds)) return 'p95 completion time above 180 s.';
   if (!(Number.isSafeInteger(c.provenSlots) && c.provenSlots >= 1)) return 'Awaiting a passing gateway load test.';
   if (!(unitsOf(c) > 0)) return 'No unit ceiling for the verified GPU class.';
   if (c.ttftP95Ms === null) return retainLowDemandZdr && c.requests < V2.minRequests ? undefined : `Awaiting ${V2.minTimedSamples} timed responses for the latency bar.`;

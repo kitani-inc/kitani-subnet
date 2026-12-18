@@ -283,6 +283,11 @@ ZDR permissions and health filters still take precedence.
 After collecting 100 requests and timing evidence, an unseated miner that
 misses only the p95 TTFT bar by at most 10% can still receive recovery trials.
 The median must meet the original bar and a full passing load test is required.
+An unseated miner failing only the seven-day completion-time bar can also
+receive recovery trials with a fresh full load-test pass if the latest 50
+eligible funded attempts all completed with valid durations and their p95
+is at most 180 seconds. The original TTFT bar must pass in this case.
+The two recovery paths share the same budget.
 The gateway allows up to six recovery picks per hotkey and model in a trailing
 hour across tiers, within the existing trial budget. It counts the greater of
 recent picks in memory and qualifying completions in that hour. Only settled

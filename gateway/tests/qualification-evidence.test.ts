@@ -70,3 +70,19 @@ test('registration cutoff only affects day stats and never shrinks observed hour
     onlineSeconds: 600, dayOnlineSeconds: 300});
   expect(miners.find(m => m.hotkey === 'a' && m.zdr)?.completed).toBe(1);
 });
+
+test('recovery uses only the latest 50 funded attempts within one miner/model history',async()=>{
+  const {weeklyEvidence}=await import('../src/roster-v2');
+  await sql.unsafe('ALTER TABLE jobs ADD COLUMN IF NOT EXISTS created_at text, ADD COLUMN IF NOT EXISTS claimed_at text, ADD COLUMN IF NOT EXISTS completed_at text');
+  await sql`INSERT INTO jobs(id,api_key_id,status,charged_cost_usd,created_at,completed_at)
+    SELECT 'rec-'||i,'one','completed',1,at::text,(at+make_interval(secs=>CASE WHEN i<=50 THEN 30 ELSE 275 END))::text
+    FROM (SELECT i,${ago(1)}::timestamptz-i*interval '1 minute' AS at FROM generate_series(0,110) i) s`;
+  await sql`INSERT INTO subnet_served(job_id,hotkey,model,epoch,usd,zdr,created_at)
+    SELECT id,'recover','model',1,1,false,created_at::timestamptz FROM jobs WHERE id LIKE 'rec-%'`;
+  await sql`INSERT INTO subnet_funding_events(job_id,delta,funded_at,occurred_at)
+    SELECT job_id,10,created_at,created_at FROM subnet_served WHERE hotkey='recover' AND job_id!='rec-0'`;
+  const sample=async()=> (await weeklyEvidence(sql,now,[],[{hotkey:'recover',model:'model',since:ago(120)}])).evidence.get('recover|model');
+  expect(await sample()).toMatchObject({requests:110,p95:275,recent_p95:30});
+  await sql`UPDATE jobs SET status='failed' WHERE id='rec-50'`;
+  expect((await sample()).recent_p95).toBeNull();
+});
