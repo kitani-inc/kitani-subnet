@@ -38,7 +38,7 @@ function rig() {
     sampler['complete'](peer.socket, result);
     sampler['verifier'].cancel(peer.socket);
   }
-  return { saved, sampler, miner, finish };
+  return { saved, sampler, miner, finish, advance: (ms: number) => { now += ms; } };
 }
 test('one common roster, unique live challenges, partial service coverage and cancellation', () => {
   const { saved, sampler, miner, finish } = rig();
@@ -93,4 +93,46 @@ test('only gateway-confirmed customer skips and live preemptions become neutral'
   sampler.interrupt(e.socket,true);
   finish(a,6); finish(b,3);
   expect(saved[0].busyHotkeys).toEqual(['c','paid']);
+});
+
+test('unpaid skips require gateway evidence on a supported busy peer and never duplicate paid skips', () => {
+  const { saved, sampler, miner } = rig();
+  sampler.start([
+    { ...miner('unpaid', true), unpaidBusy: true },
+    { ...miner('both', true), paidBusy: true, unpaidBusy: true },
+    { ...miner('unsupported', true), supportsWork: false, unpaidBusy: true },
+    miner('unknown', true),
+  ]);
+  expect(saved[0]).toMatchObject({ busyHotkeys: ['both'], unpaidBusyHotkeys: ['unpaid'], rates: {} });
+  const duplicate = { ...miner('same', true), unpaidBusy: true };
+  sampler.start([duplicate, duplicate]);
+  expect(saved[1].unpaidBusyHotkeys).toBeUndefined();
+});
+
+test('only a live unpaid preemption qualifies, even when cancelling the final challenge', () => {
+  const { saved, sampler, miner } = rig();
+  const a = miner('a'), b = miner('b'), c = miner('c'), d = miner('d'), e = miner('e');
+  sampler.start([a, b, c, d, e]);
+  sampler.receive(a.socket, { type: 'gpu_work_unavailable', nonce: a.frames[0].nonce });
+  sampler.receive(b.socket, { type: 'gpu_work_commit', nonce: b.frames[0].nonce, roots: ['invalid'] });
+  sampler.receive(c.socket, { type: 'gpu_work_commit', nonce: c.frames[0].nonce, roots: ['00'.repeat(32)] });
+  expect(c.frames[1].type).toBe('gpu_work_open');
+  for (const peer of [a, b, c]) sampler.interrupt(peer.socket, false, true);
+  sampler.interrupt(d.socket, true, true);
+  sampler.interrupt(e.socket, false, true);
+  sampler.interrupt(e.socket, false, true);
+  expect(saved).toHaveLength(1);
+  expect(saved[0]).toMatchObject({ busyHotkeys: ['d'], unpaidBusyHotkeys: ['e'], rates: {} });
+});
+
+test('unpaid preemptions cannot excuse expired, skewed or undelivered challenges', () => {
+  for (const ms of [GPU_WORK_MS, -1, 0]) {
+    const { saved, sampler, miner, advance } = rig();
+    const peer = miner('a');
+    if (ms === 0) peer.socket.send = () => 0;
+    sampler.start([peer]);
+    advance(ms);
+    sampler.interrupt(peer.socket, false, true);
+    expect(saved[0].unpaidBusyHotkeys).toBeUndefined();
+  }
 });

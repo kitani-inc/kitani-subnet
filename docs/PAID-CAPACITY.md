@@ -313,10 +313,11 @@ Valid candidates for a model and tier are ordered by:
 2. SSH-check pass history: passing active SSH checks divided by all active SSH checks in the last 7 days,
    compared in 1% steps;
 3. verified GPU-work rate: the share of the last 7 days' joint GPU-work rounds in which the hotkey produced
-   a verified rate, compared in 1% steps. A missed sample is excluded only when the gateway
-   recorded a GPU-work capable miner serving paid-priority customer traffic at sampling or interrupted
-   its pending challenge for that traffic. Free work, probes and miner-reported unavailability alone
-   receive no exemption. Unmarked historical rounds still count. The denominator is at least 25% of
+   a verified rate, compared in 1% steps. The gateway excludes misses for GPU-work capable miners
+   busy with paid customer traffic at sampling or interrupted by that traffic during a pending challenge.
+   Confirmed unpaid dispatches (free traffic, replays and probes) can excuse up to 2% of the remaining
+   rounds, rounded down. Only active work within 15 seconds of dispatch or a direct interruption counts.
+   A miner's own busy report alone earns no exemption. Unmarked historical rounds still count. The denominator is at least 25% of
    all rounds (rounded up) or 24 rounds, whichever is larger, capped at the total round count.
 
 Ties on all three are broken by:

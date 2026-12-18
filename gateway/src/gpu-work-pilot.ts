@@ -5,7 +5,7 @@ import type { GpuEpochComparison } from './gpu-work-shadow';
 
 export const CAPACITY_PILOT_VERSION = '0.2.5';
 
-export interface GpuCandidate { hotkey: string; socket: Socket; supportsWork: boolean; idle: boolean; paidBusy?: boolean; declaredDevices?: number }
+export interface GpuCandidate { hotkey: string; socket: Socket; supportsWork: boolean; idle: boolean; paidBusy?: boolean; unpaidBusy?: boolean; declaredDevices?: number }
 
 interface Member {
   hotkey: string;
@@ -111,7 +111,7 @@ export class GpuWorkPilot {
 
   receive(socket: Socket, frame: unknown) { return this.verifier.receive(socket, frame); }
 
-  interrupt(socket: Socket, _paidDispatch = false): void {
+  interrupt(socket: Socket, _paidDispatch = false, _unpaidDispatch = false): void {
     const round = this.active;
     if (!round?.members.has(socket) || round.interrupted) return;
     round.interrupted = true;

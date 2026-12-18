@@ -205,14 +205,19 @@ export async function carriedEvidence(sql: SQL, hotkey: string, gpus: unknown, r
   return {since, prior: new Map(prior.map((r: any) => [r.model, Number(r.proven)]))};
 }
 
-// Exclude only gateway-observed paid skips, retaining at least 24 opportunities or a quarter of all rounds
+// Cap additional unpaid skips at 2% after paid skips, retaining at least 24 opportunities or a quarter of all rounds
 // (or the entire history if shorter). Historical unannotated misses still count.
 export async function gpuWorkRate(sql:SQL, hotkey:string, now:number):Promise<number> {
-  const [row] = await sql`SELECT count(*) FILTER(WHERE hit)::float8 /
-      nullif(greatest(least(greatest(24,(count(*)+3)/4),count(*)),count(*) FILTER(WHERE hit OR NOT busy)),0) AS rate
-    FROM (SELECT jsonb_exists(coalesce(rates->'rates',rates),${hotkey}) AS hit,
-      coalesce(jsonb_exists(rates->'paid_busy_v1',${hotkey}),false) AS busy
-      FROM subnet_capacity_rounds WHERE observed_at>=${new Date(now-WEEK_MS)} AND observed_at<=${new Date(now)}) samples`;
+  const [row] = await sql`SELECT hits::float8 / nullif(greatest(floor_n, base - least(unpaid_skips, base/50)),0) AS rate
+    FROM (SELECT count(*) FILTER(WHERE hit) AS hits,
+      least(greatest(24,(count(*)+3)/4),count(*)) AS floor_n,
+      count(*) FILTER(WHERE hit OR NOT paid) AS base,
+      count(*) FILTER(WHERE NOT hit AND NOT paid AND unpaid) AS unpaid_skips
+      FROM (SELECT jsonb_exists(coalesce(rates->'rates',rates),${hotkey}) AS hit,
+        coalesce(jsonb_exists(rates->'paid_busy_v1',${hotkey}),false) AS paid,
+        coalesce(jsonb_exists(rates->'unpaid_busy_v1',${hotkey}),false) AS unpaid
+        FROM subnet_capacity_rounds WHERE observed_at>=${new Date(now-WEEK_MS)} AND observed_at<=${new Date(now)}) samples
+    ) totals`;
   return Number(row?.rate ?? 0);
 }
 

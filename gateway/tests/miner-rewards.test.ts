@@ -794,3 +794,21 @@ test('GPU work rank ignores known busy misses with bounded evidence and unchange
   expect(await gpuWorkRate(sql,'b',now)).toBe(1);
   expect(await gpuWorkRate(sql,'d',now)).toBe(.99);
 });
+
+test('unpaid busy skips are capped after paid skips and never remove hits or unmarked misses',async()=>{
+  const {gpuWorkRate}=await import('../src/roster-v2');
+  const now=Date.UTC(2045,0,1), ms=4320000;
+  for(let i=0;i<100;i++) {
+    await storeCapacityWindow(sql,{
+      started:now-i*ms/4,eligible:5,attempted:4,usable:true,
+      rates:i<70?{a:1,b:1,c:1,d:1,e:1}:{},
+      busyHotkeys:i>=99?['c','d']:undefined,
+      unpaidBusyHotkeys:i>=90?['a','c',...(i===99?['d']:[])]:i<70?['e']:undefined,
+    },ms);
+  }
+  expect(await gpuWorkRate(sql,'a',now)).toBe(70/98);
+  expect(await gpuWorkRate(sql,'b',now)).toBe(.7);
+  expect(await gpuWorkRate(sql,'c',now)).toBe(70/98);
+  expect(await gpuWorkRate(sql,'d',now)).toBe(70/99);
+  expect(await gpuWorkRate(sql,'e',now)).toBe(.7);
+});

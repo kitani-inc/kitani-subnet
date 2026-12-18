@@ -74,6 +74,7 @@ type DispatchPriority = { free: FreeEligibility } | "paid";
 interface DispatchTiming { promptTokens: number; first: () => void; draining: () => boolean; firstTokens?: (chunk: unknown) => number; delivered?: () => number; passiveTokens?: () => number | null }
 interface Stream {
   paidSession?: Session;
+  unpaid?: { session: Session; until: number };
   generated?: (chunk: unknown) => void;
   hotkey: string; chunks: unknown[]; done: boolean; error?: string;
   wake?: () => void; idle?: ReturnType<typeof setTimeout>;
@@ -706,12 +707,18 @@ export class Hub {
     const fleet = pilot.model === '*';
     // Gateway state only. A self-reported busy response is never an exemption.
     const busy = new Set<Session>();
-    for (const st of this.streams.values()) if (st.paidSession && !st.done) busy.add(st.paidSession);
+    const unpaid = new Set<Session>(), now = this.now();
+    for (const st of this.streams.values()) {
+      if (st.done) continue;
+      if (st.paidSession) busy.add(st.paidSession);
+      if (st.unpaid && now < st.unpaid.until) unpaid.add(st.unpaid.session);
+    }
     const candidates = [...this.byHotkey.values()].filter(s => s.state === 'serving' && !s.draining &&
       (fleet ? [...s.models.values()].some(m => m.verified) :
         s.tier === 'open' && !s.essayAudit && s.hello?.version === CAPACITY_PILOT_VERSION && s.models.get(pilot.model)?.verified))
       .map(s => ({hotkey: s.hello!.hotkey, socket: s.socket, supportsWork: s.hello!.gpu_work_v1 === true,
-        declaredDevices: s.hello!.gpu_work_devices, paidBusy: busy.has(s), idle: !s.essayAudit && [...s.models.values()].every(slot => !slot.holding && !slot.active)}));
+        declaredDevices: s.hello!.gpu_work_devices, paidBusy: busy.has(s),
+        unpaidBusy: !busy.has(s) && unpaid.has(s), idle: !s.essayAudit && [...s.models.values()].every(slot => !slot.holding && !slot.active)}));
     if (fleet) console.info(JSON.stringify({event: 'reward_capacity_roster', eligible: candidates.length,
       native: candidates.filter(c => c.supportsWork).length, idle_native: candidates.filter(c => c.supportsWork && c.idle).length}));
     pilot.start(candidates);
@@ -985,7 +992,9 @@ export class Hub {
       if (tap) (taps ??= []).push({tap,signal:watch.signal});
     }
     const paid = priority === 'paid' && !!timing && !capacityProbe && !spotReplay;
-    this.o.gpuWorkPilot?.interrupt(s.socket, paid);
+    // Untimed, unprioritized streams are internal checks. Never use the request body to classify work.
+    const unpaid = !!free || !!capacityProbe || spotReplay || (!timing && !priority);
+    if (!unpaid) this.o.gpuWorkPilot?.interrupt(s.socket, paid);
     const id = `srv_${++this.seq}_${Math.random().toString(36).slice(2, 10)}`;
     // A chunk carries at least one token; allow some extra (role, finish, empty keep-alive chunks).
     const maxChunks = Number(body.max_tokens ?? 4096) * 2 + 64;
@@ -1028,6 +1037,14 @@ export class Hub {
       let sentBytes: unknown;
       try { sentBytes = s.socket.send(frame); } catch { throw new Error('gateway_send'); }
       if (sentBytes === 0) throw new Error('gateway_send');
+      if (unpaid) {
+        // Require immediate delivery to the socket. Holds, queued writes and miner claims are insufficient.
+        const confirmed = typeof sentBytes === 'number' && Number.isFinite(sentBytes) && sentBytes > 0 &&
+          !st.done && !signal?.aborted && s.state === 'serving' && !s.draining && slot.verified && this.byHotkey.get(st.hotkey) === s;
+        // Never extend this window on miner chunks. A stalled stream cannot shelter future samples.
+        if (confirmed) st.unpaid = {session: s, until: this.now() + Math.min(timeout, 15_000)};
+        this.o.gpuWorkPilot?.interrupt(s.socket, false, confirmed);
+      }
       onSend?.(sentAt);
       dispatched = true;
       while (true) {

@@ -10,6 +10,7 @@ export interface CapacityWindow {
   partialVerified?: boolean;
   cappedHotkeys?: string[];
   busyHotkeys?: string[];
+  unpaidBusyHotkeys?: string[];
   rates: Record<string, number>;
 }
 
@@ -25,6 +26,8 @@ export class RewardCapacity {
     rates: Record<string, number>;
     cappedHotkeys: string[];
     busyHotkeys: string[];
+    unpaidBusyHotkeys: string[];
+    unanswered: Map<Socket, string>;
     localFailure: boolean;
     sending: boolean;
   };
@@ -42,13 +45,13 @@ export class RewardCapacity {
     const started = this.now();
     const ready = candidates.filter((c) => c.supportsWork && c.idle);
     const busyHotkeys = candidates.filter(c => c.supportsWork && !c.idle && c.paidBusy).map(c => c.hotkey);
-    if (
-      candidates.length > 256 ||
-      !ready.length ||
-      new Set(candidates.map((c) => c.hotkey)).size !== candidates.length
-    ) {
+    const unpaidBusyHotkeys = candidates.filter(c => c.supportsWork && !c.idle && !c.paidBusy && c.unpaidBusy).map(c => c.hotkey);
+    const valid = candidates.length <= 256 && new Set(candidates.map(c => c.hotkey)).size === candidates.length &&
+      new Set(candidates.map(c => c.socket)).size === candidates.length;
+    if (!valid || !ready.length) {
       this.save({ started, eligible: candidates.length, attempted: 0, usable: false, rates: {},
-        ...(!ready.length && busyHotkeys.length && candidates.length <= 256 && {busyHotkeys}) });
+        ...(valid && busyHotkeys.length && {busyHotkeys}),
+        ...(valid && unpaidBusyHotkeys.length && {unpaidBusyHotkeys}) });
       return;
     }
     const pending = new Map(ready.map((c) => [c.socket, c.hotkey]));
@@ -58,14 +61,18 @@ export class RewardCapacity {
       attempted: ready.length,
       pending,
       rates: {},
-      cappedHotkeys: [], busyHotkeys,
+      cappedHotkeys: [], busyHotkeys, unpaidBusyHotkeys, unanswered: new Map(),
       localFailure: false,
       sending: true,
     };
     const round = this.active;
     for (const { socket } of ready) {
       try {
-        if (!this.verifier.begin(socket, (f) => socket.send(JSON.stringify(f)))) {
+        if (!this.verifier.begin(socket, f => {
+          if (socket.send(JSON.stringify(f)) === 0) throw new Error('gpu_work_send_failed');
+          if (f.type === 'gpu_work_challenge') round.unanswered.set(socket, f.nonce);
+          else round.unanswered.delete(socket); // Opening a commitment is already past the work phase.
+        })) {
           round.localFailure = true;
           pending.delete(socket);
         }
@@ -83,20 +90,30 @@ export class RewardCapacity {
   receive(socket: Socket, frame: unknown) {
     return this.verifier.receive(socket, frame);
   }
-  interrupt(socket: Socket, paidDispatch = false) {
+  interrupt(socket: Socket, paidDispatch = false, unpaidDispatch = false) {
     const round = this.active;
     const key = round?.pending.get(socket);
-    // Capture only gateway preemption of an outstanding challenge, before
-    // cancel() synchronously completes it. A prior unavailable stays a miss.
-    if (paidDispatch && round && key && this.now() - round.started < GPU_WORK_MS)
-      round.busyHotkeys.push(key);
-    const nonce = this.verifier.cancel(socket);
-    if (nonce) {
+    const elapsed = round && this.now() - round.started;
+    // cancel() invokes complete() synchronously. Defer publication of the
+    // last result until we know which challenge actually got cancelled.
+    const sending = round?.sending;
+    if (round) round.sending = true;
+    try {
+      const nonce = this.verifier.cancel(socket);
+      if (!nonce) return;
+      if (round && key && elapsed !== undefined && elapsed >= 0 && elapsed < GPU_WORK_MS) {
+        if (paidDispatch) round.busyHotkeys.push(key);
+        else if (unpaidDispatch && round.unanswered.get(socket) === nonce)
+          round.unpaidBusyHotkeys.push(key);
+      }
       try {
         socket.send(JSON.stringify({ type: 'gpu_work_cancel', nonce }));
       } catch {
         /* The peer may have disconnected. Its sample has already been discarded. */
       }
+    } finally {
+      if (round) round.sending = !!sending;
+      this.finish();
     }
   }
   private complete(socket: Socket, result: GpuWorkResult) {
@@ -123,6 +140,7 @@ export class RewardCapacity {
       eligible: r.eligible,
       attempted: r.attempted,
       ...(r.busyHotkeys.length && {busyHotkeys:r.busyHotkeys.sort()}),
+      ...(!r.localFailure && r.unpaidBusyHotkeys.length && {unpaidBusyHotkeys:r.unpaidBusyHotkeys.sort()}),
       // Low coverage can still contain sound simultaneous evidence. A local verifier
       // failure or excessive dispatch skew compromises the whole sample.
       rates: r.localFailure || verified < 2 ? {} : r.rates,

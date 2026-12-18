@@ -13,7 +13,7 @@ function rig() {
     isRegistered: () => true, events: {check() {}}});
   function session(hotkey: string, opts = true, active = 0, version = '0.2.5') {
     const frames: Record<string, any>[] = [];
-    const socket = {send(data: string) {frames.push(JSON.parse(data));}, close() {}};
+    const socket = {send(data: string) {frames.push(JSON.parse(data)); return data.length;}, close() {}};
     hub.open(socket);
     const s = hub['sessions'].get(socket)!;
     s.hello = {type:'hello', hotkey, session_key:'', models:[{id:'m',max_concurrency:4}], tier:'open',
@@ -75,7 +75,7 @@ test('a real customer dispatch interrupts the trial before issuing work to the m
   const {hub,reports,session} = rig();
   const {socket,frames} = session('a');
   hub.sampleGpuWork();
-  const stream = hub.serve('a',{model:'m'});
+  const stream = hub.serve('a',{model:'m'},undefined,{promptTokens:1,first() {},draining:()=>false},'paid');
   const first = stream.next();
   expect(frames.slice(-2).map(f=>f.type)).toEqual(['gpu_work_cancel','serve']);
   await hub.message(socket, JSON.stringify({type:'done',id:frames.at(-1)!.id}));
@@ -301,11 +301,15 @@ test('dividing fixed completed work over ten keys or signing a larger device cou
   expect(clipped.samples.every(s => s.share_of_tested_work === null)).toBe(true);
 });
 
-test('only active paid customer sessions mark a sampling skip',async()=>{
+test('sampling distinguishes paid traffic from active free work and synthetic checks',async()=>{
   const {hub,pilot,session}=rig();
   const timing={promptTokens:100,first:()=>{},draining:()=>false};
   const busy:string[][]=[];
-  pilot.start=cs=>busy.push(cs.filter(c=>c.paidBusy).map(c=>c.hotkey));
+  const unpaid:string[][]=[];
+  pilot.start=cs=>{
+    busy.push(cs.filter(c=>c.paidBusy).map(c=>c.hotkey));
+    unpaid.push(cs.filter(c=>c.unpaidBusy).map(c=>c.hotkey));
+  };
   for(const name of ['paid','free','probe']){
     const {socket,frames}=session(name);
     const stream=hub.serve(name,{model:'m'},undefined,name==='probe'?undefined:timing,
@@ -317,4 +321,59 @@ test('only active paid customer sessions mark a sampling skip',async()=>{
   }
   hub.sampleGpuWork();
   expect(busy).toEqual([['paid'],[],[],[]]);
+  expect(unpaid).toEqual([[],['free'],['probe'],[]]);
+});
+
+test('unpaid overlap requires a recent live dispatch on the same session, never a hold or slot count', async()=>{
+  const {hub,pilot,session}=rig();
+  let now=1000;
+  hub['now']=()=>now;
+  const {socket,frames}=session('a');
+  session('busy',true,1);
+  hub['sessions'].get(socket)!.models.get('m')!.holding=true;
+  const overlaps:string[][]=[];
+  pilot.start=cs=>{ overlaps.push(cs.filter(c=>c.unpaidBusy).map(c=>c.hotkey)); };
+  hub.sampleGpuWork();
+  const ctrl=new AbortController();
+  const load=hub.serveLoadTest('a',{model:'m'},ctrl.signal).next();
+  hub.sampleGpuWork();
+  now+=15_000;
+  hub.sampleGpuWork();
+  await hub.message(socket,JSON.stringify({type:'done',id:frames.at(-1)!.id}));
+  await load;
+  const probe=hub.serveCapacityProbe('a',{model:'m'},ctrl.signal).next();
+  hub.sampleGpuWork();
+  ctrl.abort();
+  hub.sampleGpuWork();
+  await expect(probe).rejects.toThrow('cancelled');
+  const pending=hub.collect('a',{model:'m'});
+  session('a');
+  hub.sampleGpuWork();
+  await hub.message(socket,JSON.stringify({type:'done',id:frames.at(-1)!.id}));
+  await pending;
+  expect(overlaps).toEqual([[],['a'],[],['a'],[],[]]);
+});
+
+test('spot replay interrupts as unpaid only after a positive send',async()=>{
+  for(const result of [0,-1,1]){
+    const {hub,pilot,session}=rig();
+    session('origin');
+    const {socket,frames}=session('peer');
+    const calls:boolean[]=[];
+    pilot.interrupt=(_,paid,unpaid)=>{
+      expect(frames.at(-1)?.type).toBe('serve');
+      expect(paid).toBe(false);
+      calls.push(!!unpaid);
+    };
+    socket.send=data=>{frames.push(JSON.parse(data));return result;};
+    const pending=hub.collectIdlePeer('peer','origin','open',{model:'m'},10);
+    pilot.start=cs=>{expect(cs.some(c=>c.unpaidBusy)).toBe(result>0);};
+    hub.sampleGpuWork();
+    if(result===0) await expect(pending).rejects.toThrow('gateway_send');
+    else {
+      await hub.message(socket,JSON.stringify({type:'done',id:frames.at(-1)!.id}));
+      await pending;
+    }
+    expect(calls).toEqual(result===0?[]:[result>0]);
+  }
 });
