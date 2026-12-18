@@ -115,7 +115,7 @@ export class SpotChecker {
     if (a.outside > 0) verdict = sampled && a.overlap >= t.overlap && a.distance <= t.distance ? 'short' : 'fail';
     else if (a.compared >= MIN_COMPARED) verdict = a.pass ? 'pass' : 'fail';
     else verdict = a.overlap < t.overlap / 2 || a.distance > t.distance * 2 ? 'fail' : 'short';
-    // Diagnostic only. A sampled fifth choice may change membership at the
+    // A sampled fifth choice may change membership at the
     // cutoff even though the four leading choices agree on the shared prefix.
     const sampledTailBoundary = sampled && verdict === 'fail' && a.outside === 1 &&
       a.distance <= t.distance && trusted.slice(0,a.compared).every((p,i)=>{
@@ -123,8 +123,14 @@ export class SpotChecker {
         if (p.top.length !== 5 || q.top.length !== 5) return false;
         const ranked = (v: Position) => [...v.top].sort((x,y)=>y.logprob-x.logprob);
         const left = ranked(p), right = ranked(q);
-        return left.slice(0,4).every((x,j)=>x.token===right[j].token) &&
-          (left.some(x=>x.token===q.token) || right[4].token===q.token);
+        if (new Set(left.map(x=>x.token)).size !== 5 || new Set(right.map(x=>x.token)).size !== 5) return false;
+        // Bound each rank separately, including the two alternatives at the cutoff.
+        // Only the final sampled position can differ in membership.
+        if (!left.every((x,j)=>Math.abs(x.logprob-right[j].logprob) <= t.distance &&
+          (j===4 || x.token===right[j].token))) return false;
+        return i===a.compared-1
+          ? left[4].token!==right[4].token && q.token===right[4].token && p.token===left[0].token
+          : left[4].token===right[4].token && q.token===left[0].token;
       });
     return { verdict, sampledTailBoundary, compared: a.compared, overlap: a.overlap, distance: Number.isFinite(a.distance) ? a.distance : null,
       outside: a.outside, reason: a.reason };
@@ -239,6 +245,17 @@ export class SpotChecker {
     if (j1 === 'fail' || j2 === 'fail' || jr === 'fail') {
       this.o.log?.({spot: 'comparison', model, miner, sampled, thresholds: this.thresholds(model),
         first: evaluate(r1), second: evaluate(r2), mutual, reference: evaluate(ref) });
+    }
+    // Keep the normal independent replays and retries. Suppress a gate only
+    // when every failed comparison against the customer output is ambiguous.
+    // Never count the ambiguous result as successful work or verifier credit.
+    const failures = trace.checks.filter(x=>x.source!=='mutual' && x.score?.verdict==='fail');
+    if (model==='qwen/qwen3.8-27b-uncensored' && sampled &&
+        (request.top_k === undefined || request.top_k === -1 || request.top_k === 0 ||
+          (typeof request.top_k === 'number' && request.top_k >= 5)) &&
+        failures.length && failures.every(x=>x.score?.sampledTailBoundary) &&
+        (jr==='fail' || (!ref && j1==='fail' && j2==='fail' && mutual?.verdict==='pass'))) {
+      return 'inconclusive';
     }
     if (!ref) {
       // No reference: two independent verifiers that agree with each other and not with the miner settle it.

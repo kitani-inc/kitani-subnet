@@ -17,7 +17,7 @@ const limit = 50_000;
 // Project each field explicitly. Never serialize a request, check object, error or token.
 function project(trace: SpotTrace) {
   const {top1,overlap,distance} = trace.thresholds;
-  return JSON.stringify({version:1, sampled:trace.sampled, thresholds:{top1,overlap,distance},
+  return JSON.stringify({version:2, sampled:trace.sampled, thresholds:{top1,overlap,distance},
     checks:trace.checks.map(({source, verifier, score})=>({source, verifier,
       score:score && {verdict:score.verdict, pass:score.pass, compared:score.compared, overlap:score.overlap,
         distance:score.distance, outside:score.outside, sampledTailBoundary:score.sampledTailBoundary}}))});

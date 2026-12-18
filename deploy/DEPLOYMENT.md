@@ -275,4 +275,9 @@ docker compose exec -T gateway bun -e '
 
 The `sampledTailBoundary` marker means the leading four choices agreed while a sampled fifth
 choice fell outside the verifier's top five, with low distance on shared choices.
-It is a review signal only. It does not establish the cause or change the verdict.
+Version 1 recorded this for review only. In version 2, Qwen3.8 spot checks with only
+this narrow disagreement across failed comparisons return inconclusive instead of
+gating the miner. This requires five distinct choices, matching leading ranks,
+close log probabilities at every rank and a single cutoff change at divergence.
+Retries and reference checks still run. Other models retain their existing rules.
+An inconclusive result grants no spot pass or verifier credit.

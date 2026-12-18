@@ -323,7 +323,9 @@ test('Qwen3.8 sampling boundary is auditable across restarts without retaining c
     const observed=gen('real');
     observed[0].top[4]={token:'private-fifth-choice',logprob:observed[0].top[4].logprob+.0001};
     observed[0].token=observed[0].top[4].token;
-    expect(await checker.check(model,req,'M','open',observed)).toBe('miner_caught');
+    expect(await checker.check(model,req,'M','open',observed)).toBe('inconclusive');
+    expect(s.records).toEqual([]);
+    expect(s.credits).toEqual([]);
     expect(await checker.check(model,req,'N','open',gen('cheap'))).toBe('miner_caught');
     expect(await checker.check(model,req,'P','open',gen('real'))).toBe('agreed');
     audit.close();
@@ -333,6 +335,8 @@ test('Qwen3.8 sampling boundary is auditable across restarts without retaining c
     expect(rows).toHaveLength(3);
     expect(JSON.stringify(rows)).not.toMatch(/private-fifth-choice|customer prompt|logprob|messages/);
     const result=JSON.parse(rows[0].evidence);
+    expect(rows[0].outcome).toBe('inconclusive');
+    expect(result.version).toBe(2);
     expect(result.thresholds.overlap).toBe(.82);
     expect(result.checks.filter((x:any)=>x.score?.sampledTailBoundary)).toHaveLength(4);
     expect(result.checks[0].score).toMatchObject({compared:1,overlap:4/6,distance:0,outside:1});
@@ -352,4 +356,49 @@ test('audit storage failure never changes a spot result or leaks the error',asyn
     fingerprints:new Map(),audit:()=>{throw Error('private details')},log:e=>events.push(e)});
   expect(await checker.check('m',req,'M','open',gen('real'))).toBe('agreed');
   expect(events).toEqual([{spot:'audit_unavailable'}]);
+});
+
+test('Qwen3.8 isolated sampled cutoff is neutral with or without a reference',async()=>{
+  const model='qwen/qwen3.8-27b-uncensored';
+  for (const reference of [true,false]) {
+    const hub=fakeHub({V1:'real',V2:'real'},['V1','V2']), s=fakeStore();
+    let caught=0;
+    const checker=new SpotChecker({hub,store:s.store,rate:1,knownAnswerRate:0,fingerprints:new Map(),
+      reference:reference ? async()=>asChunks(gen('real')) : undefined,onCaught:()=>caught++});
+    const observed=gen('real');
+    observed[0].token=observed[0].top[4].token='tied-fifth';
+    expect(await checker.check(model,req,'M','open',observed)).toBe('inconclusive');
+    expect(caught).toBe(0);
+    expect(s.records).toEqual([]);
+    expect(s.credits).toEqual([]);
+    expect(hub.calls).toHaveLength(4);
+  }
+});
+
+test('sampled boundary exception never covers greedy, malformed or materially different output',async()=>{
+  const model='qwen/qwen3.8-27b-uncensored';
+  for(const scenario of ['greedy','top1','top4','duplicate','other-model','large-gap','different-leader','unrelated','missing']) {
+    const hub=fakeHub({V1:'real',V2:'real'},['V1','V2']), s=fakeStore();
+    const observed=gen('real'), first=observed[0];
+    first.token=first.top[4].token='tied-fifth';
+    if(scenario==='duplicate') first.top[3].token=first.top[2].token;
+    if(scenario==='large-gap') first.top[4].logprob-=2;
+    if(scenario==='different-leader') first.top[0].token='other';
+    if(scenario==='unrelated') first.token='outside-both';
+    if(scenario==='missing') first.top.pop();
+    const request={...req,temperature:scenario==='greedy'?0:.7,top_k:scenario==='top1'?1:scenario==='top4'?4:10};
+    const id=scenario==='other-model'?'m':model;
+    const checker=new SpotChecker({hub,store:s.store,rate:1,knownAnswerRate:0,
+      fingerprints:new Map([[id,{...fp,model:id,thresholds:{top1:.85,overlap:.85,distance:.25}}]])});
+    expect(await checker.check(id,request,'M','open',observed),scenario).toBe('miner_caught');
+    expect(s.records[0][2]).toBe(false);
+  }
+});
+
+test('a contradictory reference still gates when peers saw only a cutoff disagreement',async()=>{
+  const model='qwen/qwen3.8-27b-uncensored', observed=gen('real'), s=fakeStore();
+  observed[0].token=observed[0].top[4].token='tied-fifth';
+  const hub=fakeHub({V1:'real',V2:'real'},['V1','V2']);
+  expect(await make(hub,s.store,'different').check(model,req,'M','open',observed)).toBe('miner_caught');
+  expect(s.records[0][3]).toBe('reference_confirmed_mismatch');
 });
