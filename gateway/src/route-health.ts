@@ -1,6 +1,13 @@
-/** Recent settled dispatch attempts by miner/model. Only timestamps and outcomes are retained. */
+/** Recent settled dispatch attempts by miner/model. Only timing and bounded outcome categories are retained. */
 export class RouteHealth {
-  private hours = new Map<string,{hour:number;attempts:number;failed:number;timed:number;totalMs:number}[]>();
+  private hours = new Map<string,{hour:number;attempts:number;failed:number;timed:number;totalMs:number;reasons:Record<string,number>}[]>();
+  failureReasons(key:string) {
+    const cutoff=Math.floor(this.now()/3_600_000)-24;
+    const result:Record<string,number>={};
+    for(const bucket of this.hours.get(key)??[]) if(bucket.hour>cutoff)
+      for(const [name,count] of Object.entries(bucket.reasons)) result[name]=(result[name]??0)+count;
+    return result;
+  }
   qualification(key:string) {
     const currentHour=Math.floor(this.now()/3_600_000);
     let attempts=0, failed=0, timed=0, totalMs=0;
@@ -8,21 +15,25 @@ export class RouteHealth {
       if(bucket.hour<=currentHour-24)continue;
       attempts+=bucket.attempts; failed+=bucket.failed; timed+=bucket.timed; totalMs+=bucket.totalMs;
     }
-    return {attempts, failed, failure_rate:attempts?failed/attempts:null, service_ms:timed>=5?totalMs/timed:null,deprioritized:attempts>=20&&failed/attempts>.01};
+    return {attempts, failed, failure_rate:attempts?failed/attempts:null, service_ms:timed>=5?totalMs/timed:null,deprioritized:attempts>=20 ? failed/attempts>.01 : attempts>=5 && failed*2>=attempts};
   }
   private pairs = new Map<string, {at: number; timeout: boolean; error: boolean; tps?: number; serviceMs?: number}[]>();
   constructor(private now = Date.now) {}
 
-  record(key: string, timeout: boolean, error = false, tps?: number, ttft?: number) {
+  record(key: string, timeout: boolean, error = false, tps?: number, ttft?: number, reason?: string) {
     const now = this.now();
     const hour=Math.floor(now/3_600_000), hours=this.hours.get(key)??[];
     let bucket=hours[hours.length-1];
     if(!bucket||bucket.hour!==hour){
-      bucket={hour,attempts:0,failed:0,timed:0,totalMs:0};hours.push(bucket);
+      bucket={hour,attempts:0,failed:0,timed:0,totalMs:0,reasons:{}};hours.push(bucket);
       while(hours[0].hour<=hour-24)hours.shift();
     }
     bucket.attempts++;
-    if(error||timeout)bucket.failed++;
+    if(error||timeout) {
+      bucket.failed++;
+      const label=reason ? dispatchReason(new Error(reason)) : timeout ? 'miner_timeout' : 'miner_error';
+      bucket.reasons[label]=(bucket.reasons[label]??0)+1;
+    }
     if(!error&&!timeout&&tps&&tps>0&&ttft!==undefined&&Number.isFinite(ttft)){
       bucket.timed++;bucket.totalMs+=ttft+32000/tps;
     }
@@ -64,4 +75,23 @@ export function median(values: number[]): number | null {
 export function decodeRate(tokens: number, durationMs: number): number | undefined {
   if (!Number.isFinite(tokens) || tokens < 8 || !Number.isFinite(durationMs) || durationMs < 100) return;
   return 1000 * tokens / durationMs;
+}
+
+
+// No upstream message, customer identifier, prompt or generated text in diagnostics.
+export function dispatchReason(error: unknown) {
+  const message = error instanceof Error ? error.message : '';
+  if (/^miner_error:upstream_[45]\d\d$/.test(message)) return message.slice('miner_error:'.length);
+  if (message.startsWith('miner_error:')) return 'miner_error';
+  switch (message) {
+    case 'bad_chunk': case 'stream_limit': case 'miner_timeout': case 'stream_deadline':
+    case 'miner_disconnected': case 'empty_stream': case 'gateway_send': case 'gateway_stall':
+      return message;
+    default: return 'dispatch_unavailable';
+  }
+}
+
+// A late timer means the gateway itself couldn't enforce its deadline on time.
+export function deadlineReason(reason:'miner_timeout'|'stream_deadline', due:number, now:number) {
+  return now - due >= 1000 ? 'gateway_stall' : reason;
 }

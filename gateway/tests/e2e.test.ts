@@ -1341,3 +1341,29 @@ test('1214 signed open session waits for matching SSH, promotes via fingerprint 
     o.fingerprints.delete(DS1214);delete o.gpuWorkPilot;delete o.launchOpen;delete o.deepSeekReady;
   }
 });
+
+test('mixed input refusals are corroborated on exhaustion, even across a server error',async()=>{
+  const miners=await Promise.all([400,500,422].map(rejectOnTraffic=>join_({...honest,rejectOnTraffic})));
+  const order=miners.map(x=>x.m.hotkey);
+  const pick=spyOn(hub,'pick').mockImplementation(()=>order.shift()??null);
+  try {
+    expect((await chat(msg)).status).toBe(400);
+    expect(miners.map(({m})=>hub.qualificationQuality(m.hotkey,MODEL).failed)).toEqual([0,1,0]);
+  } finally {pick.mockRestore();}
+});
+
+test('successful third dispatch leaves both differing refusals chargeable',async()=>{
+  const miners=await Promise.all([400,422,undefined].map(rejectOnTraffic=>join_({...honest,rejectOnTraffic})));
+  const order=miners.map(x=>x.m.hotkey);
+  const pick=spyOn(hub,'pick').mockImplementation(()=>order.shift()??null);
+  try {
+    expect((await chat(msg)).status).toBe(200);
+    expect(miners.map(({m})=>hub.qualificationQuality(m.hotkey,MODEL).failed)).toEqual([1,1,0]);
+  } finally {pick.mockRestore();}
+});
+
+test('all miners returning 500 still count individually',async()=>{
+  const miners=await Promise.all([1,2,3].map(()=>join_({...honest,rejectOnTraffic:500})));
+  expect((await chat(msg)).status).toBe(429);
+  expect(miners.map(({m})=>hub.qualificationQuality(m.hotkey,MODEL).failed)).toEqual([1,1,1]);
+});

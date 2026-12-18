@@ -4,7 +4,7 @@ import { isBlockedMiner } from './miner-bans';
 import { PassivePair, type StreamTap } from './passive-pair';
 import { CAPACITY_PILOT_VERSION, type GpuWorkPilot } from './gpu-work-pilot';
 import type { CapacitySlot } from './pair-checks';
-import { RouteHealth, generatedDelta, decodeRate, median } from './route-health';
+import { RouteHealth, deadlineReason, generatedDelta, decodeRate, median } from './route-health';
 import type { OpenDevicePilot } from './open-device-pilot';
 import { RECOMMENDED_MINER_VERSION, Challenges, verifyHello, type Hello, type Tier } from './identity';
 import { confirmedAttestationFailure, type Attestor, type AttestationFrame, type Verdict } from './attestation';
@@ -751,7 +751,7 @@ export class Hub {
       dispatch_qualification: Object.fromEntries([...s.models].filter(([, m]) => m.verified).map(([id]) => {
         const {attempts, failed, failure_rate, deprioritized} = this.routeHealth.qualification(s.hello!.hotkey+'|'+id);
         const limit = this.contextLimit(s.hello!.hotkey,id);
-        return [id,{attempts, failed, failure_rate, deprioritized, effective_context:Number.isFinite(limit)?limit:null}];
+        return [id,{attempts, failed, failure_rate, deprioritized, failure_reasons:this.routeHealth.failureReasons(s.hello!.hotkey+'|'+id), effective_context:Number.isFinite(limit)?limit:null}];
       })),
       slots: Object.fromEntries([...s.models].filter(([, m]) => m.verified).map(([id, m]) => [id, { max: m.max, active: m.active }])) }));
   }
@@ -903,7 +903,9 @@ export class Hub {
   }
 
   /** A request-shaped rejection that no other miner confirmed: count it as an ordinary dispatch failure. */
-  dispatchFault(hotkey: string, model: string) { this.routeHealth.record(hotkey + '|' + model, false, true); }
+  dispatchFault(hotkey: string, model: string, status: string) {
+    this.routeHealth.record(hotkey + '|' + model, false, true, undefined, undefined, 'miner_error:upstream_'+status);
+  }
 
   // Only used after verified capacity. An empty approval set denies every ZDR fallback.
   launchEnabled(model:string) { return this.o.launchOpen?.(model) === true; }
@@ -988,7 +990,8 @@ export class Hub {
     // A chunk carries at least one token; allow some extra (role, finish, empty keep-alive chunks).
     const maxChunks = Number(body.max_tokens ?? 4096) * 2 + 64;
     const st: Stream = { paidSession: paid ? s : undefined, hotkey: s.hello!.hotkey, chunks: [], done: false, queued: 0, bytes: 0, count: 0, maxChunks, sizes: [] };
-    const deadline = setTimeout(() => { if (!st.done) { st.done = true; st.error = 'stream_deadline'; cancel(); st.wake?.(); } }, STREAM_DEADLINE_MS);
+    const due = performance.now() + STREAM_DEADLINE_MS;
+    const deadline = setTimeout(() => { if (!st.done) { st.done = true; st.error = deadlineReason('stream_deadline', due, performance.now()); cancel(); st.wake?.(); } }, STREAM_DEADLINE_MS);
     this.streams.set(id, st); slot.active++; slot.starts = (slot.starts ?? 0) + 1;
     if (!capacityProbe) s.ordinaryStarts = (s.ordinaryStarts ?? 0) + 1;
     if (!free && timing) slot.customerStarts = (slot.customerStarts ?? 0) + 1;
@@ -1021,7 +1024,10 @@ export class Hub {
       const mark = capacityProbe === true && s.hello?.serving_probe_v1 ? {capacity_probe:true} : {};
       const frame = JSON.stringify({ type: 'serve', id, body, ...mark });
       const sentAt = performance.now();
-      s.socket.send(frame);
+      // Bun returns zero if the frame was dropped. Negative means queued under backpressure.
+      let sentBytes: unknown;
+      try { sentBytes = s.socket.send(frame); } catch { throw new Error('gateway_send'); }
+      if (sentBytes === 0) throw new Error('gateway_send');
       onSend?.(sentAt);
       dispatched = true;
       while (true) {
@@ -1035,21 +1041,22 @@ export class Hub {
         if (st.done) { if (st.error) throw new Error(st.error); finished = true; return; }
         await new Promise<void>(resolve => {
           st.wake = resolve;
-          st.idle = setTimeout(() => { st.done = true; st.error = 'miner_timeout'; cancel(); resolve(); }, timeout);
+          const idleDue = performance.now() + timeout;
+          st.idle = setTimeout(() => { if (st.done) return; st.done = true; st.error = deadlineReason('miner_timeout', idleDue, performance.now()); cancel(); resolve(); }, timeout);
         });
         clearTimeout(st.idle); st.wake = undefined;
       }
     } finally {
       if (taps) for (const t of taps) if (!t.signal.aborted) t.tap.end(finished && !st.error && !signal?.aborted);
-      if (!free && timing && dispatched && st.done && !signal?.aborted && !timing.draining()) {
+      if (!free && timing && dispatched && st.done && st.error !== 'gateway_stall' && !signal?.aborted && !timing.draining()) {
         const timeout = st.error === 'miner_timeout' || st.error === 'stream_deadline';
         const error = st.error === 'miner_disconnected' || st.error?.startsWith('miner_error:') || st.error === 'bad_chunk' || st.error === 'stream_limit';
         // A request-shaped rejection (400/413/422) may be the customer's fault. The caller decides, and records a miner
-        // fault through dispatchFault() unless another miner returns the same status for the same request.
-        if (clientRejection(st.error) && !finished) { /* judged by the caller */ } else {
+        // fault through dispatchFault() unless corroborated by another miner before output.
+        if (clientRejection(st.error) && !firstAt && !finished) { /* judged by the caller */ } else {
         const tps = finished && firstAt && lastAt > firstAt && timing.delivered ? decodeRate(timing.delivered() - firstTokens, lastAt-firstAt) : undefined;
         const normalized = (firstAt-sent) / (1 + Math.max(0,timing.promptTokens-1000)/4000);
-        this.routeHealth.record(st.hotkey + '|' + body.model, timeout, !!error, tps, normalized);
+        this.routeHealth.record(st.hotkey + '|' + body.model, timeout, !!error, tps, normalized, st.error);
         }
       }
       signal?.removeEventListener('abort', abort);
