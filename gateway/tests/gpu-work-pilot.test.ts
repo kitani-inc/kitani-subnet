@@ -27,6 +27,18 @@ function rig() {
   return {hub,pilot,reports,session};
 }
 
+test('0.2.6 miners participate alongside 0.2.5 without accepting unknown versions', () => {
+  const {hub, session} = rig();
+  const a = session('baseline'), b = session('updated', true, 0, '0.2.6');
+  const future = session('future', true, 0, '0.2.7');
+  expect(hub.idleCapacitySlots().map(s => s.hotkey).sort()).toEqual(['baseline','updated']);
+  hub.sampleGpuWork();
+  expect(a.frames[1]?.type).toBe('gpu_work_challenge');
+  expect(b.frames[1]?.type).toBe('gpu_work_challenge');
+  expect(future.frames).toHaveLength(1);
+  hub.close(b.socket);
+});
+
 test('pilot starts capable sessions together, records coverage and drops the comparison when a peer disconnects', () => {
   const {hub, reports, session} = rig();
   const a = session('a'), b = session('b'), old = session('old', true, 0, '0.2.4');

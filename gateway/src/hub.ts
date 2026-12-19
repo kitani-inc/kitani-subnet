@@ -3,7 +3,7 @@ import { DS1214, operatorAllowed, validSize } from './deepseek1214';
 import { rosterPreference, type RoutedMember } from './paid-roster';
 import { isBlockedMiner } from './miner-bans';
 import { PassivePair, type StreamTap } from './passive-pair';
-import { CAPACITY_PILOT_VERSION, type GpuWorkPilot } from './gpu-work-pilot';
+import { CAPACITY_PILOT_VERSION, supportsCapacityPilot, type GpuWorkPilot } from './gpu-work-pilot';
 import type { CapacitySlot } from './pair-checks';
 import { RouteHealth, deadlineReason, generatedDelta, decodeRate, median } from './route-health';
 import type { OpenDevicePilot } from './open-device-pilot';
@@ -716,7 +716,7 @@ export class Hub {
     }
     const candidates = [...this.byHotkey.values()].filter(s => s.state === 'serving' && !s.draining &&
       (fleet ? [...s.models.values()].some(m => m.verified) :
-        s.tier === 'open' && !s.essayAudit && s.hello?.version === CAPACITY_PILOT_VERSION && s.models.get(pilot.model)?.verified))
+        s.tier === 'open' && !s.essayAudit && supportsCapacityPilot(s.hello?.version) && s.models.get(pilot.model)?.verified))
       .map(s => ({hotkey: s.hello!.hotkey, socket: s.socket, supportsWork: s.hello!.gpu_work_v1 === true,
         declaredDevices: s.hello!.gpu_work_devices, paidBusy: busy.has(s),
         unpaidBusy: !busy.has(s) && unpaid.has(s), idle: !s.essayAudit && [...s.models.values()].every(slot => !slot.holding && !slot.active)}));
@@ -741,7 +741,7 @@ export class Hub {
   idleCapacitySlots(): CapacitySlot[] {
     const slots: CapacitySlot[] = [];
     for (const s of this.byHotkey.values()) {
-      if (s.tier !== 'open' || s.state !== 'serving' || s.draining || s.essayAudit || s.hello?.version !== CAPACITY_PILOT_VERSION ||
+      if (s.tier !== 'open' || s.state !== 'serving' || s.draining || s.essayAudit || !supportsCapacityPilot(s.hello?.version) ||
           [...s.models.values()].some(slot => slot.holding || slot.active > 0)) continue;
       for (const [model, slot] of s.models) {
         if (slot.verified && slot.max >= 2)
@@ -948,7 +948,7 @@ export class Hub {
       throw new Error('miner_unavailable');
     const eligible = essayAudit
       ? session.essayAudit?.controller.signal === essayAudit && !essayAudit.aborted && session.hello?.serving_probe_v1 === true
-      : session.hello?.version === CAPACITY_PILOT_VERSION && !session.essayAudit;
+      : supportsCapacityPilot(session.hello?.version) && !session.essayAudit;
     if (!eligible || signal.aborted)
       throw new Error('miner_unavailable');
     return this.run(session, body, signal, undefined, true);

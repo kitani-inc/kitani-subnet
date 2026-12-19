@@ -16,7 +16,7 @@ import { RewardCapacity } from './reward-capacity';
 import { rewardMode, quoteNextEpoch, storeCapacityWindow } from './miner-rewards';
 import { randomBytes, randomInt } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
-import { CAPACITY_PILOT_VERSION, configureGpuWork, GpuWorkPilot } from './gpu-work-pilot';
+import { CAPACITY_PILOT_VERSION, supportsCapacityPilot, configureGpuWork, GpuWorkPilot } from './gpu-work-pilot';
 import { gpuShadowReporter } from './gpu-work-shadow';
 import { startCapacityAudit, type AuditPair } from './capacity-audit';
 import { runEssayPair, skippedEssay } from './essay-audit';
@@ -614,7 +614,7 @@ if (probeKeys.length || automaticPairs) {
     }
     const slotFor = (key: string) => {
       const state = hub.supportState(key);
-      return state?.version === CAPACITY_PILOT_VERSION && state.serving && !state.draining ? state.models.find(m => m.id === model) : undefined;
+      return state && supportsCapacityPilot(state.version) && state.serving && !state.draining ? state.models.find(m => m.id === model) : undefined;
     };
     const sampled = pair?.mode === 'sampled_inference_pair';
     const states = keys.map(key => hub.capacityObservation(key));
