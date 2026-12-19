@@ -375,18 +375,29 @@ export class Epochs {
 
   private async catchUp(target: number) {
     if (target < 0) return;
-    const [prior] = await this.sql`SELECT epoch FROM subnet_epochs ORDER BY epoch DESC LIMIT 1`;
+    // Validators poll latest every five minutes. Leave a recovered result
+    // visible for one poll even across process restarts.
+    const [prior] = await this.sql`SELECT epoch,
+      created_at > now() - interval '6 minutes' AND (payload::jsonb->'rewards') ? 'quote_fallback' AS recovering
+      FROM subnet_epochs ORDER BY epoch DESC LIMIT 1`;
+    if (prior?.recovering) return;
     // Recover short outages in order. Never replay an unbounded history or
     // invent a missing quote, roster or signed result.
     const first = prior ? Math.max(Number(prior.epoch) + 1, target - 2) : target;
     for (let closable = first; closable <= target; closable++) {
       try {
-        await this.close(closable);
+        const closed = await this.close(closable);
+        const fallback = JSON.parse(closed.payload).rewards?.quote_fallback;
+        if (fallback) {
+          console.warn('reward_quote_fallback', closable, fallback.source_epoch);
+          break;
+        }
       } catch (error) {
         if (!(error instanceof Error) || (error.message !== 'version_burn_destination_unverified' && (!this.rewards || closable < this.rewards.from ||
             !['reward_pool_quote_unavailable','reward_capacity_coverage_unavailable','paid_roster_unavailable'].includes(error.message)))) throw error;
         // Validators retain their last authentic signature and apply their own freshness checks.
         console.warn('reward_epoch_skipped', closable, error.message);
+        if (error.message === 'version_burn_destination_unverified') break;
       }
     }
   }

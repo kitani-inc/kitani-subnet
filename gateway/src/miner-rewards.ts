@@ -182,13 +182,12 @@ export function minerPoolQuote(market: any, ticker: any, now: number, epochMs: n
     market.netuid !== 132 ||
     market.subnet_data?.incentive_burn_mode !== 'burn' ||
     !fresh(market.warehouse_as_of_time, 900000) ||
-    !fresh(ticker.time, 300000) ||
     !Number.isFinite(daily) ||
-    !Number.isFinite(price) ||
-    daily <= 0 ||
-    price <= 0
+    daily <= 0
   )
-    throw Error('Stale or invalid SN132 miner pool quote');
+    throw Error('Tao.com: stale or invalid SN132 emissions or burn metadata');
+  if (!fresh(ticker.time, 300000) || !Number.isFinite(price) || price <= 0)
+    throw Error('Coinbase: stale or invalid TAO/USD ticker');
   const pool = Math.floor((daily * price * 1e6 * epochMs) / 86400000);
   if (!Number.isSafeInteger(pool) || pool <= 0) throw Error('Invalid pool valuation');
   return { daily, price, pool, owner: market.subnet_data.owner_coldkey };
@@ -208,12 +207,17 @@ export async function quoteNextEpoch(
   const [exists] = await sql`SELECT 1 FROM subnet_reward_quotes WHERE epoch=${epoch}`;
   if (exists) return;
   const fetchJSON = async (url: string) => {
-    const response = await fetch(url, {
-      signal: AbortSignal.timeout(5000),
-      headers: { 'User-Agent': 'Kitani-SN132/1.0' },
-    });
-    if (!response.ok) throw Error('Quote service HTTP ' + response.status);
-    return response.json();
+    const source = new URL(url).hostname;
+    try {
+      const response = await fetch(url, {
+        signal: AbortSignal.timeout(5000),
+        headers: { 'User-Agent': 'Kitani-SN132/1.0' },
+      });
+      if (!response.ok) throw Error('HTTP ' + response.status);
+      return await response.json();
+    } catch (e) {
+      throw Error(source + ': ' + (e instanceof Error ? e.message : 'quote request failed'));
+    }
   };
   const [market, ticker, registry] = await Promise.all([
     fetchJSON('https://api.tao.com/data/v1/bittensor/subnets/132'),
@@ -228,6 +232,30 @@ export async function quoteNextEpoch(
 }
 
 type EpochStats = Record<string, { uptime: number; gated: boolean }>;
+// V2 can reuse a real pre-epoch quote for two missed windows. Do not insert
+// synthetic rows or roll a fallback forward as if it were a new observation.
+export async function settlementQuote(sql: SQL, epoch: number, epochMs: number, v2From?: number) {
+  const start = epoch * epochMs;
+  const [direct] = await sql`SELECT * FROM subnet_reward_quotes WHERE epoch=${epoch}`;
+  if (direct) {
+    const time = new Date(direct.quoted_at).getTime();
+    return time >= start - 600000 && time < start ? direct : undefined;
+  }
+  if (v2From === undefined || epoch <= v2From) return;
+  const [prior] = await sql`SELECT q.*, e.payload::jsonb->'rewards' AS signed_rewards
+    FROM subnet_reward_quotes q LEFT JOIN subnet_epochs e ON e.epoch=q.epoch
+    WHERE q.epoch BETWEEN ${Math.max(v2From,epoch-2)} AND ${epoch-1}
+    ORDER BY q.epoch DESC LIMIT 1`;
+  if (!prior) return;
+  const sourceStart = Number(prior.epoch) * epochMs;
+  const time = new Date(prior.quoted_at).getTime();
+  const signed = prior.signed_rewards;
+  if (!(time >= sourceStart - 600000 && time < sourceStart) ||
+      signed?.allocation_basis !== 'emissions_v2' || signed.quote_fallback ||
+      signed.pool_micro_usd !== Number(prior.pool_micro_usd) || Date.parse(signed.quoted_at) !== time) return;
+  return prior;
+}
+
 export async function rewardSettlement(
   sql: SQL,
   epoch: number,
@@ -246,8 +274,7 @@ export async function rewardSettlement(
 ) {
   const start = new Date(epoch * epochMs),
     end = new Date((epoch + 1) * epochMs);
-  const [quote] = await sql`SELECT * FROM subnet_reward_quotes WHERE epoch=${epoch} AND quoted_at<${start}
-    AND quoted_at>=${new Date(start.getTime() - 600000)}`;
+  const quote = await settlementQuote(sql, epoch, epochMs, v2From);
   if (!quote) throw Error('reward_pool_quote_unavailable');
   // The v2 summary is a superset in the signed JSON; keep the v1 return type for existing callers.
   if (v2From !== undefined && epoch >= v2From) return (await settleV2(sql, epoch, epochMs, owner, stats, apply, samples, transition, selfLinkedJobs, v2From, quote)) as never;
@@ -530,6 +557,7 @@ async function settleV2(sql: SQL, epoch: number, epochMs: number, owner: string,
       vesting_epochs: vestEpochs,
       customer_cap: limit === Infinity ? null : Math.round(limit),
       capacity_epoch: epoch,
+      ...(Number(quote.epoch) === epoch ? {} : {quote_fallback: {source_epoch: Number(quote.epoch), reason: 'missing_pre_epoch_quote'}}),
       quoted_at: new Date(quote.quoted_at).toISOString(),
     },
   };
