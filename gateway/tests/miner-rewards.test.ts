@@ -812,3 +812,35 @@ test('unpaid busy skips are capped after paid skips and never remove hits or unm
   expect(await gpuWorkRate(sql,'d',now)).toBe(70/99);
   expect(await gpuWorkRate(sql,'e',now)).toBe(.7);
 });
+
+test('two missed quote windows recover in order with original provenance and a validator poll interval',async()=>{
+  const ms=4320000, base=1200000;
+  const pinned=new Date(base*ms-1000);
+  const targets=sizeTargets([],undefined,base,ms);
+  const plan=planRosterV2(base,targets,[],{now:base*ms-2*86400000});
+  await sql`INSERT INTO subnet_paid_rosters(epoch,published_at,plan) VALUES(${base},${new Date(base*ms-86400000)},${JSON.stringify(plan)}::text::jsonb)`;
+  await sql`INSERT INTO subnet_reward_quotes VALUES(${base},100000000,${pinned},100,20)`;
+  const s=new Epochs(sql,'42'.repeat(32),132,360,'burn',()=>(base+4)*ms,1,300,
+    {from:base,shadow:false,transitionFrom:base,v2From:base});
+  s.verifyRewardBurn=async()=>1234;
+  await s.close(base);
+  const {settlementQuote}=await import('../src/miner-rewards');
+  expect(await settlementQuote(sql,base+1,ms)).toBeUndefined();
+  expect(await settlementQuote(sql,base+3,ms,base)).toBeUndefined();
+  const first=await s.latest();
+  expect(first.epoch).toBe(base+1);
+  expect(JSON.parse(first.payload).rewards).toMatchObject({quoted_at:pinned.toISOString(),quote_fallback:{source_epoch:base}});
+  expect((await s.latest()).signature).toBe(first.signature);
+  await sql`UPDATE subnet_epochs SET created_at=now()-interval '7 minutes' WHERE epoch=${base+1}`;
+  const second=await s.latest();
+  expect(second.epoch).toBe(base+2);
+  expect(JSON.parse(second.payload).rewards.quote_fallback.source_epoch).toBe(base);
+  expect(await settlementQuote(sql,base+3,ms,base)).toBeUndefined();
+  await sql`INSERT INTO subnet_reward_quotes VALUES(${base+3},110000000,${new Date((base+3)*ms-1000)},110,20)`;
+  expect(Number((await settlementQuote(sql,base+3,ms,base)).pool_micro_usd)).toBe(110000000);
+  await sql`UPDATE subnet_reward_quotes SET pool_micro_usd=1 WHERE epoch=${base}`;
+  expect(await settlementQuote(sql,base+1,ms,base)).toBeUndefined();
+  await sql`DELETE FROM subnet_reward_quotes WHERE epoch>=${base}`;
+  await sql`DELETE FROM subnet_epochs WHERE epoch>=${base}`;
+  await sql`DELETE FROM subnet_paid_rosters WHERE epoch>=${base}`;
+});
