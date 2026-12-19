@@ -41,12 +41,15 @@ export function trialExclusion(c:V2Candidate, seated:Set<string>, barMs:number =
   return null;
 }
 
+// Request-local handle. Picking a route does not reserve or spend an hourly slot.
+export type RecoveryTicket = { reserve?: () => (confirmedAt?:number) => void };
+
 export class QualificationController {
   private scheduler = new QualificationScheduler();
   private lanes = new Map<string,Lane>();
   private progress = new Map<string,Progress>();
-  // Share the budget across open and ZDR. Preserve recent starts across
-  // refreshes even if payment settlement lags or a dispatch fails.
+  // Share confirmed sends and outstanding socket writes across both tiers and refreshes.
+  private pendingWrites = new Map<string,number>();
   private recoveryStarts = new Map<string,number[]>();
   private recoveryRemaining = new Map<string,number>();
   observed = 0;
@@ -134,20 +137,39 @@ export class QualificationController {
     return !!plan && plan.preparedAt===this.roster?.preparedAt && now-this.observed<=180_000;
   }
   lookup(c:V2Candidate) { return this.progress.get(keyOf(c)); }
-  pick(model:string,zdr:boolean,available:Set<string>,now:number) {
+  pick(model:string,zdr:boolean,available:Set<string>,now:number,ticket?:RecoveryTicket) {
     const l = this.lanes.get(laneKey(model,zdr));
     if (!l) return;
-    const candidates = l.candidates.filter(c=>available.has(c.hotkey) && (this.recoveryRemaining.get(c.hotkey+'|'+model) ?? 1)>0);
+    const candidates = l.candidates.filter(c=>{
+      const key=c.hotkey+'|'+model;
+      return available.has(c.hotkey) && (this.recoveryRemaining.get(key) ?? 1)>(this.pendingWrites.get(key) ?? 0);
+    });
     if (!candidates.length) { l.blocked++; return; }
     const result = this.scheduler.pick(model,zdr,l.vacant,candidates,l.demand,l.delivered,now);
     if (result) {
       l.selected++;
       const key = result+'|'+model, remaining = this.recoveryRemaining.get(key);
-      if (remaining !== undefined) {
-        this.recoveryStarts.set(key,[...(this.recoveryStarts.get(key) ?? []),now]);
-        this.recoveryRemaining.set(key,remaining-1);
-        const progress = this.progress.get(key);
-        if (progress && remaining===1) progress.trial_exclusion = recoveryPause;
+      if (remaining !== undefined && ticket) {
+        ticket.reserve=()=>{
+          // Concurrent picks may have selected the same final slot. Recheck immediately before send.
+          const pending=this.pendingWrites.get(key) ?? 0;
+          if ((this.recoveryRemaining.get(key) ?? 0)<=pending) throw new Error('miner_busy');
+          this.pendingWrites.set(key,pending+1);
+          let settled=false;
+          return (confirmedAt?:number)=>{
+            if (settled) return;
+            settled=true;
+            const left=this.pendingWrites.get(key)!-1;
+            if (left) this.pendingWrites.set(key,left); else this.pendingWrites.delete(key);
+            if (confirmedAt===undefined) return;
+            this.recoveryStarts.set(key,[...(this.recoveryStarts.get(key) ?? []),confirmedAt]);
+            const remaining=this.recoveryRemaining.get(key);
+            if (remaining===undefined) return;
+            this.recoveryRemaining.set(key,Math.max(0,remaining-1));
+            const progress=this.progress.get(key);
+            if (progress && remaining===1) progress.trial_exclusion=recoveryPause;
+          };
+        };
       }
     }
     return result;

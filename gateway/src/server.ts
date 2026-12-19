@@ -217,7 +217,7 @@ const hub: Hub = new Hub({
   launchOpen: startLaunchWindows(sql,launches.filter(m=>tokenizers.has(m))),
   deepSeekReady: deepSeek.ready,
   fairRouting:activePlan,
-  qualificationPick:(model,free,zdr)=>rostersV2 && epochs.current() >= rostersV2.from ? rostersV2.trial(model,free,zdr) : paidRosters?.trial(model,free),
+  qualificationPick:(model,free,zdr,ticket)=>rostersV2 && epochs.current() >= rostersV2.from ? rostersV2.trial(model,free,zdr,ticket) : paidRosters?.trial(model,free),
   paidRoster:()=>rostersV2?.active() ?? paidRosters?.active(),
   gpuWorkPilot: rewards ? new RewardCapacity(window => {
     const slot=Math.floor(window.started/(epochMs/4));

@@ -1,3 +1,4 @@
+import type { RecoveryTicket } from './qualification-controller';
 import { dispatchReason } from './route-health';
 import type { PaidRosters } from './paid-roster';
 import type { PaidRostersV2 } from './roster-v2';
@@ -199,7 +200,9 @@ export async function chat(deps: AppDeps, request: Request, zdr=false, free=fals
     }
     row[field]++;
   };
+  let recovery:RecoveryTicket={};
   const pick = async (exclude?: ReadonlySet<string>) => {
+    recovery={}; // Each retry owns its own dispatch ticket.
     let allowed: ReadonlySet<string>|undefined;
     if(zdr){
       // Missing policy/database errors fail closed before sending any prompt.
@@ -210,7 +213,7 @@ export async function chat(deps: AppDeps, request: Request, zdr=false, free=fals
     const linked = deps.hub.linkedHotkeys(avoid);
     if (linked.size && !exclude) deps.metrics?.inc('kitani_subnet_self_linked_skips_total');
     const skip = linked.size ? new Set([...linked, ...(exclude ?? [])]) : exclude;
-    const verified = deps.hub.pick(body.model,tiers,skip,allowed,affinityKey(body, customer),fastest,window && !exclude ? hot=>count(hot,'eligible') : undefined, priority, contextTokens);
+    const verified = deps.hub.pick(body.model,tiers,skip,allowed,affinityKey(body, customer),fastest,window && !exclude ? hot=>count(hot,'eligible') : undefined, priority, contextTokens, recovery);
     if (verified) return verified;
     if (allowLaunch && (!zdr || allowed?.size)) {
       const launch = deps.hub.pickLaunch(body.model,contextTokens,skip,allowed);
@@ -287,7 +290,7 @@ export async function chat(deps: AppDeps, request: Request, zdr=false, free=fals
     try {
       dispatchedAt = performance.now(); firstTokenMs = undefined;
       provisional = allowLaunch && deps.hub.isLaunch(hotkey);
-      iterator = deps.hub.serve(hotkey, upstream, deadline === undefined ? abort.signal : AbortSignal.any([abort.signal, firstToken.signal]), {...sampleDecode, passiveTokens, promptTokens:inputTokens,
+      iterator = deps.hub.serve(hotkey, upstream, deadline === undefined ? abort.signal : AbortSignal.any([abort.signal, firstToken.signal]), {...sampleDecode, recovery, passiveTokens, promptTokens:inputTokens,
         draining:()=>!!deps.draining, first:()=>{
           // Same normalization as routing: prompt-adjusted time to first token from dispatch to this miner.
           firstTokenMs = (performance.now()-dispatchedAt) / (1 + Math.max(0, inputTokens-1000)/4000);

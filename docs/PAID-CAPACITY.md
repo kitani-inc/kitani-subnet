@@ -288,9 +288,12 @@ receive recovery trials with a fresh full load-test pass if the latest 50
 eligible funded attempts all completed with valid durations and their p95
 is at most 180 seconds. The original TTFT bar must pass in this case.
 The two recovery paths share the same budget.
-The gateway allows up to six recovery picks per hotkey and model in a trailing
+The gateway allows up to six confirmed recovery dispatches per hotkey and model in a trailing
 hour across tiers, within the existing trial budget. It counts the greater of
-recent picks in memory and qualifying completions in that hour. Only settled
+confirmed dispatches in memory and qualifying completions in that hour. Picking a miner
+or dropping a send costs no slot. A queued write temporarily holds a slot until
+the miner responds or the stream fails. A confirmed send counts even if the
+request later fails. Only settled
 history survives a gateway restart. Demand may yield fewer or no picks.
 The original latency bar and seven-day evidence window still apply to selection.
 

@@ -1,3 +1,4 @@
+import type { RecoveryTicket } from './qualification-controller';
 import { DS1214, operatorAllowed, validSize } from './deepseek1214';
 import { rosterPreference, type RoutedMember } from './paid-roster';
 import { isBlockedMiner } from './miner-bans';
@@ -46,7 +47,7 @@ export interface HubOptions {
   attestationTtlMs: number;
   /** Accept miners without a TEE ('open' tier). Private-only requests remain excluded. */
   openTier?: boolean;
-  qualificationPick?: (model:string,healthy:[string,number][],zdr:boolean)=>string|undefined;
+  qualificationPick?: (model:string,healthy:[string,number][],zdr:boolean,ticket?:RecoveryTicket)=>string|undefined;
   paidRoster?: () => {members: readonly RoutedMember[]} | undefined;
   fairRouting?: () => {perModel:ReadonlyMap<string,ReadonlyMap<string,number>>} | undefined;
   /** Tests only: allow verifiers on the same IP as the miner they check (everything is localhost). */
@@ -71,7 +72,7 @@ export const OPEN: ReadonlySet<Tier> = new Set(['open']);
 export const ALL: ReadonlySet<Tier> = new Set(['private', 'open']);
 export type FreeEligibility = (hotkey: string, model: string) => boolean | undefined;
 type DispatchPriority = { free: FreeEligibility } | "paid";
-interface DispatchTiming { promptTokens: number; first: () => void; draining: () => boolean; firstTokens?: (chunk: unknown) => number; delivered?: () => number; passiveTokens?: () => number | null }
+interface DispatchTiming { recovery?: RecoveryTicket; promptTokens: number; first: () => void; draining: () => boolean; firstTokens?: (chunk: unknown) => number; delivered?: () => number; passiveTokens?: () => number | null }
 interface Stream {
   paidSession?: Session;
   unpaid?: { session: Session; until: number };
@@ -491,7 +492,7 @@ export class Hub {
     return candidates.length === 0 || candidates.some(s => this.contextLimit(s.hello!.hotkey, model) >= tokens);
   }
 
-  pick(model: string, tiers: ReadonlySet<Tier> = PRIVATE, exclude?: ReadonlySet<string>, allowed?: ReadonlySet<string>, key?: string, fastest = false, onEligible?: (hotkey:string)=>void, priority?: DispatchPriority, contextTokens = 0): string | null {
+  pick(model: string, tiers: ReadonlySet<Tier> = PRIVATE, exclude?: ReadonlySet<string>, allowed?: ReadonlySet<string>, key?: string, fastest = false, onEligible?: (hotkey:string)=>void, priority?: DispatchPriority, contextTokens = 0, ticket?:RecoveryTicket): string | null {
     const costs = new Map<string,number>();
     const healthy: [string, number][] = [], degraded: [string, number][] = [];
     let audit: AbortController | undefined;
@@ -516,7 +517,7 @@ export class Hub {
     }
     const previous=key?this.affinity.get(key):undefined;
     if(priority === 'paid' && !fastest && !(previous && this.now()-previous.at<AFFINITY_TTL_MS)) {
-      const trial=this.o.qualificationPick?.(model,healthy,!!allowed);
+      const trial=this.o.qualificationPick?.(model,healthy,!!allowed,ticket);
       if(trial && healthy.some(([h])=>h===trial)) {
         onEligible?.(trial);
         return key?this.remember(key,trial):trial;
@@ -528,7 +529,7 @@ export class Hub {
     if (!free.length && audit && (!priority || priority === 'paid')) {
       // The two reserved sessions may include the last free route for this customer's tier or ZDR policy.
       audit.abort('customer_needs_route');
-      return this.pick(model, tiers, exclude, allowed, key, fastest, onEligible, priority, contextTokens);
+      return this.pick(model, tiers, exclude, allowed, key, fastest, onEligible, priority, contextTokens,ticket);
     }
     for (const [hotkey] of free) onEligible?.(hotkey);
     if (key) {
@@ -1029,14 +1030,21 @@ export class Hub {
       if (!timing.delivered) st.generated = undefined;
     };
     let dispatched = false;
+    let settle: ((confirmedAt?:number)=>void)|undefined;
     try {
       const mark = capacityProbe === true && s.hello?.serving_probe_v1 ? {capacity_probe:true} : {};
       const frame = JSON.stringify({ type: 'serve', id, body, ...mark });
       const sentAt = performance.now();
       // Bun returns zero if the frame was dropped. Negative means queued under backpressure.
+      if (paid) settle=timing.recovery?.reserve?.();
+      const dispatchTime=settle ? this.now() : 0;
       let sentBytes: unknown;
       try { sentBytes = s.socket.send(frame); } catch { throw new Error('gateway_send'); }
       if (sentBytes === 0) throw new Error('gateway_send');
+      if (settle && typeof sentBytes==='number' && sentBytes>0) {
+        settle(dispatchTime);
+        settle=undefined;
+      }
       if (unpaid) {
         // Require immediate delivery to the socket. Holds, queued writes and miner claims are insufficient.
         const confirmed = typeof sentBytes === 'number' && Number.isFinite(sentBytes) && sentBytes > 0 &&
@@ -1048,6 +1056,11 @@ export class Hub {
       onSend?.(sentAt);
       dispatched = true;
       while (true) {
+        // A backpressured write is only confirmed when this stream gets a miner response.
+        if (settle && (st.chunks.length || (st.done && !st.error) || st.error?.startsWith('miner_error:'))) {
+          settle(dispatchTime);
+          settle=undefined;
+        }
         if (st.chunks.length) {
           st.queued -= st.sizes.shift() ?? 0;
           const chunk=st.chunks.shift();
@@ -1064,6 +1077,7 @@ export class Hub {
         clearTimeout(st.idle); st.wake = undefined;
       }
     } finally {
+      settle?.();
       if (taps) for (const t of taps) if (!t.signal.aborted) t.tap.end(finished && !st.error && !signal?.aborted);
       if (!free && timing && dispatched && st.done && st.error !== 'gateway_stall' && !signal?.aborted && !timing.draining()) {
         const timeout = st.error === 'miner_timeout' || st.error === 'stream_deadline';

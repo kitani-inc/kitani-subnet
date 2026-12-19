@@ -1,4 +1,4 @@
-import { QualificationController } from './qualification-controller';
+import { QualificationController, type RecoveryTicket } from './qualification-controller';
 import { loadQualificationEvidence } from './qualification-evidence';
 
 import type { SQL } from 'bun';
@@ -501,7 +501,7 @@ export class PaidRostersV2 {
   private newTrials() { return Math.floor(this.now()/this.epochMs)>=(this.o.qualificationFrom??Infinity); }
 
   /** Keep the legacy rotation until the announced epoch boundary. */
-  trial(model: string, free: [string, number][], zdr=false) {
+  trial(model: string, free: [string, number][], zdr=false, ticket?:RecoveryTicket) {
     if (!free.length || this.now() - this.lastPreview > 600_000) return;
     if (this.newTrials()) {
       const now=this.now(), plan=this.active();
@@ -510,7 +510,7 @@ export class PaidRostersV2 {
       const available=new Set(free.map(([h])=>h));
       const eligible=new Set(this.candidates.filter(c=>c.model===model && available.has(c.hotkey) &&
         owners.get(c.hotkey)===c.owner && !c.unhealthy && (!zdr || c.zdr)).map(c=>c.hotkey));
-      return this.trials.pick(model,zdr,eligible,now);
+      return this.trials.pick(model,zdr,eligible,now,ticket);
     }
     const count = (this.picks.get(model) ?? 0) + 1;
     this.picks.set(model, count % 20);

@@ -117,3 +117,35 @@ test('a dropped gateway send frees its slot and cannot charge the miner',async()
   expect(slot.active).toBe(0);
   expect(hub.qualificationQuality('a',model).attempts).toBe(0);
 });
+
+test('recovery slots are charged on successful sends, released on drops and held for queued writes',async()=>{
+  for(const result of [0,'throw',10,-1,'queued-response'] as const) {
+    const {hub,add}=setup();
+    add('a','owner');
+    const s=hub['byHotkey'].get('a')!;
+    const settlements:(number|undefined)[]=[];
+    const abort=new AbortController();
+    s.socket.send=frame=>{
+      const f=JSON.parse(frame);
+      if (f.type!=='serve') return 1;
+      if(result==='throw') throw new Error('send');
+      if(result==='queued-response') {
+        queueMicrotask(()=>hub['streamFrame'](s,{type:'done',id:f.id},1));
+        return -1;
+      }
+      return result;
+    };
+    const stream=hub.serve('a',{model},abort.signal,{promptTokens:1,first(){},draining:()=>false,
+      recovery:{reserve:()=>at=>{settlements.push(at);}}},'paid');
+    const pending=stream.next();
+    if(result==='queued-response') await pending;
+    else {
+      if(result===-1 || result===10) {
+        expect(settlements.length).toBe(result===10?1:0);
+        abort.abort();
+      }
+      await expect(pending).rejects.toThrow();
+    }
+    expect(settlements).toEqual([result===10 || result==='queued-response'?expect.any(Number):undefined]);
+  }
+});

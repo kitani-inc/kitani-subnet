@@ -1,6 +1,6 @@
 import {test,expect} from 'bun:test';
 import {qualification,V2_POLICY,type V2Candidate,type V2Roster} from '../src/emissions-v2';
-import {QualificationController,SN132_TRIAL_EPOCH,trialExclusion} from '../src/qualification-controller';
+import {QualificationController,SN132_TRIAL_EPOCH,trialExclusion,type RecoveryTicket} from '../src/qualification-controller';
 import {PaidRostersV2} from '../src/roster-v2';
 import type {QualificationEvidence} from '../src/qualification-evidence';
 
@@ -78,6 +78,13 @@ test('only healthy near-bar latency misses can recover, without waiving other re
     expect(trialExclusion({...c,...patch},new Set())).toBeTruthy();
 });
 
+function dispatch(controller:QualificationController,zdr:boolean,time:number) {
+  const ticket:RecoveryTicket={};
+  const key=controller.pick(model,zdr,new Set(['a']),time,ticket);
+  if (key) ticket.reserve!()(time);
+  return key;
+}
+
 test('latency recovery is capped across tiers, snapshot updates and settled evidence after restart',()=>{
   const {plan,stats}=fixture();
   const c={...candidate('a'),zdr:true,requests:133,success:1,p95Seconds:97,ttftP95Ms:4210,ttftMedianMs:750};
@@ -86,7 +93,7 @@ test('latency recovery is capped across tiers, snapshot updates and settled evid
   stats.demand.push({model,zdr:true,count:100});
   let controller=new QualificationController();
   const refresh=(time:number)=>controller.update(plan,[c],new Map(),stats,time,300,4000);
-  const picks=(zdr:boolean,n:number,time=now)=>Array.from({length:n},()=>controller.pick(model,zdr,new Set(['a']),time)).filter(Boolean);
+  const picks=(zdr:boolean,n:number,time=now)=>Array.from({length:n},()=>dispatch(controller,zdr,time)).filter(Boolean);
   refresh(now);
   expect(controller.lookup(c)?.estimated_hours_remaining).toBeNull();
   expect(picks(false,20)).toHaveLength(4);
@@ -119,8 +126,35 @@ test('completion recovery requires a clean recent sample and cannot award a seat
   stats.demand[0].count=200; // Full group permits ten trial opportunities, recovery permits six.
   const controller=new QualificationController();
   controller.update(plan,[c],new Map(),stats,now,300);
-  const picks=()=>Array.from({length:300},()=>controller.pick(model,false,new Set(['a']),now)).filter(Boolean);
+  const picks=()=>Array.from({length:300},()=>dispatch(controller,false,now)).filter(Boolean);
   expect(picks()).toHaveLength(6);
   controller.update(plan,[{...c,p95Seconds:60,ttftP95Ms:6100}],new Map(),stats,now+1000,300);
   expect(picks()).toHaveLength(0);
+});
+
+test('unused recovery picks cost nothing and concurrent sends cannot overspend the last slot',()=>{
+  const {plan,stats}=fixture();
+  stats.demand[0].count=1000;
+  const controller=new QualificationController();
+  const c={...candidate('a'),requests:133,success:1,p95Seconds:97,ttftP95Ms:4210,ttftMedianMs:750};
+  const refresh=()=>controller.update(plan,[c],new Map(),stats,now,300,4000);
+  refresh();
+  const pick=()=>{
+    const ticket:RecoveryTicket={};
+    for(let i=0;i<5;i++) controller.pick(model,false,new Set(['a']),now,ticket);
+    return ticket;
+  };
+  for(let i=0;i<8;i++) expect(pick().reserve).toBeDefined();
+  for(let i=0;i<5;i++) pick().reserve!()(now);
+  const a=pick(),b=pick();
+  const release=a.reserve!();
+  refresh();
+  expect(()=>b.reserve!()).toThrow('miner_busy');
+  release(); release(now);
+  const confirm=pick().reserve!();
+  confirm(now); confirm(now);
+  expect(controller.lookup(c)?.trial_exclusion).toContain('limit');
+  expect(pick().reserve).toBeUndefined();
+  refresh();
+  expect(pick().reserve).toBeUndefined();
 });
