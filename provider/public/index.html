@@ -711,7 +711,8 @@
     const live = verification?.environment === 'production' && verification.available;
     const correcting = !!st.correct_application_id && verification?.action === 'correct_agreement'
       && verification.application_id === st.correct_application_id && live && !restricted;
-    const canSign = !!o && !restricted && o.miners.length > 0 && (correcting || (!o.zdr_agreement_signed && (manual || live)));
+    const historical = correcting && !o.miners.length && verification.original_hotkey;
+    const canSign = !!o && !restricted && (o.miners.length > 0 || historical) && (correcting || (!o.zdr_agreement_signed && (manual || live)));
     $('z-sandbox').classList.toggle('hidden', !sandbox);
     if (sandbox) {
       const sandboxStatus = {pending:'In progress',approved:'Approved',awaiting_activation:'Coldkey signature required',retry:'Resubmission requested',review:'Under review',rejected:'Declined'};
@@ -725,10 +726,13 @@
     $('z-dashboard').classList.toggle('hidden', !o || canSign);
     $('z-session-hint').textContent = !o ? 'Sign in with the coldkey that owns your miners on Subnet 132.'
       : restricted ? verificationHints.revoked
+      : historical ? 'Your original registration is shown for reference. Correcting your name does not enable any hotkeys.'
       : !o.miners.length ? 'Register a hotkey on Subnet 132 before applying.'
       : canSign ? 'Choose a registered hotkey to sign the ZDR Operator Agreement for this coldkey.'
       : 'Live identity verification is currently unavailable. Existing verification and hotkey settings are preserved.';
+    document.querySelector('label[for="z-hotkey"]').textContent = historical ? 'Registration at original signing' : 'Registered hotkey for this application';
     $('z-hotkey').replaceChildren(...(o?.miners || []).map(m => new Option('UID ' + m.uid + ' · ' + m.hotkey, m.hotkey)));
+    if (historical) $('z-hotkey').add(new Option(historical,historical));
     const state = verification?.status || 'not_started';
     const messages = {
       not_started: 'Start identity verification to verify your identity. Your identity documents go directly to Sumsub.',
@@ -758,7 +762,7 @@
     const flagged = live && verification.support_review_required === true;
     $('z-support').classList.toggle('hidden', !flagged);
     if (flagged) $('z-verification-status').textContent = flaggedMessage;
-    $('z-correct').classList.toggle('hidden', !live || !o?.miners.length || verification?.action !== 'correct_agreement');
+    $('z-correct').classList.toggle('hidden', !live || (!o?.miners.length && !verification?.original_hotkey) || verification?.action !== 'correct_agreement');
     $('z-recheck').classList.toggle('hidden', !live || verification?.action !== 'recheck');
     const activation = verification?.action === 'activate';
     const restart = verification?.action === 'restart';

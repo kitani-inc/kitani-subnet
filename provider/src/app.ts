@@ -156,7 +156,10 @@ export function createApp(deps: Deps) {
           AND status='revoked' AND verification_source<>'sumsub:review') FOR UPDATE`;
     if (enrollment?.reviewed_agreement_id !== rawId) throw new HttpError(409,'Your verification has changed. Refresh your dashboard.');
     const [prior] = await sql`SELECT a.id,a.legal_name,a.entity,a.registration_number,a.address,a.email,
-      a.hosting_provider,a.models,a.signer_name,a.signer_title
+      a.hosting_provider,a.models,a.signer_name,a.signer_title,
+      CASE WHEN a.coldkey=${coldkey} AND a.agreement_version='v3' AND a.status='awaiting_id'
+        AND EXISTS (SELECT 1 FROM provider_audit WHERE application_id=a.id AND actor='support'
+          AND action='agreement_correction_requested') THEN a.hotkey END AS original_hotkey
       FROM subnet_signed_operator_agreements s JOIN provider_applications a ON a.id=s.application_id
       WHERE s.coldkey=${coldkey} ORDER BY s.signed_at DESC,s.application_id DESC LIMIT 1`;
     if (prior?.id !== rawId) throw new HttpError(409, 'Refresh to see your latest signed agreement.');
@@ -176,13 +179,17 @@ export function createApp(deps: Deps) {
     if (!validHotkey(hotkey)) throw bad('not a valid SS58 hotkey');
     operator.checkWrite(r);
     const actor = await operator.session(r);
-    await operator.requireOwner(actor.coldkey, hotkey);
+    const correction = body?.correct_application_id !== undefined;
+    if (!correction) await operator.requireOwner(actor.coldkey, hotkey);
     if (body?.accept !== true) throw bad('you must accept the agreement');
     if (body?.agreement_version !== AGREEMENT_VERSION) throw bad('the agreement changed; reload the page');
     const id = randomUUID(), signedAt = now();
     const hash = await deps.sql.begin(async tx => {
       await tx`SELECT pg_advisory_xact_lock(hashtextextended(${actor.coldkey},0))`;
       const prior = body.correct_application_id === undefined ? null : await correctionSource(tx, actor.coldkey, body.correct_application_id);
+      // A reviewed correction may retain the historical registration in Annex A.
+      // This never establishes current ownership or authorizes a hotkey toggle.
+      if (prior && prior.original_hotkey !== hotkey) await operator.requireOwner(actor.coldkey, hotkey);
       const [record] = await tx`SELECT status,verification_source FROM subnet_zdr_coldkeys WHERE coldkey=${actor.coldkey} FOR UPDATE`;
       if (record?.status === 'revoked' && !(prior && record.verification_source === 'sumsub:review')) throw new HttpError(403,'This coldkey is restricted.');
       if (!prior && await signedOperatorAgreement(tx, actor.coldkey)) throw new HttpError(409,'You have already signed the ZDR Operator Agreement. Refresh your dashboard.');
@@ -376,7 +383,9 @@ export function createApp(deps: Deps) {
         const sessionBinding=signedSessionBinding(actor);
         if (m==='GET' && p==='/api/operator/verification') {
           const status=await sumsub.status(actor.coldkey);
-          return json({...status,action:status.action==='activate'?await kyc.activationAction(actor):status.action,sessionBinding});
+          const original_hotkey = status.action==='correct_agreement'
+            ? (await correctionSource(deps.sql, actor.coldkey, status.application_id)).original_hotkey : null;
+          return json({...status,...(original_hotkey ? {original_hotkey} : {}),action:status.action==='activate'?await kyc.activationAction(actor):status.action,sessionBinding});
         }
         if (m==='POST') {
           const body=await r.json().catch(()=>null);
@@ -417,9 +426,9 @@ export function createApp(deps: Deps) {
       if (!validHotkey(hotkey)) throw bad('not a valid SS58 hotkey');
       operator.checkWrite(r);
       const actor = await operator.session(r);
-      await operator.requireOwner(actor.coldkey, hotkey);
-      const fields = body?.correct_application_id === undefined ? details(body)
-        : correctedDetails(await correctionSource(deps.sql,actor.coldkey,body.correct_application_id),body);
+      const prior = body?.correct_application_id === undefined ? null : await correctionSource(deps.sql,actor.coldkey,body.correct_application_id);
+      if (prior?.original_hotkey !== hotkey) await operator.requireOwner(actor.coldkey, hotkey);
+      const fields = prior ? correctedDetails(prior,body) : details(body);
       const text = renderAgreement(deps.agreement, { ...fields, hotkey, coldkey:actor.coldkey }, now());
       return json({ version: AGREEMENT_VERSION, text, sha256: sha256hex(text) });
     }

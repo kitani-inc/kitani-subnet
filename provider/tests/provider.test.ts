@@ -608,3 +608,24 @@ test('database rejects manual exceptions without consent or after a suspension',
   await sql`UPDATE provider_zdr_exceptions SET revoked_at=now() WHERE audit_id=${audit.id}`;
   await expect(enable()).rejects.toThrow('Live Sumsub');
 });
+
+test('support-reviewed name correction preserves the original registration without granting ownership',async()=>{
+  const {id}=await (await signedApplication()).json();
+  const cookie=await operatorCookie(), hdr={...origin,cookie};
+  owners.clear();
+  app=createApp({...deps,sumsub:{environment:'production',level:'test',token:'prd:test',secret:'fixture',identityKey:randomBytes(32),webhookSecret:'fixture',sandboxColdkeys:new Set<string>()}});
+  await sql`INSERT INTO provider_sumsub_enrollments(environment,coldkey,status,reason,reviewed_agreement_id)
+    VALUES('production',${coldkey},'review','identity_name_mismatch',${id})`;
+  const changed={correct_application_id:id,hotkey,signer_name:'Full Legal Name'};
+  const preview='/api/agreement/preview';
+  expect((await post(preview,changed,hdr)).status).toBe(403);
+  await sql`INSERT INTO provider_audit(actor,action,application_id) VALUES('support','agreement_correction_requested',${id})`;
+  expect(await (await call('/api/operator/verification',{headers:{cookie}})).json()).toMatchObject({action:'correct_agreement',original_hotkey:hotkey});
+  expect((await post(preview,{...changed,hotkey:sibling},hdr)).status).toBe(403);
+  const pv=await (await post(preview,changed,hdr)).json();
+  const body={...changed,accept:true,agreement_version:pv.version,agreement_sha256:pv.sha256};
+  expect((await post('/api/applications',{...body,hotkey:sibling},hdr)).status).toBe(403);
+  expect((await post('/api/applications',body,hdr)).status).toBe(201);
+  expect((await post('/api/applications',body,hdr)).status).toBe(409);
+  expect(await (await dashboard(cookie)).json()).toMatchObject({miners:[],verification_status:'unverified'});
+});
