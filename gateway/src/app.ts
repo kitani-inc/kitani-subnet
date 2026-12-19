@@ -366,7 +366,7 @@ export async function chat(deps: AppDeps, request: Request, zdr=false, free=fals
     throw new ApiError(400, 'The model server rejected the request parameters.');
   }
   for (const [key,status] of rejected) {
-    deps.hub.dispatchFault(key, body.model, status);
+    deps.hub.dispatchFault(key, body.model, status, diagnostics.find(row=>row.hotkey===key));
     deps.metrics?.inc('kitani_subnet_miner_failures_total', {tier:deps.hub.tierOf(key) ?? 'gone'});
   }
   report(served ? 'served' : 'exhausted');

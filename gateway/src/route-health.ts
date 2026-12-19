@@ -1,12 +1,29 @@
+import {rejectionDetail, type Detail} from './rejection-audit';
+
+export function dispatchRule(attempts:number) {
+  return attempts < 5 ? 'No failure gate below 5 attempts' :
+    attempts < 20 ? 'Below 50% required at 5–19 attempts' : 'At most 1% allowed at 20+ attempts';
+}
+
 /** Recent settled dispatch attempts by miner/model. Only timing and bounded outcome categories are retained. */
 export class RouteHealth {
-  private hours = new Map<string,{hour:number;attempts:number;failed:number;timed:number;totalMs:number;reasons:Record<string,number>}[]>();
+  private hours = new Map<string,{hour:number;attempts:number;failed:number;timed:number;totalMs:number;reasons:Record<string,number>;rejections:Record<string,number>}[]>();
   failureReasons(key:string) {
     const cutoff=Math.floor(this.now()/3_600_000)-24;
     const result:Record<string,number>={};
     for(const bucket of this.hours.get(key)??[]) if(bucket.hour>cutoff)
       for(const [name,count] of Object.entries(bucket.reasons)) result[name]=(result[name]??0)+count;
     return result;
+  }
+  rejectionCounts(key:string) {
+    const cutoff=Math.floor(this.now()/3_600_000)-24;
+    const totals=new Map<string,number>();
+    for(const bucket of this.hours.get(key)??[]) if(bucket.hour>cutoff)
+      for(const [label,count] of Object.entries(bucket.rejections)) totals.set(label,(totals.get(label)??0)+count);
+    return [...totals].map(([label,count])=>{
+      const [reason,parameter]=label.split(':');
+      return {reason,parameter,count};
+    });
   }
   qualification(key:string) {
     const currentHour=Math.floor(this.now()/3_600_000);
@@ -20,18 +37,23 @@ export class RouteHealth {
   private pairs = new Map<string, {at: number; timeout: boolean; error: boolean; tps?: number; serviceMs?: number}[]>();
   constructor(private now = Date.now) {}
 
-  record(key: string, timeout: boolean, error = false, tps?: number, ttft?: number, reason?: string) {
+  record(key: string, timeout: boolean, error = false, tps?: number, ttft?: number, reason?: string, detail?: Detail) {
     const now = this.now();
     const hour=Math.floor(now/3_600_000), hours=this.hours.get(key)??[];
     let bucket=hours[hours.length-1];
     if(!bucket||bucket.hour!==hour){
-      bucket={hour,attempts:0,failed:0,timed:0,totalMs:0,reasons:{}};hours.push(bucket);
+      bucket={hour,attempts:0,failed:0,timed:0,totalMs:0,reasons:{},rejections:{}};hours.push(bucket);
       while(hours[0].hour<=hour-24)hours.shift();
     }
     bucket.attempts++;
     if(error||timeout) {
       bucket.failed++;
       const label=reason ? dispatchReason(new Error(reason)) : timeout ? 'miner_timeout' : 'miner_error';
+      if(label==='upstream_400') {
+        const safe=rejectionDetail(detail?.reason,detail?.parameter);
+        const category=safe.reason+':'+safe.parameter;
+        bucket.rejections[category]=(bucket.rejections[category]??0)+1;
+      }
       bucket.reasons[label]=(bucket.reasons[label]??0)+1;
     }
     if(!error&&!timeout&&tps&&tps>0&&ttft!==undefined&&Number.isFinite(ttft)){

@@ -1359,12 +1359,14 @@ test('mixed input refusals are corroborated on exhaustion, even across a server 
 });
 
 test('successful third dispatch leaves both differing refusals chargeable',async()=>{
-  const miners=await Promise.all([400,422,undefined].map(rejectOnTraffic=>join_({...honest,rejectOnTraffic})));
+  const miners=await Promise.all([400,422,undefined].map(rejectOnTraffic=>join_({...honest,rejectOnTraffic,rejectionFields:{reason:'invalid_parameter',parameter:'stop'}})));
   const order=miners.map(x=>x.m.hotkey);
   const pick=spyOn(hub,'pick').mockImplementation(()=>order.shift()??null);
   try {
     expect((await chat(msg)).status).toBe(200);
     expect(miners.map(({m})=>hub.qualificationQuality(m.hotkey,MODEL).failed)).toEqual([1,1,0]);
+    const report=hub.miners().find(m=>m.hotkey===miners[0].m.hotkey)!.dispatch_qualification[MODEL];
+    expect(report.upstream_400).toEqual([{reason:'invalid_parameter',parameter:'stop',count:1}]);
   } finally {pick.mockRestore();}
 });
 
@@ -1378,7 +1380,7 @@ test('all miners returning 500 still count individually',async()=>{
 test('malformed generation requests never consume a dispatch or change qualification',async()=>{
   const {m}=await join_(honest);
   const before=m.events.length;
-  for(const patch of [{stop:['ok','']},{stop:42},{seed:1.5},{logprobs:'no'},{top_logprobs:21},
+  for(const patch of [{stop:['ok','']},{stop:42},{stop:'\uD800'},{stop:['ok',null]},{seed:1.5},{logprobs:'no'},{top_logprobs:21},
     {logit_bias:{abc:1}},{logit_bias:{123:'wrong'}},{parallel_tool_calls:1},
     {tools:[{type:'function',function:{name:' ',parameters:[]}}]},{tool_choice:'required'},
     {tool_choice:{type:'function',function:{name:'missing'}}},{response_format:{type:'json_schema',json_schema:{}}}])

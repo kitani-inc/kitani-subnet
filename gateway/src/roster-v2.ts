@@ -1,3 +1,4 @@
+import {dispatchRule} from './route-health';
 import { readFileSync } from 'node:fs';
 import { QualificationController, type RecoveryTicket } from './qualification-controller';
 import { loadQualificationEvidence } from './qualification-evidence';
@@ -276,8 +277,15 @@ export async function rosterCandidatesV2(sql: SQL, live: readonly Live[], now: n
     progress.set(miner.hotkey, 'Check your latest liveness observation and SSH hardware result in the provider portal.');
     const [row] = await sql`SELECT r.registered_at,h.ok,h.checked_at,h.gpus,
       EXISTS(SELECT 1 FROM subnet_checks l WHERE l.hotkey=${miner.hotkey} AND l.kind='liveness' AND l.ok AND l.created_at>=${new Date(now - 15 * 60_000)}) live,
-      (SELECT coalesce(bool_or(c.kind<>'verifier' OR c.detail IS DISTINCT FROM 'known_answer_failed'),false)
+      (SELECT CASE WHEN coalesce(bool_or(c.kind<>'verifier' OR c.detail IS DISTINCT FROM 'known_answer_failed'),false)
         OR count(*) FILTER (WHERE c.kind='verifier' AND c.detail='known_answer_failed')>=2
+        THEN CASE
+          WHEN bool_or(c.kind='hardware') THEN 'hardware check'
+          WHEN bool_or(c.kind='spot') THEN 'response spot check'
+          WHEN bool_or(c.kind='verify') THEN 'model recheck'
+          WHEN bool_or(c.kind='verifier' AND c.detail IS DISTINCT FROM 'known_answer_failed') THEN 'verifier check'
+          WHEN count(*) FILTER(WHERE c.kind='verifier' AND c.detail='known_answer_failed')>=2 THEN 'repeated verifier control failures'
+          ELSE 'other check' END END
         FROM subnet_checks c WHERE c.hotkey=${miner.hotkey} AND NOT c.ok AND c.kind NOT IN('liveness','admission')
           AND coalesce(c.detail,'') NOT LIKE 'admission:%' AND c.created_at>=${new Date(now - DAY_MS)}
           -- A successful active check on the replacement registration resolves only old SSH connectivity failures.
@@ -294,7 +302,7 @@ export async function rosterCandidatesV2(sql: SQL, live: readonly Live[], now: n
     const reason = !row?.registered_at ? 'Register your SSH hardware check.' :
       !row.ok || new Date(row.checked_at).getTime() < Math.max(now - DAY_MS, new Date(row.registered_at).getTime()) ? 'A fresh passing SSH check (within 24 hours) is required for your current registration.' :
       !row.live ? 'Waiting for a successful liveness check.' :
-      row.recent_failure ? 'Review the failed verification in the last 24 hours.' : undefined;
+      row.recent_failure ? 'Review the failed verification in the last 24 hours (' + row.recent_failure + ').' : undefined;
     if (reason) {
       if (o.awaitingProbe && row?.registered_at && row.ok && !row.live && !row.recent_failure &&
           new Date(row.checked_at).getTime() >= Math.max(now-DAY_MS,new Date(row.registered_at).getTime()))
@@ -379,7 +387,7 @@ export class PaidRostersV2 {
   private refreshingTrials = false;
   private needsSnapshot = false;
   current?: V2Roster; preview?: V2Roster; upcoming?: V2Roster;
-  quality?: (hotkey: string, model: string) => {service_ms: number | null; deprioritized: boolean};
+  quality?: (hotkey: string, model: string) => {service_ms: number | null; deprioritized: boolean; attempts?:number; failed?:number};
   persons?: () => Promise<ReadonlyMap<string, string>>;
   private readonly startedAt: number;
   private running = false; private lastPreview = 0; private frozen = false;
@@ -439,6 +447,8 @@ export class PaidRostersV2 {
       for (const c of candidates) {
         const q = this.quality?.(c.hotkey, c.model);
         c.serviceMs = q?.service_ms; c.unhealthy = q?.deprioritized;
+        if(q?.deprioritized && q.attempts && q.failed!=null)
+          c.dispatchWarning = 'Recent dispatch failures: '+q.failed+'/'+q.attempts+'. '+dispatchRule(q.attempts)+'.';
       }
       const previous = await rosterForEpoch(this.sql, target - 1, this.epochMs, this.from);
       const vacancy = new Set<string>();
@@ -624,13 +634,15 @@ export class PaidRostersV2 {
     const target = this.preview?.targets.find(t => t.model === c.model && t.tier === tier);
     const ranked = this.ranked(c.model, tier), at = ranked.findIndex(x => x.hotkey === hotkey);
     const holders = this.preview?.members.filter(m => m.model === c.model && m.tier === tier) ?? [];
-    const weakest = holders.length ? this.candidates.find(x => x.hotkey === holders[holders.length - 1].hotkey && x.model === c.model) : undefined;
+    // Fill order protects incumbents and is not necessarily rank order.
+    const holderKeys = new Set(holders.map(m => m.hotkey));
+    const weakest = ranked.filter(x => holderKeys.has(x.hotkey)).at(-1);
     let gap: string | null = null;
     if (!member && weakest && at >= 0) {
       const names = ['uptime', 'SSH pass rate', 'GPU-work rate'], steps = [10, 1, 1];
       const mine = rankKey(c), theirs = rankKey(weakest);
       const i = mine.findIndex((v, k) => v !== theirs[k]);
-      gap = i < 0 ? 'tied on ranking criteria' : `${names[i]} ${Math.abs(theirs[i] - mine[i]) / steps[i]}% ${mine[i] < theirs[i] ? 'lower' : 'higher'}`;
+      gap = i < 0 ? 'tied on ranking criteria' : `${names[i]} ${Math.abs(theirs[i] - mine[i]) / steps[i]} percentage points ${mine[i] < theirs[i] ? 'lower' : 'higher'}`;
     }
     const key = `${groupKey(c.model, tier)}|${hotkey}`, since = this.challenges.get(key), pausedAt = this.pauses.get(key);
     const units = member?.units ?? unitsFor(c.model, c.provenSlots, c.ceilingUnits);

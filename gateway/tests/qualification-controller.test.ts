@@ -158,3 +158,13 @@ test('unused recovery picks cost nothing and concurrent sends cannot overspend t
   refresh();
   expect(pick().reserve).toBeUndefined();
 });
+
+test('gap compares the weakest qualifying holder regardless of vacancy fill order',()=>{
+  const roster=new PaidRostersV2(null as never,epoch-100,ms,()=>[],{livenessSeconds:300,barMs:6000},()=>now);
+  const {plan}=fixture();
+  plan.members=['weak','strong'].map(hotkey=>({...plan.members[0],hotkey}));
+  roster.preview=plan;
+  roster['candidates']=['weak','outside','strong'].map((key,i)=>({...candidate(key),requests:105,success:1,
+    p95Seconds:15,ttftP95Ms:500,uptime7d:0.8+0.1*i,sshPassRate:1,gpuWorkRate:1}));
+  expect(roster.lookup('outside').v2?.rank?.weakest_holder_gap).toBe('uptime 10 percentage points higher');
+});

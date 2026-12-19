@@ -145,6 +145,33 @@
     return [...rows.values()];
   }
   // v2 nests qualification under `progress`; v1 has it flat.
+
+  function dispatchCard(q) {
+    const n = q.attempts, f = q.failed;
+    const rate = n ? ' (' + (100 * f / n).toFixed(2) + '%)' : '';
+    const reasons = Object.entries(q.failure_reasons || {}).map(([key, count]) => key + ' × ' + count);
+    const rows = [
+      h('div', {}, f + ' failures in ' + n + ' attempts' + rate + ' · ' + (q.deprioritized ? 'Above limit' : 'Within limit')),
+      h('div', {}, q.rule || 'Below 50% at 5–19 attempts. At most 1% at 20+.'),
+      h('div', {}, 'Current UTC hour and 23 prior hours, limited to the current gateway process.'),
+    ];
+    if (reasons.length) rows.push(h('div', {}, reasons.join(' · ')));
+    for (const d of q.upstream_400 || []) rows.push(h('div', {}, 'HTTP 400 · ' + d.parameter + ' · ' + d.reason + ' × ' + d.count));
+    if (q.failure_reasons?.upstream_400) rows.push(h('div', {}, 'Connector labels only. Unknown means no reliable detail was reported. Check the pinned serving config before changing limits.'));
+    if (q.deprioritized) rows.push(h('div', {}, 'Check the listed errors in your connector logs. The gate clears when the rate passes the applicable rule or failures age out. Roster status updates on the next evaluation.'));
+    return rows;
+  }
+
+  function rankAdvice(gap) {
+    if (!gap) return '';
+    if (gap.includes('higher')) return 'Stay qualified and maintain the lead. A preview comparison alone does not start a challenge.';
+    if (gap.startsWith('uptime')) return 'Keep the miner online. Older downtime rolls out after seven days.';
+    if (gap.startsWith('SSH')) return 'Check SSH reachability and keep hardware checks passing.';
+    if (gap.startsWith('GPU')) return 'Check GPU-work responses and leave enough free VRAM for challenges.';
+    return 'A tie cannot displace a holder. Improve uptime, SSH pass rate or GPU-work rate.';
+  }
+
+
   function qualificationCard(row) {
     const p = row.progress || row;
     const valid = n => Number.isFinite(n) && n >= 0;
@@ -381,6 +408,8 @@
     out.replaceChildren(h('p', { class: 'mg-muted mg-mt' }, 'Checking ' + short(hotkey) + '…'));
     const mock = forceMock || example;
     const safe = (f, fb) => mock ? Promise.resolve(fb()) : f().catch(() => null);
+    // An explicit recheck must not reuse page-load dispatch or position data.
+    if (!mock) { cache.delete('lb'); cache.delete('roster'); }
     const [lb, hw, look, r, econ, acct] = await Promise.all([
       mock ? MOCK.leaderboard() : leaderboard(),
       safe(() => get(API.hardware(hotkey)), () => MOCK.hardware(hotkey)),
@@ -471,6 +500,10 @@
     else add('info', 'Sumsub and operator agreement (ZDR only)', kyc === 'pending' ? 'Your verification is in review. Meanwhile you can still hold an Open position.' : kyc === 'none' ? 'Not verified. That is fine for Open positions: they need no KYC.' : 'Open positions need no KYC. ZDR status is shown on the provider portal.',
       [h('span', {}, 'Only if you want ZDR positions: '), h('a', { href: 'https://provider.kitani.ai/#zdr' }, 'verify with Sumsub and sign the operator agreement'), h('span', {}, ' (one person, one coldkey).')]);
 
+    for (const [id, q] of Object.entries(miner?.dispatch_qualification || {})) {
+      add(q.deprioritized ? 'bad' : 'ok', 'Dispatch health · ' + model(id).name, dispatchCard(q));
+    }
+
     // The request count and measured pace use different rolling windows.
     if (!ev) add('warn', 'Qualification', look?.status || 'Qualification data unavailable. Check again later.');
     for (const row of evidence) {
@@ -478,16 +511,25 @@
       if (row === evidence[evidence.length - 1]) details.push(h('div', { class: 'mg-trial-foot' },
         'Only completed, funded customer requests count. Free traffic, miner-linked jobs and probes can appear in logs without advancing this counter. Estimates use the last 24 hours of activity. Reaching the minimum makes you eligible for consideration if all other checks pass.'));
       const sample = row.progress || row;
+      const timing = row.normalized_ttft_ms;
+      if (Number.isFinite(timing?.p95)) details.push(h('div', {}, 'Normalized p95 first token · ' + Math.round(timing.p95) + ' ms / ' + timing.bar_p95 + ' ms'));
+      const scores = [['Uptime', row.uptime_7d], ['SSH', row.ssh_pass_rate_7d], ['GPU work', row.gpu_work_rate_7d]]
+        .filter(([, value]) => Number.isFinite(value)).map(([label, value]) => label + ' ' + (100 * value).toFixed(2) + '%');
+      if (scores.length) details.push(h('div', {}, '7-day ranking · ' + scores.join(' · ')));
+      if (timing?.p95 > timing?.bar_p95) details.push(h('div', {}, 'Check prompt processing speed and queueing under load.'));
       const poorQuality = sample.requests > 0 && ((Number.isFinite(sample.success) && sample.success < RULES.minCompleted) ||
         (sample.p95_completion_seconds ?? sample.p95Seconds) > RULES.maxP95);
-      add(poorQuality ? 'bad' : row.qualified ? 'ok' : 'warn', 'Qualification · ' + model(row.model).name, details,
+      const blocked = poorQuality || timing?.p95 > timing?.bar_p95 || (row.qualified === false && sample.requests >= sample.required_requests && !row.load_test?.proven_concurrency);
+      add(blocked ? 'bad' : row.qualified ? 'ok' : 'warn', 'Qualification · ' + model(row.model).name, details,
         poorQuality ? [h('span', {}, 'Aim for at least 99% completion and p95 completion within 180s. Check for timeouts or lower concurrency.')] : null);
     }
 
     // Rank / position
     if (member) add('ok', 'Paid-roster position', `${member.role === 'primary' ? 'Primary' : 'Paid reserve'} position on ${model(member.model).name} · ${member.units} unit${member.units === 1 ? '' : 's'} · ${planLabel(r)}`);
     else if (v2 && v2.rank) add('info', `No current seat · Rank #${v2.rank.rank} on ${model(v2.rank.model).name} · ${v2.tier === 'zdr' ? 'ZDR' : 'Open'} tier`,
-      v2.challenge ? `Challenge ${v2.challenge.paused ? 'paused during a vacancy' : 'in progress'} · ${v2.challenge.hours}/${RULES.challengeHours} hours.` : (v2.rank.weakest_holder_gap ? 'Gap to the weakest holder: ' + v2.rank.weakest_holder_gap : ''),
+      [v2.rank.weakest_holder_gap && h('div', {}, 'Gap to weakest qualified preview holder · ' + v2.rank.weakest_holder_gap),
+        h('div', {}, rankAdvice(v2.rank.weakest_holder_gap)),
+        v2.challenge ? `Challenge ${v2.challenge.paused ? 'paused during a vacancy' : 'in progress'} · ${v2.challenge.hours}/${RULES.challengeHours} hours.` : ''],
       [h('span', {}, v2.challenge?.paused ? 'Stay qualified. Progress is held for up to 3 hours. To resume, you must still outrank the weakest holder when the group fills.' : 'One miner can hold multiple units. Rank alone does not secure a seat. Published rosters are fixed. To challenge a full group, stay qualified and ahead of its weakest holder for 24 hours.')]);
     else add('info', 'Rank and position', 'No published position for this hotkey. Ranking uses 7-day uptime, then SSH history, then verified GPU work.');
     for (const term of new Set([r.upcoming, r.preview])) {
@@ -506,7 +548,7 @@
 
     const bad = items.filter(i => i.state === 'bad').length, wait = items.filter(i => i.state === 'warn').length;
     out.replaceChildren(
-      h('div', { class: 'mg-verdict mg-' + (bad ? 'bad' : wait ? 'warn' : 'ok') }, h('b', {}, bad ? `${bad} thing${bad > 1 ? 's' : ''} to fix` : wait ? `Nothing to fix · ${wait} in progress` : 'Everything checks out'), h('span', {}, ' · ' + short(hotkey)),
+      h('div', { class: 'mg-verdict mg-' + (bad ? 'bad' : wait ? 'warn' : 'ok') }, h('b', {}, bad ? `${bad} thing${bad > 1 ? 's' : ''} to fix` : wait ? `${wait} checks pending` : 'Everything checks out'), h('span', {}, ' · ' + short(hotkey)),
         mock ? h('span', { class: 'mg-tag' }, 'Sample data') : null),
       h('ul', { class: 'mg-check' }, ...items.map(i => h('li', { class: 'mg-' + i.state },
         mark(i.state), h('span', { class: 'mg-sr' }, { ok: 'Pass: ', bad: 'Fix: ', warn: 'In progress: ', info: 'Info: ' }[i.state]),

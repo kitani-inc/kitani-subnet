@@ -232,6 +232,11 @@ A candidate must pass all of these checks. None of them is a ranking.
      context label alone cannot exempt a refusal.
      A successful retry counts prior input refusals against the refusing miners. Timeouts
      and server errors still count even if every attempted miner fails.
+     The public leaderboard groups counted HTTP 400s by allowlisted reason and parameter
+     in `dispatch_qualification[model].upstream_400`. Connector labels are diagnostic only.
+     Missing or unrecognized labels appear as `unknown`. No prompts, values or upstream
+     error text appear in this breakdown. Null and empty-list stop options are omitted.
+     Invalid Unicode or empty stop strings fail before dispatch.
 6. **Latency bar.** The p95 of normalized TTFT must be at or below `KITANI_V2_P95_TTFT_MS` (default
    6,000 ms). Normalized TTFT is `(time from dispatch to first token) / (1 + max(0, prompt tokens − 1000) /
    4000)`. The bar uses **US customers'** requests (the country api2 forwards in `x-kitani-customer-country`)

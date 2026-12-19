@@ -195,6 +195,8 @@ export function scoreFingerprint(fp: Fingerprint, observed: Map<string, Position
 export function minerRequest(body: Record<string, unknown>, maxTokens: number, topLogprobs = 5) {
   // Only what generation needs: nothing that identifies the customer (user, metadata, ...) reaches a miner.
   const kept: Record<string, unknown> = Object.fromEntries(GENERATION_FIELDS.filter(k => body[k] !== undefined).map(k => [k, body[k]]));
+  // No stop sequences requested. Some servers distinguish [] or null from omission.
+  if (kept.stop == null || (Array.isArray(kept.stop) && kept.stop.length === 0)) delete kept.stop;
   if ('reasoning_effort' in kept) {
     const effort = minerEffort(kept.reasoning_effort, body.model);
     if (effort === undefined) delete kept.reasoning_effort; else kept.reasoning_effort = effort;

@@ -402,3 +402,8 @@ test('a contradictory reference still gates when peers saw only a cutoff disagre
   expect(await make(hub,s.store,'different').check(model,req,'M','open',observed)).toBe('miner_caught');
   expect(s.records[0][3]).toBe('reference_confirmed_mismatch');
 });
+
+test('no stop sequences are omitted without changing real stops',()=>{
+  for(const stop of [null,[]]) expect(minerRequest({stop},512)).not.toHaveProperty('stop');
+  for(const stop of ['\n',[' ', '🛑']]) expect(minerRequest({stop},512)).toMatchObject({stop});
+});

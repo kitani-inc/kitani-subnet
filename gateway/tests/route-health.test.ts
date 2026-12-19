@@ -75,3 +75,13 @@ test('only bounded failure categories survive and they expire with the sample',(
   now=86_400_000;
   expect(h.failureReasons('m')).toEqual({});
 });
+
+test('400 counts are allowlisted, scoped and expire with dispatch buckets',()=>{
+  let now=5000;
+  const h=new RouteHealth(()=>now);
+  for(let i=0;i<2;i++) h.record('a',false,true,undefined,undefined,'miner_error:upstream_400',{reason:'private',parameter:'secret'});
+  expect(h.rejectionCounts('a')).toEqual([{reason:'unknown',parameter:'unknown',count:2}]);
+  expect(h.rejectionCounts('b')).toEqual([]);
+  now=86400000;
+  expect(h.rejectionCounts('a')).toEqual([]);
+});

@@ -127,18 +127,51 @@
     return MOCK.roster();
   }
   const plan = r => r.active || r.upcoming || r.preview || { models: [], members: [] };
-  /* One row per model, whichever policy the gateway publishes:
-     v1 (demand-roster-v1): plan.models[] with primary/reserve/filled counts;
-     v2 (emissions-v2): top-level models[] with tiers {zdr, open: {positions, filled}}. */
-  function rosterRows(r) {
-    if (Array.isArray(r.models) && r.models.some(m => m.tiers)) return r.models.map(m => {
-      const t = Object.values(m.tiers), total = t.reduce((n, x) => n + x.positions, 0), filled = t.reduce((n, x) => n + x.filled, 0);
-      return { model: m.model, total, filled, units: model(m.model).units, tiers: m.tiers, detail: `${total} paid position${total === 1 ? '' : 's'} (ZDR + Open) · ${filled} filled` };
-    });
-    return plan(r).models.map(m => ({ model: m.model, total: m.primary + m.reserve, filled: m.filledPrimary + m.filledReserve, units: m.gpuUnits, tiers: m.tiers || null,
-      detail: `${m.primary} positions + ${m.reserve} paid reserve${m.reserve === 1 ? '' : 's'} · ${m.filledPrimary + m.filledReserve} filled` }));
+  // Use one term for targets and awards. The top-level tier counts count hotkeys.
+  function rosterRows(pl) {
+    const rows = new Map();
+    for (const t of pl.targets) {
+      const total = (t.primary + t.reserve) * t.gpuUnits;
+      const filled = pl.members.filter(m => m.model === t.model && m.tier === t.tier)
+        .reduce((sum, m) => sum + m.units, 0);
+      if (!Number.isFinite(total) || !Number.isFinite(filled) || filled < 0 || filled > total)
+        throw Error('Invalid roster capacity');
+      const row = rows.get(t.model) || { model: t.model, total: 0, filled: 0, tiers: {} };
+      row.tiers[t.tier] = { total, filled };
+      row.total += total;
+      row.filled += filled;
+      rows.set(t.model, row);
+    }
+    return [...rows.values()];
   }
   // v2 nests qualification under `progress`; v1 has it flat.
+
+  function dispatchCard(q) {
+    const n = q.attempts, f = q.failed;
+    const rate = n ? ' (' + (100 * f / n).toFixed(2) + '%)' : '';
+    const reasons = Object.entries(q.failure_reasons || {}).map(([key, count]) => key + ' × ' + count);
+    const rows = [
+      h('div', {}, f + ' failures in ' + n + ' attempts' + rate + ' · ' + (q.deprioritized ? 'Above limit' : 'Within limit')),
+      h('div', {}, q.rule || 'Below 50% at 5–19 attempts. At most 1% at 20+.'),
+      h('div', {}, 'Current UTC hour and 23 prior hours, limited to the current gateway process.'),
+    ];
+    if (reasons.length) rows.push(h('div', {}, reasons.join(' · ')));
+    for (const d of q.upstream_400 || []) rows.push(h('div', {}, 'HTTP 400 · ' + d.parameter + ' · ' + d.reason + ' × ' + d.count));
+    if (q.failure_reasons?.upstream_400) rows.push(h('div', {}, 'Connector labels only. Unknown means no reliable detail was reported. Check the pinned serving config before changing limits.'));
+    if (q.deprioritized) rows.push(h('div', {}, 'Check the listed errors in your connector logs. The gate clears when the rate passes the applicable rule or failures age out. Roster status updates on the next evaluation.'));
+    return rows;
+  }
+
+  function rankAdvice(gap) {
+    if (!gap) return '';
+    if (gap.includes('higher')) return 'Stay qualified and maintain the lead. A preview comparison alone does not start a challenge.';
+    if (gap.startsWith('uptime')) return 'Keep the miner online. Older downtime rolls out after seven days.';
+    if (gap.startsWith('SSH')) return 'Check SSH reachability and keep hardware checks passing.';
+    if (gap.startsWith('GPU')) return 'Check GPU-work responses and leave enough free VRAM for challenges.';
+    return 'A tie cannot displace a holder. Improve uptime, SSH pass rate or GPU-work rate.';
+  }
+
+
   function qualificationCard(row) {
     const p = row.progress || row;
     const valid = n => Number.isFinite(n) && n >= 0;
@@ -314,31 +347,35 @@
 
   /* ---------- 2. Should I rent a GPU? ---------- */
   async function renderRent(root) {
-    root.replaceChildren(h('p', { class: 'mg-muted' }, 'Loading live positions…'));
-    const [r, lb] = await Promise.all([roster(), leaderboard()]);
-    const pl = plan(r);
-    const serving = {}; for (const m of lb.miners || []) if (m.online) for (const id of m.models || []) serving[id] = (serving[id] || 0) + 1;
-    const rows = rosterRows(r).filter(x => x.total > 0).map(x => {
-      const open = x.total - x.filled, crowd = serving[x.model] || 0;
-      return Object.assign(x, { open, crowd, state: open <= 0 ? 'full' : crowd >= x.total ? 'crowded' : 'open' });
-    });
+    root.replaceChildren(h('p', { class: 'mg-muted' }, 'Loading roster capacity…'));
+    const r = forceMock ? MOCK.roster() : await once('roster', () => get(API.capacity));
+    const pl = r.preview || r.upcoming || r.active;
+    if (!pl?.targets || !pl.members) {
+      root.replaceChildren(h('p', { class: 'mg-muted' }, 'Roster capacity is unavailable. Please check again before renting.'));
+      return;
+    }
+    const label = r.mock ? 'Sample data' : pl === r.preview ? (r.preview_frozen ? 'Published roster' : 'Provisional preview') : planLabel(r);
+    const rows = rosterRows(pl).filter(x => x.total > 0);
     const card = r => {
       const info = model(r.model);
-      const status = r.state === 'full' ? h('div', { class: 'mg-status mg-status-bad' }, h('b', {}, 'Full.'), ' Don\'t rent for this model.')
-        : r.state === 'crowded' ? h('div', { class: 'mg-status mg-status-warn' }, h('b', {}, `${r.crowd} miners competing.`), ' Expect to compete for a position.')
-        : h('div', { class: 'mg-status mg-status-ok' }, h('b', {}, 'Room to join.'), ` ${r.crowd} miner${r.crowd === 1 ? '' : 's'} serving it now.`);
+      const open = r.total - r.filled;
+      const status = open === 0
+        ? h('div', { class: 'mg-status mg-status-bad' }, 'Full. All units are assigned.')
+        : h('div', { class: 'mg-status mg-status-warn' }, 'Check your tier below. Unassigned units do not guarantee a paid position.');
       const tierLine = r.tiers ? h('div', { class: 'mg-tiers' }, ...['zdr', 'open'].filter(t => r.tiers[t]).map(t => {
-        const x = r.tiers[t], left = x.positions - x.filled;
-        return h('span', { class: 'mg-chip ' + (left <= 0 ? 'mg-bad' : 'mg-ok') }, (t === 'zdr' ? 'ZDR' : 'Open') + ': ' + (left <= 0 ? 'full' : left + ' open'), ' · ', `${x.filled}/${x.positions}`);
+        const x = r.tiers[t], left = x.total - x.filled;
+        return h('span', { class: 'mg-chip ' + (left <= 0 ? 'mg-bad' : 'mg-ok') }, (t === 'zdr' ? 'ZDR' : 'Open') + ': ' + (left <= 0 ? 'full' : left + ' open'), ' · ', `${x.filled}/${x.total} units`);
       })) : h('div', { class: 'mg-tiers' }, h('span', { class: 'mg-chip' }, 'ZDR / Open split comes with the assignments'));
-      const bar = h('div', { class: 'mg-bar', 'aria-hidden': 'true' }, ...Array.from({ length: r.total }, (_, i) => h('i', { class: i < r.filled ? 'on' : '' })));
-      return h('article', { class: 'mg-card mg-pad mg-model mg-' + r.state },
-        h('div', { class: 'mg-model-head' }, h('div', {}, h('h3', {}, info.name), h('p', { class: 'mg-muted' }, info.hw, ' · ', `${r.units} unit${r.units > 1 ? 's' : ''} per position`)),
-          h('div', { class: 'mg-big' }, h('b', {}, r.open <= 0 ? '0' : r.open), h('small', {}, 'open'))),
-        bar, h('p', { class: 'mg-small' }, r.detail), status, tierLine);
+      const bar = h('div', { class: 'mg-bar', 'aria-hidden': 'true' },
+        h('i', { class: 'on', style: `width:${100 * r.filled / r.total}%` }));
+      return h('article', { class: 'mg-card mg-pad mg-model mg-' + (open ? 'open' : 'full') },
+        h('div', { class: 'mg-model-head' }, h('div', {}, h('h3', {}, info.name), h('p', { class: 'mg-muted' }, info.hw)),
+          h('div', { class: 'mg-big' }, h('b', {}, open), h('small', {}, open === 1 ? 'unit open' : 'units open'))),
+        bar, h('p', { class: 'mg-small' }, `${r.filled} of ${r.total} units assigned across both tiers`), status, tierLine);
     };
     root.replaceChildren(...[
-      h('p', { class: 'mg-stamp' }, h('span', { class: 'mg-tag ' + (r.active ? 'mg-tag-ok' : 'mg-tag-warn') }, planLabel(r)), r.mock ? h('span', { class: 'mg-tag' }, 'Sample data') : null, ' ', pl.preparedAt ? 'Updated ' + et(pl.preparedAt) : ''),
+      h('p', { class: 'mg-stamp' }, h('span', { class: 'mg-tag' }, label, pl.epoch ? ' · Term ' + pl.epoch : ''), ' ', pl.preparedAt ? 'Updated ' + et(pl.preparedAt) : ''),
+      h('p', { class: 'mg-fine' }, 'One miner can hold multiple units. Published rosters are fixed. Check your hotkey below for your current assignment.'),
       rows.length ? null : h('p', { class: 'mg-status mg-status-warn mg-mt-s' }, 'No positions are published right now. Wait for the next preview before renting.'),
 
       h('div', { class: 'mg-grid' }, ...rows.map(card)),
@@ -371,6 +408,8 @@
     out.replaceChildren(h('p', { class: 'mg-muted mg-mt' }, 'Checking ' + short(hotkey) + '…'));
     const mock = forceMock || example;
     const safe = (f, fb) => mock ? Promise.resolve(fb()) : f().catch(() => null);
+    // An explicit recheck must not reuse page-load dispatch or position data.
+    if (!mock) { cache.delete('lb'); cache.delete('roster'); }
     const [lb, hw, look, r, econ, acct] = await Promise.all([
       mock ? MOCK.leaderboard() : leaderboard(),
       safe(() => get(API.hardware(hotkey)), () => MOCK.hardware(hotkey)),
@@ -461,6 +500,10 @@
     else add('info', 'Sumsub and operator agreement (ZDR only)', kyc === 'pending' ? 'Your verification is in review. Meanwhile you can still hold an Open position.' : kyc === 'none' ? 'Not verified. That is fine for Open positions: they need no KYC.' : 'Open positions need no KYC. ZDR status is shown on the provider portal.',
       [h('span', {}, 'Only if you want ZDR positions: '), h('a', { href: 'https://provider.kitani.ai/#zdr' }, 'verify with Sumsub and sign the operator agreement'), h('span', {}, ' (one person, one coldkey).')]);
 
+    for (const [id, q] of Object.entries(miner?.dispatch_qualification || {})) {
+      add(q.deprioritized ? 'bad' : 'ok', 'Dispatch health · ' + model(id).name, dispatchCard(q));
+    }
+
     // The request count and measured pace use different rolling windows.
     if (!ev) add('warn', 'Qualification', look?.status || 'Qualification data unavailable. Check again later.');
     for (const row of evidence) {
@@ -468,18 +511,34 @@
       if (row === evidence[evidence.length - 1]) details.push(h('div', { class: 'mg-trial-foot' },
         'Only completed, funded customer requests count. Free traffic, miner-linked jobs and probes can appear in logs without advancing this counter. Estimates use the last 24 hours of activity. Reaching the minimum makes you eligible for consideration if all other checks pass.'));
       const sample = row.progress || row;
+      const timing = row.normalized_ttft_ms;
+      if (Number.isFinite(timing?.p95)) details.push(h('div', {}, 'Normalized p95 first token · ' + Math.round(timing.p95) + ' ms / ' + timing.bar_p95 + ' ms'));
+      const scores = [['Uptime', row.uptime_7d], ['SSH', row.ssh_pass_rate_7d], ['GPU work', row.gpu_work_rate_7d]]
+        .filter(([, value]) => Number.isFinite(value)).map(([label, value]) => label + ' ' + (100 * value).toFixed(2) + '%');
+      if (scores.length) details.push(h('div', {}, '7-day ranking · ' + scores.join(' · ')));
+      if (timing?.p95 > timing?.bar_p95) details.push(h('div', {}, 'Check prompt processing speed and queueing under load.'));
       const poorQuality = sample.requests > 0 && ((Number.isFinite(sample.success) && sample.success < RULES.minCompleted) ||
         (sample.p95_completion_seconds ?? sample.p95Seconds) > RULES.maxP95);
-      add(poorQuality ? 'bad' : row.qualified ? 'ok' : 'warn', 'Qualification · ' + model(row.model).name, details,
+      const blocked = poorQuality || timing?.p95 > timing?.bar_p95 || (row.qualified === false && sample.requests >= sample.required_requests && !row.load_test?.proven_concurrency);
+      add(blocked ? 'bad' : row.qualified ? 'ok' : 'warn', 'Qualification · ' + model(row.model).name, details,
         poorQuality ? [h('span', {}, 'Aim for at least 99% completion and p95 completion within 180s. Check for timeouts or lower concurrency.')] : null);
     }
 
     // Rank / position
     if (member) add('ok', 'Paid-roster position', `${member.role === 'primary' ? 'Primary' : 'Paid reserve'} position on ${model(member.model).name} · ${member.units} unit${member.units === 1 ? '' : 's'} · ${planLabel(r)}`);
-    else if (v2 && v2.rank) add('info', `Rank #${v2.rank.rank} on ${model(v2.rank.model).name} · ${v2.rank.positions} paid positions`,
-      v2.challenge ? `Challenge ${v2.challenge.paused ? 'paused during a vacancy' : 'in progress'} · ${v2.challenge.hours}/${RULES.challengeHours} hours.` : (v2.rank.weakest_holder_gap ? 'Gap to the weakest holder: ' + v2.rank.weakest_holder_gap : ''),
-      [h('span', {}, v2.challenge?.paused ? 'Stay qualified. Progress is held for up to 3 hours. To resume, you must still outrank the weakest holder when the group fills.' : 'A rank alone does not secure a seat. Published rosters are fixed. To challenge a full group, stay qualified and ahead of its weakest holder for 24 hours.')]);
+    else if (v2 && v2.rank) add('info', `No current seat · Rank #${v2.rank.rank} on ${model(v2.rank.model).name} · ${v2.tier === 'zdr' ? 'ZDR' : 'Open'} tier`,
+      [v2.rank.weakest_holder_gap && h('div', {}, 'Gap to weakest qualified preview holder · ' + v2.rank.weakest_holder_gap),
+        h('div', {}, rankAdvice(v2.rank.weakest_holder_gap)),
+        v2.challenge ? `Challenge ${v2.challenge.paused ? 'paused during a vacancy' : 'in progress'} · ${v2.challenge.hours}/${RULES.challengeHours} hours.` : ''],
+      [h('span', {}, v2.challenge?.paused ? 'Stay qualified. Progress is held for up to 3 hours. To resume, you must still outrank the weakest holder when the group fills.' : 'One miner can hold multiple units. Rank alone does not secure a seat. Published rosters are fixed. To challenge a full group, stay qualified and ahead of its weakest holder for 24 hours.')]);
     else add('info', 'Rank and position', 'No published position for this hotkey. Ranking uses 7-day uptime, then SSH history, then verified GPU work.');
+    for (const term of new Set([r.upcoming, r.preview])) {
+      if (!term || term.epoch === pl.epoch || !term.epoch) continue;
+      const award = term.members?.find(m => m.hotkey === hotkey);
+      const published = term === r.upcoming || r.preview_frozen;
+      add('info', `${published ? 'Published roster' : 'Provisional preview'} · Term ${term.epoch}`,
+        award ? `${model(award.model).name} · ${award.tier === 'zdr' ? 'ZDR' : 'Open'} · ${award.units} unit${award.units === 1 ? '' : 's'}` : 'No position assigned for this term.');
+    }
 
     // Projected
     const units = member ? member.units : v2 && v2.position ? v2.position.units : lt && lt.units > 0 ? +lt.units : ev ? model(ev.model).units : (miner && miner.models && miner.models[0] ? model(miner.models[0]).units : 1);
@@ -489,7 +548,7 @@
 
     const bad = items.filter(i => i.state === 'bad').length, wait = items.filter(i => i.state === 'warn').length;
     out.replaceChildren(
-      h('div', { class: 'mg-verdict mg-' + (bad ? 'bad' : wait ? 'warn' : 'ok') }, h('b', {}, bad ? `${bad} thing${bad > 1 ? 's' : ''} to fix` : wait ? `Nothing to fix · ${wait} in progress` : 'Everything checks out'), h('span', {}, ' · ' + short(hotkey)),
+      h('div', { class: 'mg-verdict mg-' + (bad ? 'bad' : wait ? 'warn' : 'ok') }, h('b', {}, bad ? `${bad} thing${bad > 1 ? 's' : ''} to fix` : wait ? `${wait} checks pending` : 'Everything checks out'), h('span', {}, ' · ' + short(hotkey)),
         mock ? h('span', { class: 'mg-tag' }, 'Sample data') : null),
       h('ul', { class: 'mg-check' }, ...items.map(i => h('li', { class: 'mg-' + i.state },
         mark(i.state), h('span', { class: 'mg-sr' }, { ok: 'Pass: ', bad: 'Fix: ', warn: 'In progress: ', info: 'Info: ' }[i.state]),
@@ -597,8 +656,12 @@
       const v1 = { preparedAt: new Date(Date.now() - 18 * 6e4).toISOString(), members: [], models: [
         m('qwen/qwen4-35b-a3b', 8, 2, 4, 1, 8, 2, 4), m('qwen/qwen4-35b-a3b-uncensored', 8, 2, 4, 1, 6, 0, 3),
         m('qwen/qwen4-35b-a3b-abliterated', 4, 1, 4, 1, 2, 0, 2), m('qwen/qwen3.8-27b-uncensored', 3, 1, 4, 1, 1, 0, 1), m('z-ai/glm-5.3-flash-uncensored', 4, 1, 8, 4, 1, 0, 2)] };
-      // Sample data is v2-shaped (what the gateway publishes from Dec 11): tiers per model at the top level.
-      return { mock: true, policy: 'emissions-v2', preview: { preparedAt: v1.preparedAt, members: [] }, models: v1.models.map(x => ({ model: x.model, tiers: x.tiers })) };
+      const targets = [], members = [];
+      for (const m of v1.models) for (const [tier, x] of Object.entries(m.tiers)) {
+        targets.push({ model: m.model, tier, primary: x.positions, reserve: 0, gpuUnits: m.gpuUnits });
+        if (x.filled) members.push({ model: m.model, tier, units: x.filled * m.gpuUnits });
+      }
+      return { mock: true, preview: { preparedAt: v1.preparedAt, targets, members } };
     },
     hardware: hk => ({ hotkey: hk, checked: true, mode: 'active', ok: true, failures: [], gpus: [{ name: 'NVIDIA GeForce RTX 5090' }], checked_at: new Date(Date.now() - 3 * 36e5).toISOString() }),
     lookup: hk => ({ hotkey: hk, evidence: [{ model: 'qwen/qwen4-35b-a3b-abliterated', progress: { requests: 87, required_requests: 100, qualification_rate_per_hour: 2.6, estimated_hours_remaining: 5,
@@ -676,7 +739,7 @@ background:linear-gradient(180deg,#17181b,#111214);box-shadow:inset 0 1px 0 rgb(
 .mg-big small{color:var(--mg-muted);font-size:12px}
 .mg-full .mg-big b{color:var(--mg-bad)}.mg-open .mg-big b{color:var(--mg-ok)}.mg-crowded .mg-big b{color:var(--mg-warn)}
 
-.mg-bar{display:flex;gap:3px}.mg-bar i{flex:1;height:8px;border-radius:2px;background:#1d1e21}.mg-bar i.on{background:var(--mg-accent)}
+.mg-bar{height:8px;border-radius:2px;background:#1d1e21;overflow:hidden}.mg-bar i{display:block;height:100%}.mg-big{flex:none}.mg-bar i.on{background:var(--mg-accent)}
 .mg-full .mg-bar i.on{background:var(--mg-bad)}
 .mg-status{position:relative;padding:10px 12px 10px 30px;border:1px solid var(--mg-line);border-radius:10px;color:var(--mg-ink2);font-size:13px;line-height:1.5}
 .mg-status::before{content:'';position:absolute;left:13px;top:17px;width:6px;height:6px;border-radius:50%;background:var(--mg-muted)}

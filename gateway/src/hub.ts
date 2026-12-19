@@ -6,7 +6,7 @@ import { isBlockedMiner } from './miner-bans';
 import { PassivePair, type StreamTap } from './passive-pair';
 import { CAPACITY_PILOT_VERSION, supportsCapacityPilot, type GpuWorkPilot } from './gpu-work-pilot';
 import type { CapacitySlot } from './pair-checks';
-import { RouteHealth, deadlineReason, generatedDelta, decodeRate, median } from './route-health';
+import { dispatchRule, RouteHealth, deadlineReason, generatedDelta, decodeRate, median } from './route-health';
 import type { OpenDevicePilot } from './open-device-pilot';
 import { RECOMMENDED_MINER_VERSION, Challenges, verifyHello, type Hello, type Tier } from './identity';
 import { confirmedAttestationFailure, type Attestor, type AttestationFrame, type Verdict } from './attestation';
@@ -761,7 +761,9 @@ export class Hub {
       dispatch_qualification: Object.fromEntries([...s.models].filter(([, m]) => m.verified).map(([id]) => {
         const {attempts, failed, failure_rate, deprioritized} = this.routeHealth.qualification(s.hello!.hotkey+'|'+id);
         const limit = this.contextLimit(s.hello!.hotkey,id);
-        return [id,{attempts, failed, failure_rate, deprioritized, failure_reasons:this.routeHealth.failureReasons(s.hello!.hotkey+'|'+id), effective_context:Number.isFinite(limit)?limit:null}];
+        return [id,{attempts, failed, failure_rate, deprioritized, rule:dispatchRule(attempts),
+          upstream_400:this.routeHealth.rejectionCounts(s.hello!.hotkey+'|'+id),
+          failure_reasons:this.routeHealth.failureReasons(s.hello!.hotkey+'|'+id), effective_context:Number.isFinite(limit)?limit:null}];
       })),
       slots: Object.fromEntries([...s.models].filter(([, m]) => m.verified).map(([id, m]) => [id, { max: m.max, active: m.active }])) }));
   }
@@ -913,8 +915,8 @@ export class Hub {
   }
 
   /** A request-shaped rejection that no other miner confirmed: count it as an ordinary dispatch failure. */
-  dispatchFault(hotkey: string, model: string, status: string) {
-    this.routeHealth.record(hotkey + '|' + model, false, true, undefined, undefined, 'miner_error:upstream_'+status);
+  dispatchFault(hotkey: string, model: string, status: string, detail?: Detail) {
+    this.routeHealth.record(hotkey + '|' + model, false, true, undefined, undefined, 'miner_error:upstream_'+status,detail);
   }
 
   // Only used after verified capacity. An empty approval set denies every ZDR fallback.

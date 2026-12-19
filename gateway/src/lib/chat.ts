@@ -56,7 +56,9 @@ export function validateChat(v: unknown): ChatRequest {
 function validateGeneration(v:JsonObject) {
   if (v.stop != null) {
     const stops=Array.isArray(v.stop)?v.stop:[v.stop];
-    if (stops.some(s=>typeof s!=='string'||!s.length)) throw new ApiError(400,'stop must contain nonempty strings.');
+    // A lone UTF-16 surrogate can survive JSON.parse but fail downstream UTF-8 encoding.
+    if (stops.some(s=>typeof s!=='string'||!s.length||/[\uD800-\uDFFF]/u.test(s)))
+      throw new ApiError(400,'stop must contain nonempty Unicode strings.');
   }
   if (v.seed!=null && !Number.isSafeInteger(v.seed)) throw new ApiError(400,'seed must be an integer.');
   if (v.logprobs!=null && typeof v.logprobs!=='boolean') throw new ApiError(400,'logprobs must be boolean.');
