@@ -197,7 +197,7 @@ export class Hub {
     const only = hello.models.length === 1 ? hello.models[0] : undefined;
     const ds = hello.models.find(m=>m.id===DS1214);
     const automatic = only?.id===DS1214 && s.tier==='open';
-    if (ds && (hello.models.filter(m=>m.id===DS1214).length!==1 || !operatorAllowed(hello.hotkey) || !ds.max_model_len || ds.max_model_len>131072 ||
+    if (ds && (hello.models.filter(m=>m.id===DS1214).length!==1 || !operatorAllowed(hello.hotkey) || !ds.max_model_len || ds.max_model_len>1048576 ||
         (!automatic && (!this.o.fingerprints.has(DS1214) || !this.dsReady(hello)))))
       return this.deny(s.socket,'deepseek1214_requires_verified_4_or_8_gpu_pilot');
     const launch = automatic || (only && s.tier==='open' && this.o.launchOpen?.(only.id) && !this.o.fingerprints.has(only.id));
