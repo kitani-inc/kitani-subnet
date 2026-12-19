@@ -224,9 +224,12 @@ A candidate must pass all of these checks. None of them is a ranking.
    - a passing gateway load test on the current hardware (proven concurrency of 1 or more and a known GPU class);
    - gateway dispatch failures at or below 1% at 20 or more attempts, and below 50% at
      5–19 attempts. Fewer than five attempts are inconclusive. The gateway uses the current
-     and preceding 23 hourly buckets since restart. Context rejections, gateway send failures,
+     and preceding 23 hourly buckets since restart. Gateway-confirmed context overflows, gateway send failures,
      delayed gateway timers (at least one second late), and corroborated input rejections
-     (400/413/422 from two distinct miners with no successful retry) are excluded.
+     (400/413/422 before generation from distinct hotkeys under two registered coldkeys
+     with no successful retry) are excluded. The gateway checks sampling, stop strings,
+     tool selection and structured output parameters before routing. A miner-supplied
+     context label alone cannot exempt a refusal.
      A successful retry counts prior input refusals against the refusing miners. Timeouts
      and server errors still count even if every attempted miner fails.
 6. **Latency bar.** The p95 of normalized TTFT must be at or below `KITANI_V2_P95_TTFT_MS` (default

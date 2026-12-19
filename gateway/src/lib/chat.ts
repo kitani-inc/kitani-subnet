@@ -46,5 +46,41 @@ export function validateChat(v: unknown): ChatRequest {
   if (v.tools !== undefined && (!Array.isArray(v.tools) || !v.tools.every(t => isObject(t) && t.type === 'function' && isObject(t.function) && typeof t.function.name === 'string')))
     throw new ApiError(422, 'Invalid tool definitions.');
   validateSampling(v);
+  validateGeneration(v);
   return v as ChatRequest;
+}
+
+
+// Validate customer-controlled fields before picking a miner. Keep optional nulls
+// and valid extension fields intact. Never echo prompts, schema or tool payloads.
+function validateGeneration(v:JsonObject) {
+  if (v.stop != null) {
+    const stops=Array.isArray(v.stop)?v.stop:[v.stop];
+    if (stops.some(s=>typeof s!=='string'||!s.length)) throw new ApiError(400,'stop must contain nonempty strings.');
+  }
+  if (v.seed!=null && !Number.isSafeInteger(v.seed)) throw new ApiError(400,'seed must be an integer.');
+  if (v.logprobs!=null && typeof v.logprobs!=='boolean') throw new ApiError(400,'logprobs must be boolean.');
+  if (v.top_logprobs!=null && (!Number.isSafeInteger(v.top_logprobs) || Number(v.top_logprobs)<0 || Number(v.top_logprobs)>20))
+    throw new ApiError(400,'top_logprobs must be an integer from 0 to 20.');
+  if (v.logit_bias!=null && (!isObject(v.logit_bias) || Object.entries(v.logit_bias).some(([id,bias])=>
+    !/^\d+$/.test(id) || !Number.isSafeInteger(Number(id)) || typeof bias!=='number' || !Number.isFinite(bias))))
+    throw new ApiError(400,'logit_bias requires numeric token IDs and finite numeric values.');
+  if (v.parallel_tool_calls!=null && typeof v.parallel_tool_calls!=='boolean')
+    throw new ApiError(400,'parallel_tool_calls must be boolean.');
+  const tools=Array.isArray(v.tools)?v.tools:[];
+  if (tools.some(t=>!t.function.name.trim() || (t.function.parameters!=null && !isObject(t.function.parameters))))
+    throw new ApiError(400,'Invalid tools function name or parameters.');
+  const choice=v.tool_choice;
+  if (choice!=null && choice!=='none' && choice!=='auto') {
+    if (choice==='required') {
+      if (!tools.length) throw new ApiError(400,'tool_choice requires at least one tool.');
+    } else {
+      const name=isObject(choice) && choice.type==='function' && isObject(choice.function) && choice.function.name;
+      if (!name || !tools.some(t=>t.function.name===name)) throw new ApiError(400,'tool_choice must reference a supplied function.');
+    }
+  }
+  const format=v.response_format;
+  if (format!=null && (!isObject(format) || typeof format.type!=='string' || !format.type.trim() ||
+      (format.type==='json_schema' && (!isObject(format.json_schema) || !isObject(format.json_schema.schema)))))
+    throw new ApiError(400,'Invalid response_format or JSON schema.');
 }

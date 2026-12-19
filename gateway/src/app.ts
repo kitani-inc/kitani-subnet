@@ -200,6 +200,7 @@ export async function chat(deps: AppDeps, request: Request, zdr=false, free=fals
     }
     row[field]++;
   };
+  const refusingOwners=new Set<string>();
   let recovery:RecoveryTicket={};
   const pick = async (exclude?: ReadonlySet<string>) => {
     recovery={}; // Each retry owns its own dispatch ticket.
@@ -213,7 +214,10 @@ export async function chat(deps: AppDeps, request: Request, zdr=false, free=fals
     const linked = deps.hub.linkedHotkeys(avoid);
     if (linked.size && !exclude) deps.metrics?.inc('kitani_subnet_self_linked_skips_total');
     const skip = linked.size ? new Set([...linked, ...(exclude ?? [])]) : exclude;
-    const verified = deps.hub.pick(body.model,tiers,skip,allowed,affinityKey(body, customer),fastest,window && !exclude ? hot=>count(hot,'eligible') : undefined, priority, contextTokens, recovery);
+    // Prefer an independent retry within the original tier, approval and self-traffic filters.
+    const route=(excluded?:ReadonlySet<string>)=>deps.hub.pick(body.model,tiers,excluded,allowed,affinityKey(body, customer),fastest,window && !exclude ? hot=>count(hot,'eligible') : undefined, priority, contextTokens, recovery);
+    const siblings=refusingOwners.size ? deps.hub.linkedHotkeys(refusingOwners) : undefined;
+    const verified=(siblings?.size ? route(new Set([...(skip??[]),...siblings])) : null) ?? route(skip);
     if (verified) return verified;
     if (allowLaunch && (!zdr || allowed?.size)) {
       const launch = deps.hub.pickLaunch(body.model,contextTokens,skip,allowed);
@@ -273,8 +277,8 @@ export async function chat(deps: AppDeps, request: Request, zdr=false, free=fals
   let hotkey: string | null = picked, iterator!: AsyncIterator<unknown>, head: unknown[] = [], served = false, tier = deps.hub.tierOf(picked) ?? 'private';
   let provisional = false;
   const tried = new Set<string>();
-  // Keep input rejections pending across retries. Only a second distinct miner can
-  // corroborate them. Transport errors and 5xx are accounted independently in Hub.
+  // Snapshot registered owners before dispatch. Hotkey siblings cannot corroborate
+  // each other. Transport errors and 5xx are accounted independently in Hub.
   const rejected = new Map<string,string>();
   let contextRejections = 0;
   const outcomes:string[] = [];
@@ -282,6 +286,7 @@ export async function chat(deps: AppDeps, request: Request, zdr=false, free=fals
     if (outcomes.length && !free) console.info(JSON.stringify({event:'dispatch_retry',model:body.model,outcomes,result}));
   };
   for (let attempt = 0; attempt < 3 && hotkey && !abort.signal.aborted; attempt++) {
+    const owner=deps.hub.sessionOwner(hotkey);
     tried.add(hotkey); tier = deps.hub.tierOf(hotkey) ?? tier;
     const firstToken = new AbortController();
     const deadline = zdr && body.model === 'z-ai/glm-5.3-flash-uncensored'
@@ -313,8 +318,8 @@ export async function chat(deps: AppDeps, request: Request, zdr=false, free=fals
         break;
       }
       const status = clientRejection(error);
-      if (status === '400' && (String(error).endsWith('upstream_400:context_length') ||
-          contextTokens > (deps.hub.contextLimit?.(hotkey, body.model) ?? Infinity))) {
+      // A context label from the miner alone is not proof of oversized input.
+      if (status === '400' && contextTokens > (deps.hub.contextLimit?.(hotkey, body.model) ?? Infinity)) {
         outcomes.push('context_length');
         contextRejections++;
         deps.metrics?.inc('kitani_subnet_context_rejections_total');
@@ -325,7 +330,8 @@ export async function chat(deps: AppDeps, request: Request, zdr=false, free=fals
         if (status) {
           const matched = [...rejected.values()].includes(status);
           rejected.set(hotkey, status);
-          if (matched && rejected.size >= 2) break;
+          if (owner) refusingOwners.add(owner);
+          if (matched && refusingOwners.size >= 2 && rejected.size>=2) break;
         } else if (!['gateway_stall','gateway_send','dispatch_unavailable','first_token_deadline'].includes(reason)) {
           deps.metrics?.inc('kitani_subnet_miner_failures_total', { tier: deps.hub.tierOf(hotkey) ?? 'gone' });
         }
@@ -339,7 +345,7 @@ export async function chat(deps: AppDeps, request: Request, zdr=false, free=fals
     report('interrupted');
     throw unavailable('Subnet dispatch interrupted.');
   }
-  if (!served && rejected.size >= 2) {
+  if (!served && rejected.size >= 2 && refusingOwners.size >= 2) {
     const codes = new Set(rejected.values());
     deps.metrics?.inc('kitani_subnet_client_rejections_total', {status:codes.size===1 ? [...codes][0]! : 'mixed'});
     report('client_rejection');

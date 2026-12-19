@@ -1112,6 +1112,7 @@ test('out-of-range sampling parameters are refused with a 400 before any miner s
 
 test('a 400 that a second miner confirms goes back to the customer and counts against no miner', async () => {
   const a = await join_({...honest, rejectOnTraffic: 400}), b = await join_({...honest, rejectOnTraffic: 400}), c = await join_({...honest, rejectOnTraffic: 400});
+  for(const {m} of [a,b,c]) hub['byHotkey'].get(m.hotkey)!.owner=m.hotkey;
   const r = await chat(msg);
   expect(r.status).toBe(400);
   expect((await r.json()).error.message).toContain('rejected the request parameters');
@@ -1214,11 +1215,15 @@ test('per-miner context limits filter dispatch and reject an oversized request b
   expect((await r.json()).error.code).toBe('context_length_exceeded');
   expect(count(large.m)).toBe(largeCount);
 });
-test('a context rejection does not increase the dispatch fault rate', async () => {
+test('an unsupported context claim cannot hide a refusal when a peer serves the request', async () => {
   const {m} = await join_({...honest, rejectOnTraffic:'400:context_length'});
-  const r = await chat(msg);
-  expect(r.status).toBe(400);
-  expect(hub.supportState(m.hotkey)?.models[0].recent_dispatch).toMatchObject({attempts:0, errors:0});
+  await join_(honest);
+  const pick=spyOn(hub,'pick');
+  pick.mockImplementationOnce(()=>m.hotkey);
+  try {
+    expect((await chat(msg)).status).toBe(200);
+    expect(hub.qualificationQuality(m.hotkey,MODEL)).toMatchObject({attempts:1, failed:1});
+  } finally {pick.mockRestore();}
 });
 
 test('paid launch is automatic, never verified or rewarded, and ends on the same socket',async()=>{
@@ -1344,6 +1349,7 @@ test('1214 signed open session waits for matching SSH, promotes via fingerprint 
 
 test('mixed input refusals are corroborated on exhaustion, even across a server error',async()=>{
   const miners=await Promise.all([400,500,422].map(rejectOnTraffic=>join_({...honest,rejectOnTraffic})));
+  for(const {m} of miners) hub['byHotkey'].get(m.hotkey)!.owner=m.hotkey;
   const order=miners.map(x=>x.m.hotkey);
   const pick=spyOn(hub,'pick').mockImplementation(()=>order.shift()??null);
   try {
@@ -1366,4 +1372,39 @@ test('all miners returning 500 still count individually',async()=>{
   const miners=await Promise.all([1,2,3].map(()=>join_({...honest,rejectOnTraffic:500})));
   expect((await chat(msg)).status).toBe(429);
   expect(miners.map(({m})=>hub.qualificationQuality(m.hotkey,MODEL).failed)).toEqual([1,1,1]);
+});
+
+
+test('malformed generation requests never consume a dispatch or change qualification',async()=>{
+  const {m}=await join_(honest);
+  const before=m.events.length;
+  for(const patch of [{stop:['ok','']},{stop:42},{seed:1.5},{logprobs:'no'},{top_logprobs:21},
+    {logit_bias:{abc:1}},{logit_bias:{123:'wrong'}},{parallel_tool_calls:1},
+    {tools:[{type:'function',function:{name:' ',parameters:[]}}]},{tool_choice:'required'},
+    {tool_choice:{type:'function',function:{name:'missing'}}},{response_format:{type:'json_schema',json_schema:{}}}])
+    expect((await chat({...msg,...patch})).status).toBe(400);
+  expect(m.events.length).toBe(before);
+  expect(hub.qualificationQuality(m.hotkey,MODEL)).toMatchObject({attempts:0,failed:0});
+  expect((await chat({...msg,stop:['end'],seed:0,logprobs:true,top_logprobs:20,logit_bias:{42:1},
+    tools:[{type:'function',function:{name:'go',parameters:{type:'object'}}}],
+    tool_choice:{type:'function',function:{name:'go'}},response_format:{type:'json_object'}})).status).toBe(200);
+});
+
+test('two hotkeys under one coldkey cannot excuse each other’s HTTP 400s',async()=>{
+  const miners=await Promise.all([1,2].map(()=>join_({...honest,rejectOnTraffic:400})));
+  for(const {m} of miners) hub['byHotkey'].get(m.hotkey)!.owner=owner;
+  expect((await chat(msg)).status).toBe(429);
+  for(const {m} of miners) expect(hub.qualificationQuality(m.hotkey,MODEL).failed).toBe(1);
+});
+
+test('retry prefers an independent registered owner and accepts context corroboration from a legacy peer',async()=>{
+  const a=await join_({...honest,rejectOnTraffic:'400:context_length'}), b=await join_(honest), c=await join_({...honest,rejectOnTraffic:400});
+  for(const {m} of [a,b]) hub['byHotkey'].get(m.hotkey)!.owner=owner;
+  hub['byHotkey'].get(c.m.hotkey)!.owner=nextOwner;
+  const pick=spyOn(hub,'pick');
+  pick.mockImplementationOnce(()=>a.m.hotkey);
+  try {
+    expect((await chat(msg)).status).toBe(400);
+    for(const {m} of [a,b,c]) expect(hub.qualificationQuality(m.hotkey,MODEL).attempts).toBe(0);
+  } finally {pick.mockRestore();}
 });
