@@ -28,3 +28,14 @@ test('incomplete or conflicting OCR fields remain on hold',()=>{
     {firstName:'Tran An',firstNameEn:'Tran An'},{middleName:'Minh'}])
     expect(signerMismatch(party,{...doc,...patch})).toBe('identity_name_unavailable');
 });
+
+test('Indian ID card full-name field needs both complete OCR forms and both individual names',()=>{
+  const doc={country:'IND',idDocType:'ID_CARD',firstName:'Asha Singh',firstNameEn:'ASHA SINGH'};
+  const party={entity:'individual',legal_name:'Asha Singh',signer_name:'Asha Singh'};
+  expect(signerMismatch(party,doc)).toBeNull();
+  for(const patch of [{signer_name:'Asha'},{legal_name:'Asha'},{legal_name:'Asha K Singh'}])
+    expect(signerMismatch({...party,...patch},doc)).toBe('identity_name_mismatch');
+  for(const patch of [{country:'USA'},{idDocType:'PASSPORT'},{firstNameEn:undefined},{firstNameEn:'Asha Raj'},
+    {firstName:'Asha',firstNameEn:'Asha'},{middleNameEn:'Devi'}])
+    expect(signerMismatch(party,{...doc,...patch})).toBe('identity_name_unavailable');
+});

@@ -264,7 +264,7 @@ export function createSumsub(sql:SQL, config:SumsubConfig | undefined, request?:
     await reconcile({type:'agreementCorrected',applicantId:row.applicant_id,externalUserId:row.external_user_id},null,null,coldkey);
     return status(coldkey);
   }
-  async function reconcile(event:{type:string;applicantId:string;externalUserId:string},date:Date|null,digest:string|null,correctingColdkey?:string) {
+  async function reconcile(event:{type:string;applicantId:string;externalUserId:string},date:Date|null,digest:string|null,correctingColdkey?:string,reviewAgreement?:string) {
     if (!config || !client) throw upstream();
     if (activeWebhooks >= 4) throw upstream();
     activeWebhooks++;
@@ -287,7 +287,11 @@ export function createSumsub(sql:SQL, config:SumsubConfig | undefined, request?:
         }
         if (row.applicant_id && row.applicant_id !== event.applicantId) return;
         const agreement = await currentAgreement(tx,coldkey);
-        if (correctingColdkey && (row.status!=='review' || row.reason!=='identity_name_mismatch' || !agreement || !row.reviewed_agreement_id || row.reviewed_agreement_id===agreement.application_id))
+        if (reviewAgreement) {
+          if (row.status!=='review' || row.reason!=='identity_name_unavailable' || row.reviewed_agreement_id!==reviewAgreement ||
+              agreement?.application_id!==reviewAgreement) throw new HttpError(409,'Name review changed.');
+          await tx`INSERT INTO provider_audit(actor,action,application_id) VALUES('support','approved_document_name_recheck',${reviewAgreement})`;
+        } else if (correctingColdkey && (row.status!=='review' || row.reason!=='identity_name_mismatch' || !agreement || !row.reviewed_agreement_id || row.reviewed_agreement_id===agreement.application_id))
           throw new HttpError(409,'Sign a corrected agreement before requesting another identity check.');
         // Serialize grants against reviewer bans as well as concurrent approvals for this wallet.
         await tx`SELECT pg_advisory_xact_lock(hashtextextended(${coldkey},132))`;
@@ -397,5 +401,16 @@ export function createSumsub(sql:SQL, config:SumsubConfig | undefined, request?:
       WHERE environment=${config.environment} AND coldkey=${coldkey}`;
     await tx`INSERT INTO provider_audit(actor,action,detail) VALUES('sumsub','identity_activated',${config.environment+' '+coldkey})`;
   }
-  return {status,start,webhook,recheck,activate};
+  // Staff tooling only. Re-evaluate a specific held record after a parser update.
+  // No browser route. Use the same signed-profile, risk, uniqueness and activation gates.
+  async function reviewName(coldkey:string, applicantId:string, agreementId:string) {
+    if (config?.environment!=='production') throw new HttpError(403,'Production only.');
+    const [row]=await sql`SELECT external_user_id FROM provider_sumsub_enrollments
+      WHERE environment='production' AND coldkey=${coldkey} AND applicant_id=${applicantId}
+        AND reviewed_agreement_id=${agreementId} AND status='review' AND reason='identity_name_unavailable'`;
+    if (!row) throw new HttpError(409,'Name review changed.');
+    await reconcile({type:'nameReview',applicantId,externalUserId:row.external_user_id},null,null,coldkey,agreementId);
+    return status(coldkey);
+  }
+  return {status,start,webhook,recheck,activate,reviewName};
 }

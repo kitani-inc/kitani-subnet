@@ -325,3 +325,22 @@ test('single-field Vietnamese license requires a complete corrected agreement an
   await signed(f.coldkey,'Tran Minh An');
   expect((await f.service.recheck(f.coldkey)).action).toBe('activate');
 });
+
+test('review of a single-field Indian ID is scoped, enforces duplicate checks and requires activation',async()=>{
+  for(const mode of ['bound','unbound','duplicate']){
+    const f=await fixture(),id=await signed(f.coldkey,'Asha Singh');
+    const doc:any=f.applicant.info.idDocs[0];
+    delete doc.lastName;
+    Object.assign(doc,{country:'IND',idDocType:'ID_CARD',firstName:'Asha Singh'});
+    if(mode==='unbound') await sql`DELETE FROM provider_kyc_attempts WHERE coldkey=${f.coldkey}`;
+    await f.service.webhook(eventRequest(f.event));
+    expect((await f.service.status(f.coldkey)).reason).toBe('identity_name_unavailable');
+    doc.firstNameEn='ASHA SINGH';
+    if(mode==='duplicate') f.duplicates({checks:[{answer:'RED'}]});
+    await expect(f.service.reviewName(f.coldkey,f.applicant.id,randomUUID())).rejects.toThrow('changed');
+    const result=await f.service.reviewName(f.coldkey,f.applicant.id,id);
+    expect(result.action).toBe(mode==='bound'?'activate':mode==='unbound'?'restart':null);
+    expect(await sql`SELECT 1 FROM subnet_zdr_coldkeys WHERE coldkey=${f.coldkey}`).toHaveLength(0);
+    await expect(f.service.reviewName(f.coldkey,f.applicant.id,id)).rejects.toThrow('changed');
+  }
+});
