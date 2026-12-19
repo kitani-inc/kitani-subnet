@@ -27,10 +27,10 @@ function rig() {
   return {hub,pilot,reports,session};
 }
 
-test('0.2.6 miners participate alongside 0.2.5 without accepting unknown versions', () => {
+for (const release of ['0.2.6','0.2.7']) test(release+' miners participate alongside 0.2.5 without accepting unknown versions', () => {
   const {hub, session} = rig();
-  const a = session('baseline'), b = session('updated', true, 0, '0.2.6');
-  const future = session('future', true, 0, '0.2.7');
+  const a = session('baseline'), b = session('updated', true, 0, release);
+  const future = session('future', true, 0, '0.2.8');
   expect(hub.idleCapacitySlots().map(s => s.hotkey).sort()).toEqual(['baseline','updated']);
   hub.sampleGpuWork();
   expect(a.frames[1]?.type).toBe('gpu_work_challenge');

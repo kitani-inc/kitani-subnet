@@ -4,9 +4,9 @@ import type { Socket } from './hub';
 import type { GpuEpochComparison } from './gpu-work-shadow';
 
 export const CAPACITY_PILOT_VERSION = '0.2.5';
-// The 0.2.6 connector keeps the 0.2.5 GPU worker, kernel and probe protocol.
+// Connectors 0.2.6 and 0.2.7 keep the 0.2.5 GPU worker, kernel and probe protocol.
 export function supportsCapacityPilot(version: string | null | undefined) {
-  return version === CAPACITY_PILOT_VERSION || version === '0.2.6';
+  return version === CAPACITY_PILOT_VERSION || version === '0.2.6' || version === '0.2.7';
 }
 
 export interface GpuCandidate { hotkey: string; socket: Socket; supportsWork: boolean; idle: boolean; paidBusy?: boolean; unpaidBusy?: boolean; declaredDevices?: number }
