@@ -376,6 +376,13 @@ An **outage epoch** for a hotkey is one where it was absent from the signed stat
 or had uptime below 85% (more than about two missed 5-minute probes). An epoch that the gateway did not
 sign is not counted against anyone.
 
+Liveness probes use fixed five-minute windows with randomized timing. On startup the gateway
+checks which miners have already been probed in the current window. A recorded failure still
+counts, and reconnecting cannot generate a second attempt for that window. For reviewed restart
+incidents, an operator can bridge a vesting gap only for an ungated miner with at least 75% uptime,
+nine successful probes, repeated admissions and no failed checks that epoch. This affects streak
+continuity only. Signed scores, rankings and settled payments stay unchanged.
+
 `streak_h` is the number of consecutive outage-free epochs ending at `E`, counted from the signed epochs.
 `V = ceil(72 h / epoch) = 60` epochs.
 

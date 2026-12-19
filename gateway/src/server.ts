@@ -1,3 +1,4 @@
+import { scheduleLiveness } from './liveness-schedule';
 import { SpotAudit } from './spot-audit';
 import {startLaunchWindows} from './launch';
 import { DS1214, validClass, startDeepSeekChecks } from './deepseek1214';
@@ -716,7 +717,7 @@ if (probeKeys.length || automaticPairs) {
 const every = (seconds: number, fn: (hotkey: string) => Promise<void>) => setInterval(() => {
   for (const h of hub.hotkeys()) setTimeout(() => fn(h).catch(console.error), Math.random() * seconds * 500);
 }, seconds * 1000);
-every(config.livenessSeconds, h => hub.liveness(h));
+scheduleLiveness(sql, config.livenessSeconds, epochMs, () => stopping ? [] : hub.hotkeys(), h => hub.liveness(h));
 if (pilotSetting) every(300, h => hub.refreshOpenDevice(h));
 every(config.verifySeconds, h => hub.reverify(h));
 setInterval(() => hub.expire(), 60_000);

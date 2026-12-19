@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { QualificationController, type RecoveryTicket } from './qualification-controller';
 import { loadQualificationEvidence } from './qualification-evidence';
 
@@ -34,12 +35,38 @@ export async function rosterForEpoch(sql: SQL, epoch: number, epochMs: number, f
   return row ? validateV2(row.plan as V2Roster) : undefined;
 }
 
+// Only the operator can write this mount. Bind each review to its epoch and original probe.
+function restartReviews(): {epoch:number; checkIds:string[]} | undefined {
+  try {
+    const data=JSON.parse(readFileSync('/run/kitani-capacity/liveness-reviews.json','utf8'));
+    if (Number.isSafeInteger(data.epoch) && Array.isArray(data.checkIds) && data.checkIds.length<=256 &&
+        data.checkIds.every((id:unknown)=>typeof id==='string' && /^[1-9][0-9]{0,17}$/.test(id))) return data;
+  } catch(e:any) { if(e?.code==='ENOENT') return; }
+  console.warn('invalid_liveness_reviews');
+}
+
 /** Newest first, with gaps preserved. Reviewed gates affect vesting without altering signed epochs. */
-export async function readVestingHistory(sql: SQL, epoch: number, lookback: number) {
+export async function readVestingHistory(sql: SQL, epoch: number, lookback: number, review=restartReviews()) {
   const start = epoch - lookback;
   const signed = new Map<number, Record<string, {uptime: number; gated: boolean}>>();
   for (const r of await sql`SELECT epoch,payload FROM subnet_epochs WHERE epoch>=${start} AND epoch<${epoch}`)
     signed.set(Number(r.epoch), JSON.parse(String(r.payload)).stats ?? {});
+  if (review && signed.has(review.epoch)) {
+    // Only bridge a narrow liveness shortfall for a clean, repeatedly readmitted miner.
+    // Never clear a gate, invent a missing epoch, or change earned capacity or ranking.
+    const reviewed=await sql`SELECT a.epoch,a.hotkey FROM subnet_checks a
+      JOIN subnet_checks c ON c.epoch=a.epoch AND c.hotkey=a.hotkey
+      WHERE a.id IN (SELECT value::bigint FROM jsonb_array_elements_text(${JSON.stringify(review.checkIds)}::text::jsonb))
+        AND a.epoch=${review.epoch}
+        AND a.kind='liveness' AND a.ok AND a.epoch>=${start} AND a.epoch<${epoch}
+      GROUP BY a.epoch,a.hotkey
+      HAVING bool_and(c.ok) AND count(DISTINCT c.id) FILTER(WHERE c.kind='liveness')>=9
+        AND count(DISTINCT c.id) FILTER(WHERE c.kind='verify' AND c.detail LIKE 'admission:%')>=2`;
+    for (const row of reviewed) {
+      const stat=signed.get(Number(row.epoch))?.[row.hotkey];
+      if (stat && !stat.gated && stat.uptime>=.75 && stat.uptime<V2.outageUptime) stat.uptime=V2.outageUptime;
+    }
+  }
   for (const r of await sql`SELECT c.epoch,c.hotkey FROM subnet_verifier_reviews r JOIN subnet_checks c ON c.id=r.check_id
     WHERE r.restore_vesting AND NOT c.ok AND (
       (c.kind='verifier' AND c.detail IN ('disagreed_with_majority','known_answer_failed'))

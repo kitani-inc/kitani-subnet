@@ -281,3 +281,13 @@ gating the miner. This requires five distinct choices, matching leading ranks,
 close log probabilities at every rank and a single cutoff change at divergence.
 Retries and reference checks still run. Other models retain their existing rules.
 An inconclusive result grants no spot pass or verifier credit.
+
+### Reviewed liveness gaps
+
+The optional operator-owned file `deploy/secrets/capacity-review/liveness-reviews.json`
+is mounted read-only at `/run/kitani-capacity/liveness-reviews.json`. Set mode 0640
+with the gateway group. Use a JSON object with a numeric `epoch`, a `checkIds` array
+of decimal strings (one successful liveness check ID per reviewed miner) and a
+`reason`. Only use after verifying deployment times and clean readmissions.
+The file applies to one epoch and has no effect once that epoch leaves the vesting
+window. Retain it through the full 72-hour lookback and archive before replacing.

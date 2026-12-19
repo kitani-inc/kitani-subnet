@@ -93,3 +93,26 @@ test('restart liveness gap holds an existing challenge without credit or eligibi
   await check(gap+3,false);
   expect(await restartProbePending(sql,'miner',boot,gap+4)).toBe(false);
 });
+
+test('restart reviews preserve only clean, reviewed streaks and leave signed uptime untouched',async()=>{
+  const {readVestingHistory}=await import('../src/roster-v2');
+  const {cleanStreak}=await import('../src/emissions-v2');
+  const epoch=420100,keys=['clean','failed','gate','absent','unreviewed','few','single'];
+  const stats=Object.fromEntries(keys.map(k=>[k,{uptime:k==='absent'?.5:.75,gated:k==='gate'}]));
+  const payload=JSON.stringify({stats});
+  await sql`INSERT INTO subnet_epochs(epoch,payload,signature) VALUES(${epoch},${payload},'x')`;
+  const ids:string[]=[];
+  for(const key of keys){
+    const rows=await sql`INSERT INTO subnet_checks(epoch,hotkey,kind,ok)
+      SELECT ${epoch},${key},'liveness',true FROM generate_series(1,${key==='few'?8:9}::int) RETURNING id`;
+    if(key!=='unreviewed') ids.push(String(rows[0].id));
+    await sql`INSERT INTO subnet_checks(epoch,hotkey,kind,ok,detail)
+      SELECT ${epoch},${key},'verify',true,'admission:pass' FROM generate_series(1,${key==='single'?1:4}::int)`;
+  }
+  await sql`INSERT INTO subnet_checks(epoch,hotkey,kind,ok) VALUES(${epoch},'failed','liveness',false)`;
+  expect((await readVestingHistory(sql,epoch+1,1))[0]?.clean.uptime).toBe(.75);
+  expect((await readVestingHistory(sql,epoch+1,1,{epoch:epoch-1,checkIds:ids}))[0]?.clean.uptime).toBe(.75);
+  const [reviewed]=await readVestingHistory(sql,epoch+1,1,{epoch,checkIds:ids});
+  for(const k of keys) expect(cleanStreak(k,reviewed!,[])).toBe(k==='clean'?1:0);
+  expect((await sql`SELECT payload FROM subnet_epochs WHERE epoch=${epoch}`)[0].payload).toBe(payload);
+});
