@@ -1,3 +1,4 @@
+import { rejectionDetail, type Rejection, type Outcome } from './rejection-audit';
 import type { RecoveryTicket } from './qualification-controller';
 import { dispatchReason } from './route-health';
 import type { PaidRosters } from './paid-roster';
@@ -26,6 +27,7 @@ const MAX_OUTPUT = 32_768;
 const DEFAULT_OUTPUT = 4_096;
 
 export interface AppDeps {
+  audit400?: (row:Rejection, outcome:Outcome)=>void;
   freeEligible?: FreeEligibility;
   paidRosters?: PaidRosters;
   /** SN132 v2 roster (KITANI_V2_FROM_EPOCH). Takes over the capacity view and hotkey lookup when set. */
@@ -282,7 +284,11 @@ export async function chat(deps: AppDeps, request: Request, zdr=false, free=fals
   const rejected = new Map<string,string>();
   let contextRejections = 0;
   const outcomes:string[] = [];
-  const report = (result:string) => {
+  const diagnostics:Rejection[]=[];
+  const report = (result:Outcome) => {
+    for (const row of diagnostics) {
+      try { deps.audit400?.(row,result); } catch { console.warn('upstream_400_audit_failed'); }
+    }
     if (outcomes.length && !free) console.info(JSON.stringify({event:'dispatch_retry',model:body.model,outcomes,result}));
   };
   for (let attempt = 0; attempt < 3 && hotkey && !abort.signal.aborted; attempt++) {
@@ -319,7 +325,15 @@ export async function chat(deps: AppDeps, request: Request, zdr=false, free=fals
       }
       const status = clientRejection(error);
       // A context label from the miner alone is not proof of oversized input.
-      if (status === '400' && contextTokens > (deps.hub.contextLimit?.(hotkey, body.model) ?? Infinity)) {
+      const overContext = status === '400' && contextTokens > (deps.hub.contextLimit?.(hotkey, body.model) ?? Infinity);
+      if (status === '400') {
+        const d = (error as {rejection?:unknown} | null)?.rejection as Partial<Rejection> | undefined;
+        const detail = overContext ? rejectionDetail('context_length','unknown') : rejectionDetail(d?.reason,d?.parameter);
+        diagnostics.push({hotkey, ...detail, source:overContext ? 'gateway' :
+          detail.reason==='unknown' && detail.parameter==='unknown' ? 'unknown' : 'miner'});
+        if (free && !overContext) report('free');
+      }
+      if (overContext) {
         outcomes.push('context_length');
         contextRejections++;
         deps.metrics?.inc('kitani_subnet_context_rejections_total');

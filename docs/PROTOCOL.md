@@ -45,6 +45,8 @@ shared prefix: top-1 match ≥ 0.90, top-5 Jaccard overlap ≥ 0.70, mean |Δlog
 - Gateway → `{"type":"serve","id":…,"body":{…OpenAI chat body…}}` (always `stream:true`, `logprobs:true`, `top_logprobs ≥ 5`;
   logprobs the customer did not ask for are stripped).
 - Miner → `{"type":"chunk","id":…,"data":{…}}`…, then `{"type":"done","id":…}` or `{"type":"error","id":…,"message":…}`.
+  For `upstream_400`, connectors may include fixed `reason` and `parameter` labels alongside `message`. Never forward raw errors, values or nested field paths. The gateway accepts only the categories in `rejection-audit.ts`. These are diagnostic hints and have no effect on scoring or retries. Older connectors may leave both unknown.
+  The private gateway volume stores up to 50,000 dispatch refusals in `upstream-400.sqlite` (table `upstream_400`), swept hourly at 72 hours. Fields are UTC minute since Unix epoch, public miner hotkey, source, reason, parameter and retry outcome. An outcome of `served` means a retry succeeded. It does not prove the previous rejection was a miner fault.
 - Gateway → `{"type":"cancel","id":…}` on customer disconnect. 120 s without a chunk ends the stream.
 
 api2 → gateway: `POST /internal/v1/chat/completions` with the shared internal key and `x-kitani-job-id`

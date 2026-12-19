@@ -1408,3 +1408,20 @@ test('retry prefers an independent registered owner and accepts context corrobor
     for(const {m} of [a,b,c]) expect(hub.qualificationQuality(m.hotkey,MODEL).attempts).toBe(0);
   } finally {pick.mockRestore();}
 });
+
+test('400 diagnostics are projected before logging and cannot change the corroboration rule',async()=>{
+  const rows:unknown[]=[];
+  deps.audit400=(row,result)=>rows.push({...row,result});
+  try {
+    for(const rejectionFields of [{reason:'invalid_schema',parameter:'tools'},{reason:'PRIVATE',parameter:'PRIVATE'}]){
+      const {m}=await join_({...honest,rejectOnTraffic:400,rejectionFields});
+      hub['byHotkey'].get(m.hotkey)!.owner=m.hotkey;
+    }
+    const response=await chat({...msg,messages:[{role:'user',content:'PRIVATE'}]});
+    expect(response.status).toBe(400);
+    expect(rows).toHaveLength(2);
+    expect(rows).toContainEqual(expect.objectContaining({result:'client_rejection',reason:'invalid_schema',parameter:'tools',source:'miner'}));
+    expect(rows).toContainEqual(expect.objectContaining({result:'client_rejection',reason:'unknown',parameter:'unknown',source:'unknown'}));
+    expect(JSON.stringify(rows)).not.toContain('PRIVATE');
+  } finally {deps.audit400=undefined;}
+});

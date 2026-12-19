@@ -1,3 +1,4 @@
+import { RejectionAudit, type Rejection, type Outcome as RejectionOutcome } from './rejection-audit';
 import { scheduleLiveness } from './liveness-schedule';
 import { SpotAudit } from './spot-audit';
 import {startLaunchWindows} from './launch';
@@ -273,6 +274,15 @@ metrics.describe('kitani_subnet_spot_checks_total', 'Spot-check outcomes');
 for (const tier of ['private', 'open'] as const) metrics.gauge('kitani_subnet_miners', () => hub.stats()[tier], { tier });
 metrics.gauge('kitani_subnet_miners_pending', () => hub.stats().pending);
 metrics.gauge('kitani_subnet_active_streams', () => hub.stats().streams);
+let rejectionAudit: RejectionAudit | undefined;
+if (config.production) {
+  try {
+    rejectionAudit = new RejectionAudit('/var/lib/kitani-capacity/upstream-400.sqlite');
+    setInterval(() => {
+      try { rejectionAudit?.sweep(); } catch { console.warn('upstream_400_cleanup_failed'); }
+    }, 3_600_000).unref();
+  } catch { console.error('upstream_400_audit_unavailable'); }
+}
 let spotAudit: SpotAudit | undefined;
 if (config.production) {
   try {
@@ -471,7 +481,7 @@ if (loadTable?.ok && process.env.KITANI_LOAD_TESTS !== 'off') {
   console.info(JSON.stringify({event:'load_tests',ceilings,floors,max_groups:LOAD.maxGroups,max_streams:LOAD.maxStreams}));
 }
 
-const deps = { moderateFreeBatch: moderationKey ? (input:string[],signal:AbortSignal)=>moderateFreeBatch(input,signal,moderationKey) : undefined, freeEligible:(hotkey:string,model:string)=>loadTester?.freeEligible(hotkey,model), paidRosters, rostersV2, hardware, minerUids, zdrPolicy, context, hub, epochs, spot, tokenizers, metrics, metricsToken: config.metricsToken, draining: false, trustProxy: config.trustProxy, defaultTier: config.defaultTier,
+const deps = { audit400:(row:Rejection,outcome:RejectionOutcome)=>rejectionAudit?.record(row,outcome), moderateFreeBatch: moderationKey ? (input:string[],signal:AbortSignal)=>moderateFreeBatch(input,signal,moderationKey) : undefined, freeEligible:(hotkey:string,model:string)=>loadTester?.freeEligible(hotkey,model), paidRosters, rostersV2, hardware, minerUids, zdrPolicy, context, hub, epochs, spot, tokenizers, metrics, metricsToken: config.metricsToken, draining: false, trustProxy: config.trustProxy, defaultTier: config.defaultTier,
   limits: { handshakes: new RateLimiter(30, 30) }, supportToken:process.env.KITANI_SUPPORT_GATEWAY_TOKEN, internalKey: config.internalKey };
 await startMinerBanRefresh(sql, () => hub.enforceBans());
 const server = serve(deps, config.port);

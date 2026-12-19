@@ -1,3 +1,4 @@
+import { rejectionDetail, type Detail } from './rejection-audit';
 import type { RecoveryTicket } from './qualification-controller';
 import { DS1214, operatorAllowed, validSize } from './deepseek1214';
 import { rosterPreference, type RoutedMember } from './paid-roster';
@@ -74,6 +75,7 @@ export type FreeEligibility = (hotkey: string, model: string) => boolean | undef
 type DispatchPriority = { free: FreeEligibility } | "paid";
 interface DispatchTiming { recovery?: RecoveryTicket; promptTokens: number; first: () => void; draining: () => boolean; firstTokens?: (chunk: unknown) => number; delivered?: () => number; passiveTokens?: () => number | null }
 interface Stream {
+  rejection?: Detail;
   paidSession?: Session;
   unpaid?: { session: Session; until: number };
   generated?: (chunk: unknown) => void;
@@ -1068,7 +1070,7 @@ export class Hub {
           if (taps && generatedDelta(chunk)) for (const t of taps) if (!t.signal.aborted) t.tap.output();
           continue;
         }
-        if (st.done) { if (st.error) throw new Error(st.error); finished = true; return; }
+        if (st.done) { if (st.error) throw Object.assign(new Error(st.error),{rejection:st.rejection}); finished = true; return; }
         await new Promise<void>(resolve => {
           st.wake = resolve;
           const idleDue = performance.now() + timeout;
@@ -1119,7 +1121,12 @@ export class Hub {
         if (st.generated && generatedDelta(f.data)) st.generated(f.data);
         st.chunks.push(f.data); st.sizes.push(size); st.queued += size; }
     } else if (f.type === 'done') st.done = true;
-    else { st.done = true; st.error = 'miner_error:' + String(f.message ?? '').slice(0, 200); }
+    else {
+      st.done = true;
+      st.error = 'miner_error:' + String(f.message ?? '').slice(0, 200);
+      if (f.message === 'upstream_400') st.rejection = rejectionDetail(f.reason, f.parameter);
+      if (f.message === 'upstream_400:context_length') st.rejection = rejectionDetail('context_length', 'unknown');
+    }
     st.wake?.();
   }
 }
