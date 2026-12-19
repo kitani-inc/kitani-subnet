@@ -194,7 +194,7 @@
     <a id="z-signin" class="btn btn-primary mt-5" href="#account?verify=1">Sign in with coldkey</a>
     <a id="z-dashboard" class="btn btn-secondary mt-5 hidden" href="#account">View dashboard</a>
     <div id="z-anchor" class="mt-5 hidden">
-      <label class="label" for="z-hotkey">Registered hotkey for this application</label>
+      <label id="z-hotkey-label" class="label" for="z-hotkey">Registered hotkey for this application</label>
       <select id="z-hotkey"></select>
       <p class="hint">Your verification applies to the owning coldkey. Each hotkey has its own ZDR switch.</p>
       <button id="z-1-next" class="btn btn-primary mt-4" type="button">Continue</button>
@@ -730,7 +730,7 @@
       : !o.miners.length ? 'Register a hotkey on Subnet 132 before applying.'
       : canSign ? 'Choose a registered hotkey to sign the ZDR Operator Agreement for this coldkey.'
       : 'Live identity verification is currently unavailable. Existing verification and hotkey settings are preserved.';
-    document.querySelector('label[for="z-hotkey"]').textContent = historical ? 'Registration at original signing' : 'Registered hotkey for this application';
+    $('z-hotkey-label').textContent = historical ? 'Registration at original signing' : 'Registered hotkey for this application';
     $('z-hotkey').replaceChildren(...(o?.miners || []).map(m => new Option('UID ' + m.uid + ' · ' + m.hotkey, m.hotkey)));
     if (historical) $('z-hotkey').add(new Option(historical,historical));
     const state = verification?.status || 'not_started';
