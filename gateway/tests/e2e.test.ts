@@ -1318,7 +1318,7 @@ test('1214 signed open session waits for matching SSH, promotes via fingerprint 
   o.launchOpen=id=>id===DS1214;
   o.deepSeekReady=(_,n)=>n===proof;
   try {
-    expect((await join_({...miner,contextLimit:131073},[DS1214])).verdict.type).toBe('deny');
+    expect((await join_({...miner,contextLimit:1048577},[DS1214])).verdict.type).toBe('deny');
     const missing=await join_({...miner,gpuWorkDevices:undefined},[DS1214]);
     proof=4;hub.reconcileDeepSeek();
     expect(hub.deepSeekStatus(missing.m.hotkey)).toBe('missing_device_count');
