@@ -104,12 +104,13 @@ test('pilot counter distinguishes a genuine zero from unavailable or sample data
 test('DeepSeek launch follows server status through the peer gate and the seven-day cutoff', () => {
   const render = renderPilotCards();
   const card = phase => render({miners: [], deepseek_launch: {model:'openuncensored/deepseek-v4.1-flash-uncensored',
-    phase, ends_at:'2027-01-02T14:30:00Z'}})[0];
+    phase, launch_primary:2, launch_reserve:1, units_per_position:4, ends_at:'2027-01-02T14:30:00Z'}})[0];
   const before = card('awaiting_peer_test');
   assert.match(before, /Awaiting peer test/);
   assert.match(before, /7 days after the first independent load test passes/);
   assert.match(before, /50 funded requests instead of 100/);
   assert.match(before, /24 clean hours instead of 72/);
+  assert.match(before, /Up to 12 units total .*2 primaries .*1 reserve/);
   const active = card('active');
   assert.match(active, /Launch live/);
   assert.match(active, /2027-01-02 14:30 UTC/);
@@ -118,32 +119,33 @@ test('DeepSeek launch follows server status through the peer gate and the seven-
 });
 
 const dsModel = 'openuncensored/deepseek-v4.1-flash-uncensored';
-const launch = phase => ({model: dsModel, phase});
+const launch = phase => ({model: dsModel, phase, launch_primary:2, launch_reserve:1, units_per_position:4});
 test('rental grid shows planned DeepSeek capacity without treating it as an opening', async () => {
   const preview = {epoch: 45, targets: [{model:'qwen/qwen4-35b-a3b',tier:'open',primary:1,reserve:1,gpuUnits:1}], members:[]};
   const text = await render({preview, deepseek_launch:launch('awaiting_peer_test')});
   assert.match(text, /Qwen4 35B A3B .*2 units open/);
   assert.match(text, /DeepSeek V4.1 Flash 1214 Uncensored .*0 units open/);
-  assert.match(text, /Planned launch .*Up to 8 units total/);
+  assert.match(text, /Planned launch .*Up to 12 units total/);
   assert.match(text, /Waiting for an independent load test/);
-  assert.doesNotMatch(text, /8 units open|0 of 8 units assigned/);
+  assert.doesNotMatch(text, /12 units open|0 of 12 units assigned/);
   const frozen = await render({preview,preview_frozen:true,deepseek_launch:launch('active')});
   assert.match(frozen, /No paid DeepSeek positions in this term/);
   assert.doesNotMatch(frozen, /Waiting for an independent load test/);
   const standard = await render({preview,deepseek_launch:launch('standard')});
-  assert.doesNotMatch(standard, /Planned launch|8 units open/);
+  assert.doesNotMatch(standard, /Planned launch|12 units open/);
   assert.doesNotMatch(await render({preview}), /DeepSeek/);
 });
 
 test('launch vacancies count at most four units per unoccupied DeepSeek position', async () => {
-  const target = {model:dsModel,tier:'open',primary:1,reserve:1,gpuUnits:4,launchStartedAt:1};
+  const target = {model:dsModel,tier:'open',primary:2,reserve:1,gpuUnits:4,launchStartedAt:1};
   const show = (awards, t=target) => render({deepseek_launch:launch('active'),
     preview:{targets:[t], members:awards.map(units=>({model:dsModel, tier:'open', units}))}});
-  assert.match(await show([]), /8 units open .*2 launch positions available/);
+  assert.match(await show([]), /12 units open .*3 launch positions available.*2 primaries .*1 reserve/);
   const partial = await show([2]);
   assert.equal(partial.split('DeepSeek V4.1 Flash').length, 2);
-  assert.match(partial, /4 units open .*2 of 8 units assigned .*1 launch position available/);
-  assert.doesNotMatch(partial, /6 units open|Planned launch/);
-  assert.match(await show([2,4]), /0 units open .*Both launch positions are assigned/);
-  assert.match(await show([2,4], {...target,launchStartedAt:undefined}), /2 units open .*Open: 2 open/);
+  assert.match(partial, /8 units open .*2 of 12 units assigned .*2 launch positions available/);
+  assert.doesNotMatch(partial, /10 units open|Planned launch/);
+  assert.match(await show([2,4]), /4 units open .*1 launch position available/);
+  assert.match(await show([2,4,4]), /0 units open .*All launch positions are assigned/);
+  assert.match(await show([2,4], {...target,launchStartedAt:undefined}), /6 units open .*Open: 6 open/);
 });

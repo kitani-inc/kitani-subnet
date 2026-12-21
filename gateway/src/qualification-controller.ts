@@ -1,6 +1,6 @@
 import {DS1214} from './deepseek1214';
 import {DS_LAUNCH} from './deepseek-launch';
-import {personOf, qualification, requestMinimum, V2, type V2Candidate, type V2Roster} from './emissions-v2';
+import {introductory, personOf, qualification, requestMinimum, V2, type V2Candidate, type V2Roster} from './emissions-v2';
 import {QualificationScheduler, type TrialCandidate} from './qualification';
 import type {QualificationEvidence} from './qualification-evidence';
 
@@ -85,12 +85,13 @@ export class QualificationController {
     // Give verified candidates a lane without modifying the published roster.
     const lanesToCheck = [...plan.targets];
     if (candidates.some(c => c.model === DS1214) && !lanesToCheck.some(t => t.model === DS1214))
-      lanesToCheck.push({model:DS1214, tier:'open', primary:1, reserve:1, slots:DS_LAUNCH.slots,
+      lanesToCheck.push({model:DS1214, tier:'open', primary:DS_LAUNCH.primary, reserve:DS_LAUNCH.reserve, slots:DS_LAUNCH.slots,
         gpuUnits:DS_LAUNCH.gpuUnits, peak:0, p99:0});
     for (const t of lanesToCheck) {
       const zdr = t.tier === 'zdr', model = t.model;
-      const filled = plan.members.filter(m=>m.model===model && m.tier===t.tier).reduce((n,m)=>n+m.units,0);
-      const vacant = filled < (t.primary+t.reserve)*t.gpuUnits;
+      const members = plan.members.filter(m=>m.model===model && m.tier===t.tier);
+      const vacant = introductory(t) ? members.length < t.primary + t.reserve :
+        members.reduce((n,m)=>n+m.units,0) < (t.primary+t.reserve)*t.gpuUnits;
       const demand = stats.demand.find(d=>d.model===model && d.zdr===zdr)?.count ?? 0;
       const rows = stats.miners.filter(r=>r.model===model && r.zdr===zdr && !seated.has(r.hotkey));
       const operators = new Map<string,{count:number; buckets:Set<number>}>();

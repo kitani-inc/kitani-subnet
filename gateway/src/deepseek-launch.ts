@@ -6,7 +6,7 @@ export const DS_LAUNCH = {
   vestMs: 86_400_000,
   minRequests: 50,
   // A TP4 host at its advertised four streams. Same 1:1 ratio as DS_SPEC.
-  slots: 4, gpuUnits: 4,
+  primary: 2, reserve: 1, slots: 4, gpuUnits: 4,
 } as const;
 
 export function inLaunch(start: number | undefined, now: number) {
@@ -32,6 +32,7 @@ export function launchInfo(start: number | undefined, now: number) {
     model: DS1214, phase: start === undefined ? 'awaiting_peer_test' : active ? 'active' : 'standard',
     starts_at: start ? new Date(start).toISOString() : null,
     ends_at: start ? new Date(start + DS_LAUNCH.durationMs).toISOString() : null,
+    launch_primary: DS_LAUNCH.primary, launch_reserve: DS_LAUNCH.reserve, units_per_position: DS_LAUNCH.gpuUnits,
     launch_days: DS_LAUNCH.durationMs / 86_400_000, launch_requests: DS_LAUNCH.minRequests,
     launch_vesting_hours: DS_LAUNCH.vestMs / 3_600_000,
   };

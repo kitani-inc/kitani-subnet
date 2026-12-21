@@ -854,6 +854,7 @@ test('DeepSeek enrollment keeps its terms through publication lag and settles 24
     provenSlots:4,ceilingUnits:8,requests:50,launchActive:true,success:1,p95Seconds:20,uptime7d:.99,sshPassRate:1,
     gpuWorkRate:.8,ttftP95Ms:1000,ttftMedianMs:600,latencyBasis:'us'}],{now:prepared});
   expect(plan.members.length).toBe(1);
+  expect(plan.totalUnits).toBe(12); // 4 of 12 units earn one third of the 75% capacity budget.
   const checks=[{hotkey,kind:'liveness',ok:true,detail:'miner_version=0.2.7;readiness_v1='+owner+',100'}];
   const stats={[hotkey]:{uptime:1,gated:false}};
   await sql`INSERT INTO subnet_load_tests(hotkey,model,tested_at,conclusive,proven,units,ceiling_units,advertised,hardware,output_check,levels,group_hotkeys)
@@ -869,11 +870,11 @@ test('DeepSeek enrollment keeps its terms through publication lag and settles 24
     return rewardSettlement(sql,n,ms,'burn',stats,true,countVersionSamples(checks),{from:epoch-5,checks},
       [],undefined,undefined,undefined,undefined,epoch);
   };
-  expect((await settle(epoch)).summary).toMatchObject({capacity_pending_micro_usd:37500000,deepseek_launch_vesting_epochs:20,vesting_epochs:60});
+  expect((await settle(epoch)).summary).toMatchObject({capacity_pending_micro_usd:25000000,deepseek_launch_vesting_epochs:20,vesting_epochs:60});
   const [balance]=await sql`SELECT launch_pending_micro_usd FROM subnet_capacity_vesting WHERE epoch=${epoch} AND hotkey=${hotkey}`;
-  expect(BigInt(balance.launch_pending_micro_usd)).toBe(37500000n);
+  expect(BigInt(balance.launch_pending_micro_usd)).toBe(25000000n);
   await sql`INSERT INTO subnet_epochs(epoch,payload,signature) VALUES(${epoch},${JSON.stringify({stats})},'x')`;
-  expect((await settle(epoch+1)).summary).toMatchObject({capacity_pending_micro_usd:0,capacity_vested_micro_usd:37500000,capacity_released_micro_usd:37500000});
+  expect((await settle(epoch+1)).summary).toMatchObject({capacity_pending_micro_usd:0,capacity_vested_micro_usd:25000000,capacity_released_micro_usd:25000000});
 });
 
 test('live DeepSeek roster preview opens after verified checks, accepts 50 funded jobs, and returns to 100 on day seven',async()=>{

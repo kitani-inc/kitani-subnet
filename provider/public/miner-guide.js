@@ -369,6 +369,13 @@
     launchLabels.push({ field, node });
     return node;
   }
+  const positionsLabel = (primary, reserve) =>
+    primary + (primary === 1 ? ' primary' : ' primaries') + ' + ' + reserve + (reserve === 1 ? ' reserve' : ' reserves');
+  function launchCapacity(status) {
+    const {launch_primary: primary, launch_reserve: reserve, units_per_position: units} = status;
+    if (![primary,reserve,units].every(n => Number.isSafeInteger(n) && n > 0)) return '';
+    return 'Up to ' + (primary + reserve) * units + ' units total · ' + positionsLabel(primary, reserve) + ' · Up to ' + units + ' units each.';
+  }
   function launchText(board) {
     const status = board?.deepseek_launch;
     if (board?.mock || !status || !isDeepSeek(status.model))
@@ -379,7 +386,7 @@
     const when = active ? 'For rosters prepared before ' + new Date(status.ends_at).toISOString().slice(0,16).replace('T',' ') + ' UTC' :
       'For 7 days after the first independent load test passes';
     return {tag: active ? 'Open tier · Launch live' : 'Open tier · Awaiting peer test',
-      details: when + ', qualify with 50 funded requests instead of 100. Capacity credits vest after 24 clean hours instead of 72. One primary and one reserve position. All other checks apply.'};
+      details: when + ', qualify with 50 funded requests instead of 100. Capacity credits vest after 24 clean hours instead of 72. ' + launchCapacity(status) + ' All other checks apply.'};
   }
   function updateNetwork(board) {
     const text = deepSeekOnline(board);
@@ -418,7 +425,7 @@
   function deepSeekWaitingCard(launch) {
     if (!isDeepSeek(launch?.model)) return null;
     const waiting = launch.phase === 'awaiting_peer_test';
-    const offer = waiting || launch.phase === 'active';
+    const offer = (waiting || launch.phase === 'active') && launchCapacity(launch);
     const reason = waiting
       ? 'Waiting for an independent load test. Two operators need matching GPU counts and different IPs.'
       : 'No paid DeepSeek positions in this term. Check the next preview before renting.';
@@ -426,7 +433,7 @@
       h('div', { class: 'mg-model-head' },
         h('div', {}, h('h3', {}, deepSeekTitle), h('p', { class: 'mg-muted' }, model(DEEPSEEK).hw)),
         h('div', { class: 'mg-big' }, h('b', {}, '0'), h('small', {}, 'units open'))),
-      offer ? h('p', { class: 'mg-small' }, 'Planned launch · Up to 8 units total. One primary and one reserve can each hold up to 4 units.') : null,
+      offer ? h('p', { class: 'mg-small' }, 'Planned launch · ' + offer) : null,
       h('div', { class: 'mg-status mg-status-warn' }, reason),
       h('div', { class: 'mg-tiers' }, h('span', { class: 'mg-chip' }, 'Open tier only'), setupLink()));
   }
@@ -444,15 +451,15 @@
       const info = model(r.model);
       const intro = isDeepSeek(r.model) && pl.targets.find(t => t.model === r.model && t.tier === 'open' && t.launchStartedAt);
       const count = intro ? pl.members.filter(m => m.model === r.model).length : 0;
-      // A partially proven seat cannot be split into a third position.
+      // A partially proven seat cannot be split into another position.
       const vacancies = intro ? Math.max(0, intro.primary + intro.reserve - count) : 0;
       const open = intro ? Math.min(r.total - r.filled, vacancies * intro.gpuUnits) : r.total - r.filled;
       const status = open === 0
-        ? h('div', { class: 'mg-status mg-status-bad' }, intro ? 'Both launch positions are assigned.' : 'Full. All units are assigned.')
+        ? h('div', { class: 'mg-status mg-status-bad' }, intro ? 'All launch positions are assigned.' : 'Full. All units are assigned.')
         : h('div', { class: 'mg-status mg-status-warn' }, intro
           ? `${vacancies} launch ${vacancies === 1 ? 'position' : 'positions'} available. Each can hold up to ${intro.gpuUnits} proven units.`
           : 'Check your tier below. Unassigned units do not guarantee a paid position.');
-      const tierLine = intro ? h('div', { class: 'mg-tiers' }, h('span', {class:'mg-chip'}, 'Open · 1 primary + 1 reserve')) : r.tiers ? h('div', { class: 'mg-tiers' }, ...['zdr', 'open'].filter(t => r.tiers[t]).map(t => {
+      const tierLine = intro ? h('div', { class: 'mg-tiers' }, h('span', {class:'mg-chip'}, 'Open · ' + positionsLabel(intro.primary, intro.reserve))) : r.tiers ? h('div', { class: 'mg-tiers' }, ...['zdr', 'open'].filter(t => r.tiers[t]).map(t => {
         const x = r.tiers[t], left = x.total - x.filled;
         return h('span', { class: 'mg-chip ' + (left <= 0 ? 'mg-bad' : 'mg-ok') }, (t === 'zdr' ? 'ZDR' : 'Open') + ': ' + (left <= 0 ? 'full' : left + ' open'), ' · ', `${x.filled}/${x.total} units`);
       })) : h('div', { class: 'mg-tiers' }, h('span', { class: 'mg-chip' }, 'ZDR / Open split comes with the assignments'));

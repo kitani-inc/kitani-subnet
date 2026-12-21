@@ -387,6 +387,12 @@ export async function rosterCandidatesV2(sql: SQL, live: readonly Live[], now: n
   return windows.map((w,i) => build[i]!(evidence.get(w.hotkey + '|' + w.model)));
 }
 
+// Only the launch position is capped. Keep the underlying test result intact.
+function projectedUnits(c: V2Candidate) {
+  const proven = unitsFor(c.model, c.provenSlots, c.ceilingUnits);
+  return c.model === DS1214 && (c.launchActive || c.awaitingPeer) ? Math.min(proven, DS_LAUNCH.gpuUnits) : proven;
+}
+
 export class PaidRostersV2 {
   private deepSeekStart?: number;
   private trials = new QualificationController();
@@ -631,7 +637,7 @@ export class PaidRostersV2 {
         return {tier, rank: rank < 0 ? null : rank + 1, of: this.ranked(c.model, tier).length,
           challenge: since ? {since: new Date(since).toISOString(), paused: pausedAt !== undefined, ready_at: pausedAt !== undefined ? null : new Date(since + V2.challengeMs).toISOString()} : null};
       });
-      const units = member?.units ?? (fail ? 0 : unitsFor(c.model, c.provenSlots, c.ceilingUnits));
+      const units = member?.units ?? (fail ? 0 : projectedUnits(c));
       return {model: c.model, load_test: loadTestOf(c), assigned: member ? {tier: member.tier, role: member.role, rank: member.rank, units: member.units, incumbent: member.incumbent} : null,
         tiers, qualification: fail ?? 'Qualified for selection', qualified: !fail,
         progress: {...(this.context && this.trials.fresh(this.now(),this.active()) && this.now()-this.lastPreview<=600_000 ? this.trials.lookup(c) : {}),
@@ -670,7 +676,7 @@ export class PaidRostersV2 {
       gap = i < 0 ? 'tied on ranking criteria' : `${names[i]} ${Math.abs(theirs[i] - mine[i]) / steps[i]} percentage points ${mine[i] < theirs[i] ? 'lower' : 'higher'}`;
     }
     const key = `${groupKey(c.model, tier)}|${hotkey}`, since = this.challenges.get(key), pausedAt = this.pauses.get(key);
-    const units = member?.units ?? unitsFor(c.model, c.provenSlots, c.ceilingUnits);
+    const units = member?.units ?? projectedUnits(c);
     const p = this.projection(units, hotkey, this.preview);
     return {tier, kyc: c.kyc ?? 'none', agreement: !!c.agreement, uptime_7d: c.uptime7d, ssh_history_days: c.sshHistoryDays ?? 0,
       load_test: loadTestOf(c), vesting: {hours: hours(Math.min(this.streaks.get(hotkey) ?? 0, vest)), of: hours(vest)},

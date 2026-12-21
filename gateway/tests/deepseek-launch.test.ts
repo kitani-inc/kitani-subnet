@@ -1,7 +1,7 @@
 import {beforeAll, afterAll, expect, test} from 'bun:test';
 import {DS1214} from '../src/deepseek1214';
 import {DS_LAUNCH, inLaunch, launchInfo, launchStart} from '../src/deepseek-launch';
-import {allocateV2, epochsFor, planRosterV2, qualification, requestMinimum, sizeTargets, validateV2, V2, type V2Candidate} from '../src/emissions-v2';
+import {beatingNow, allocateV2, epochsFor, planRosterV2, qualification, requestMinimum, sizeTargets, validateV2, V2, type V2Candidate} from '../src/emissions-v2';
 import {QualificationController, trialExclusion} from '../src/qualification-controller';
 import {initializeTestDatabase, testDatabase} from './db';
 
@@ -29,7 +29,7 @@ test('clock starts once at the first positive independent verdict, surviving res
   await sql`DELETE FROM subnet_load_tests`;
   await record(start+100,true,4,'pass');
   expect(await launchStart(sql,start+DS_LAUNCH.durationMs)).toBe(start);
-  expect(launchInfo(undefined,start).phase).toBe('awaiting_peer_test');
+  expect(launchInfo(undefined,start)).toMatchObject({phase:'awaiting_peer_test',launch_primary:2,launch_reserve:1,units_per_position:4});
   expect(inLaunch(start,start-1)).toBe(false);
   expect(inLaunch(start,start)).toBe(true);
   expect(inLaunch(start,start+7*86400000-1)).toBe(true);
@@ -48,18 +48,32 @@ test('only the request threshold changes for verified DeepSeek during the promot
     expect(qualification({...c,...patch})).toBeDefined();
 });
 
-test('one Open primary and one reserve, partial proof pays only proven units and all other targets stay unchanged',()=>{
+test('two Open primaries and one reserve, partial proof pays only proven units and all other targets stay unchanged',()=>{
   const baseline=sizeTargets([],undefined,epoch,ms);
   expect(baseline.some(t=>t.model===DS1214)).toBe(false);
   const targets=sizeTargets([{model:DS1214,tier:'open',p99:50,peak:80}],undefined,epoch,ms,{start,now:start});
   expect(targets.filter(t=>t.model!==DS1214)).toEqual(baseline);
   const seats=targets.filter(t=>t.model===DS1214);
   expect(seats).toHaveLength(1);
-  expect(seats[0]).toMatchObject({tier:'open',primary:1,reserve:1});
-  const plan=validateV2(planRosterV2(epoch,seats,[ds('a',{provenSlots:2}),ds('b'),ds('c')],{now:start}));
-  expect(plan.members.map(m=>m.role)).toEqual(['primary','reserve']);
-  expect(plan.members.length).toBe(2);
-  expect(plan.members.every(m=>m.units<=m.proven)).toBe(true);
+  expect(seats[0]).toMatchObject({tier:'open',primary:2,reserve:1});
+  const large = ds('b',{provenSlots:8});
+  const candidates = [ds('a',{provenSlots:2}),large,ds('c'),ds('d',{uptime7d:.91})];
+  const plan=validateV2(planRosterV2(epoch,seats,candidates,{now:start}));
+  expect(plan.members.map(m=>m.role)).toEqual(['primary','primary','reserve']);
+  expect(plan.totalUnits).toBe(12);
+  expect(plan.filledUnits).toBe(10);
+  expect(plan.members.every(m=>m.units<=Math.min(4,m.proven))).toBe(true);
+  const full=validateV2(planRosterV2(epoch,seats,[ds('a'),large,ds('c')],{now:start}));
+  expect(full.filledUnits).toBe(12);
+  const [first,second,third]=full.members;
+  expect(()=>validateV2({...full,members:[first,second,{...third!,role:'primary'}]})).toThrow('invalid_deepseek_launch');
+  const partial=validateV2(planRosterV2(epoch,seats,[ds('a'),large],{now:start}));
+  expect(partial.members.map(m=>m.role)).toEqual(['primary','primary']);
+  expect(partial.filledUnits).toBe(8);
+  const peers=[...candidates.slice(0,3),ds('d',{uptime7d:1})];
+  expect(beatingNow(partial,peers).size).toBe(0);
+  expect(beatingNow(plan,peers).size).toBe(1);
+  expect(planRosterV2(epoch+20,seats,peers,{now:start,previous:plan}).members.map(m=>m.hotkey)).not.toContain('d');
   expect(()=>validateV2({...plan,preparedAt:new Date(start+DS_LAUNCH.durationMs).toISOString()})).toThrow();
   const normal=sizeTargets([{model:DS1214,tier:'open',p99:10,peak:13}],targets,epoch+150,ms,{start,now:start+DS_LAUNCH.durationMs});
   const target=normal.find(t=>t.model===DS1214)!;

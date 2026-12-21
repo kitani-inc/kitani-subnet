@@ -100,7 +100,7 @@ export function sizeTargets(demand: readonly Demand[], previous: readonly TierTa
     const want = requiredPositions(spec.slots, d.p99, d.peak);
     const base = {model: spec.model, tier, slots: spec.slots, gpuUnits: spec.gpuUnits, p99: d.p99, peak: d.peak};
     if (spec.model === DS1214 && deepSeek && inLaunch(deepSeek.start, deepSeek.now))
-      return {...base, primary: 1, reserve: 1, launchStartedAt: deepSeek.start};
+      return {...base, primary: DS_LAUNCH.primary, reserve: DS_LAUNCH.reserve, launchStartedAt: deepSeek.start};
     const p = previous?.find(x => x.model === spec.model && x.tier === tier);
     if (!p) return {...base, ...want};
     const due = !!p.shrink && p.shrink.effectiveEpoch <= epoch;
@@ -205,10 +205,11 @@ export const unitsOf = (c: V2Candidate) => unitsFor(c.model, c.provenSlots, c.ce
 /** One member may hold all of a group's units except one reference position, so every group keeps a second holder. */
 /** Credited concurrency for `units` of a group (rounded down to whole streams, at least 1). */
 export const slotsFor = (t: {slots: number; gpuUnits: number}, units: number) => Math.max(1, Math.floor(units * t.slots / t.gpuUnits + 1e-9));
-export const memberCap = (t: TierTarget) => Math.max(t.gpuUnits, (t.primary + t.reserve - 1) * t.gpuUnits);
+export const introductory = (t: TierTarget) => t.model === DS1214 && t.tier === 'open' && t.launchStartedAt !== undefined;
+// One four-unit position per launch host, even if it proved more concurrency.
+export const memberCap = (t: TierTarget) => introductory(t) ? t.gpuUnits : Math.max(t.gpuUnits, (t.primary + t.reserve - 1) * t.gpuUnits);
 export const groupKey = (model: string, tier: Tier) => `${model}|${tier}`;
 const eligibleFor = (c: V2Candidate, tier: Tier) => tier === 'open' || (c.model !== DS1214 && c.zdr);
-const introductory = (t: TierTarget) => t.model === DS1214 && t.tier === 'open' && t.launchStartedAt !== undefined;
 
 
 /** `slots` is the credited concurrency (units x reference concurrency / gpuUnits); `proven` and `ceiling` are the load-test evidence it came from. */
@@ -233,7 +234,7 @@ export function planRosterV2(epoch: number, targets: readonly TierTarget[], cand
     candidates.filter(c => c.model === a.model && eligibleFor(c, a.tier) && valid(c,a)).length - candidates.filter(c => c.model === b.model && eligibleFor(c, b.tier) && valid(c,b)).length ||
     a.model.localeCompare(b.model));
   for (const t of order) {
-    const twoHosts = introductory(t);
+    const fixedSeats = introductory(t), positions = t.primary + t.reserve;
     const targetU = (t.primary + t.reserve) * t.gpuUnits, primaryU = t.primary * t.gpuUnits, cap = memberCap(t);
     const pool = candidates.filter(c => c.model === t.model && eligibleFor(c, t.tier) && free(c) && valid(c,t));
     const was = new Map(opts.previous?.members.filter(m => m.model === t.model && m.tier === t.tier).map(m => [m.hotkey, m.units]));
@@ -248,18 +249,18 @@ export function planRosterV2(epoch: number, targets: readonly TierTarget[], cand
     const chosen: V2Candidate[] = [];
     let retained = 0;
     for (const c of byRank(pool.filter(c => was.has(c.hotkey)))) {
-      if (retained >= targetU || (twoHosts && chosen.length === 2)) break;
+      if (retained >= targetU || (fixedSeats && chosen.length >= positions)) break;
       chosen.push(c); take(c);
       retained += Math.min(capacity(c), was.get(c.hotkey)!);
     }
     for (const challenger of byRank(pool.filter(c => !was.has(c.hotkey) && opts.ready?.has(groupKey(t.model, t.tier) + '|' + c.hotkey)))) {
-      if (twoHosts ? chosen.length < 2 : filled(chosen) < targetU) break; // vacancies are filled below in rank order
+      if (fixedSeats ? chosen.length < positions : filled(chosen) < targetU) break; // vacancies are filled below in rank order
       const weakest = byRank(chosen)[chosen.length - 1];
       if (!beats(challenger, weakest)) continue;
       chosen[chosen.indexOf(weakest)] = challenger;
       held.set(personOf(weakest), held.get(personOf(weakest))! - 1); take(challenger);
     }
-    while (filled(chosen) < targetU && (!twoHosts || chosen.length < 2)) {
+    while (filled(chosen) < targetU && (!fixedSeats || chosen.length < positions)) {
       const next = pool.filter(c => !chosen.includes(c)).sort((a, b) => compareCandidates(a, b, t.slots, held))[0];
       if (!next) break;
       chosen.push(next); take(next);
@@ -283,7 +284,7 @@ export function planRosterV2(epoch: number, targets: readonly TierTarget[], cand
     for (const c of byRank(chosen)) {
       const u = awards.get(c)!;
       if (!(u > 0)) continue;
-      members.push({hotkey: c.hotkey, owner: c.owner, person: personOf(c), model: t.model, tier: t.tier, role: (twoHosts ? rank === 0 : at < primaryU) ? 'primary' : 'reserve',
+      members.push({hotkey: c.hotkey, owner: c.owner, person: personOf(c), model: t.model, tier: t.tier, role: (fixedSeats ? rank < t.primary : at < primaryU) ? 'primary' : 'reserve',
         rank: ++rank, slots: slotsFor(t, u), units: u, proven: c.provenSlots, ceiling: c.ceilingUnits, gpus: c.gpus, incumbent: was.has(c.hotkey)});
       at += u;
       usedKeys.add(c.hotkey); c.gpus.forEach(g => usedGpus.add(g));
@@ -301,7 +302,7 @@ export function beatingNow(previous: V2Roster | undefined, candidates: readonly 
   for (const t of previous.targets) {
     const was = new Set(previous.members.filter(m => m.model === t.model && m.tier === t.tier).map(m => m.hotkey));
     const incumbents = candidates.filter(c => c.model === t.model && was.has(c.hotkey) && eligibleFor(c,t.tier) && !qualification(c,barMs,retainsLowDemandSeat(c,t,previous))).sort((a, b) => compareCandidates(a, b, t.slots));
-    const vacant = introductory(t) ? incumbents.length < 2 : incumbents.reduce((n, c) => n + Math.min(unitsOf(c), memberCap(t)), 0) < (t.primary + t.reserve) * t.gpuUnits;
+    const vacant = introductory(t) ? incumbents.length < t.primary + t.reserve : incumbents.reduce((n, c) => n + Math.min(unitsOf(c), memberCap(t)), 0) < (t.primary + t.reserve) * t.gpuUnits;
     const weakest = incumbents[incumbents.length - 1];
     const assigned = new Set(previous.members.map(m => m.hotkey));
     for (const c of valid) if (c.model === t.model && eligibleFor(c, t.tier) && !assigned.has(c.hotkey)) {
@@ -364,7 +365,8 @@ export function validateV2(plan: V2Roster) {
     if (t.model === DS1214 && (t.tier !== 'open' || t.slots !== DS_LAUNCH.slots || t.gpuUnits !== DS_LAUNCH.gpuUnits))
       throw Error('invalid_deepseek_target');
     if (t.launchStartedAt !== undefined && (!introductory(t) || !inLaunch(t.launchStartedAt, Date.parse(plan.preparedAt)) ||
-        t.primary !== 1 || t.reserve !== 1 || group.length > 2 || group.some((m,i) => m.role !== (i === 0 ? 'primary' : 'reserve'))))
+        t.primary !== DS_LAUNCH.primary || t.reserve !== DS_LAUNCH.reserve || group.length > t.primary + t.reserve ||
+        group.some((m,i) => m.role !== (i < t.primary ? 'primary' : 'reserve'))))
       throw Error('invalid_deepseek_launch');
     if (group.reduce((n, m) => n + m.units, 0) > (t.primary + t.reserve) * t.gpuUnits) throw Error('roster_over_target');
   }
