@@ -15,7 +15,7 @@ import { DS1214, DS_SPEC } from './deepseek1214';
 import { createHash, randomBytes, randomInt } from 'node:crypto';
 import type { SQL } from 'bun';
 import { MODEL_SPECS, V2 } from './emissions-v2';
-import { agreement, chunkPositions, DEFAULT_THRESHOLDS, minerRequest, positionsFromChunks, seededThresholds, scoreFingerprint, type Fingerprint, type Position } from './verify';
+import { agreement, chunkPositions, DEFAULT_THRESHOLDS, minerRequest, positionsFromChunks, seededThresholds, scoreFingerprint, probeBody, type Fingerprint, type Position } from './verify';
 
 /**
  * Per-GPU unit ceilings by verified (SSH) GPU class. One unit is one reference Qwen position (4 concurrent
@@ -339,6 +339,33 @@ export class LoadTester {
     if (hosts.length === 1 && hosts[0].hotkey === t.hotkey) return fp;
   }
 
+  // Short known answers cannot measure sustained decode. Run the full speed
+  // ladder separately, then check every pinned answer within the same hold.
+  private async checkLaunch(t: Target, fp: Fingerprint, live: () => boolean) {
+    const remaining = [...fp.probes];
+    const observed = new Map<string,Position[]>();
+    const ctrl = new AbortController();
+    const timer = setTimeout(()=>ctrl.abort(),LOAD.levelTimeoutMs);
+    try {
+      while (remaining.length && live() && !ctrl.signal.aborted) {
+        const batch = Array.from({length:Math.min(4,remaining.length)},()=>remaining.splice(randomInt(remaining.length),1)[0]);
+        const results = await Promise.allSettled(batch.map(async p=>{
+          const positions: Position[] = [];
+          for await (const chunk of this.hub.serveLoadTest(t.hotkey,probeBody(fp,p),ctrl.signal)) {
+            positions.push(...chunkPositions(chunk));
+            if (positions.length >= fp.max_tokens) break;
+          }
+          const got = positions.slice(0,fp.max_tokens);
+          if (got.length===8 && p.positions.length===8 && got.every(q=>q.top.length===5 &&
+              q.top.every(x=>Number.isFinite(x.logprob)))) observed.set(p.id,got);
+        }));
+        if (results.some(r=>r.status==='rejected')) return;
+      }
+      if (observed.size!==fp.probes.length || ctrl.signal.aborted || !live()) return;
+      return scoreFingerprint(fp,observed);
+    } finally { clearTimeout(timer); ctrl.abort(); }
+  }
+
   private now() { return (this.o.now ?? Date.now)(); }
   private log(e: Record<string, unknown>) { (this.o.log ?? (x => console.info(JSON.stringify(x))))(e); }
 
@@ -501,9 +528,7 @@ export class LoadTester {
       }
       const guards = keys.map(k => this.hub.capacityObservation(k));
       const fp = group.length === 1 ? this.bootstrap(group[0]) : undefined;
-      const unused = fp ? [...fp.probes] : [];
-      const probes: Fingerprint['probes'] = [];
-      const observed = new Map<string,Position[]>();
+      let launchScore: ReturnType<typeof scoreFingerprint> | undefined;
       const ladders = group.map(t => ladder(t.model, t.ceiling, fp ? 4 : t.advertised));
       const state = group.map(() => ({levels: [] as LevelResult[], stopped: false, samples: [] as (Sample & {reserve?: Sample})[]}));
       let interrupted = false;
@@ -524,12 +549,7 @@ export class LoadTester {
           const tokenBudget = Math.min(4096, LOAD.maxTokens + Math.ceil(spread * .15));
           const jobs = [...live, ...background].map((i, n) => {
             const level = levels[n];
-            return {i, level, bodies: Array.from({length: level}, () => {
-              if (!fp) return syntheticBody(group[i].model, tokenBudget, spread > 0);
-              const [probe] = unused.splice(randomInt(unused.length),1);
-              probes.push(probe);
-              return minerRequest({model:fp.model, messages:probe.messages, temperature:0},tokenBudget);
-            })};
+            return {i, level, bodies: Array.from({length: level}, () => syntheticBody(group[i].model, tokenBudget, spread > 0))};
           });
           // Round-robin start order: when members share hardware, contention lands on all of them, not on whoever started last.
           const order: {job: number; k: number}[] = [];
@@ -554,7 +574,6 @@ export class LoadTester {
           if (guards.some(g => !g?.uninterrupted())) { interrupted = true; break; }
           jobs.forEach((j, n) => {
             const streams = order.map((o, x) => o.job === n ? results[x] : undefined).filter(Boolean) as typeof results;
-            if (fp) streams.forEach((stream,k)=>observed.set(probes[probes.length-j.level+k].id,stream.positions.slice(0,fp.max_tokens)));
             const r = evaluateLevel(j.level, streams, this.barMs, (this.o.floors ?? DECODE_FLOORS)[group[j.i].model] ?? 12);
             r.start_offsets_ms = streams.map(stream => stream.offset);
             r.planned_offsets_ms = order.flatMap((o,k)=>o.job===n?[k*gap]:[]);
@@ -577,6 +596,8 @@ export class LoadTester {
             if (!r.pass) st.stopped = true;
           });
         }
+        if (fp && !interrupted && provenLevel(state[0].levels) === 4)
+          launchScore = await this.checkLaunch(group[0],fp,()=>!!guards[0]?.uninterrupted());
       } finally { this.streams -= reserved; }
       const exclude = new Set(keys);
       for (const [i, t] of group.entries()) {
@@ -595,13 +616,9 @@ export class LoadTester {
         const partial = !interrupted && overlapMissing && proven >= 2 &&
           s.samples.some(x=>x.level===proven) && s.samples.some(x=>x.level<proven);
         if (fp) {
-          const complete = conclusive && proven === 4 && probes.length === 7 && guards[i]?.uninterrupted() &&
-            this.bootstrap(t) && (await this.hardware(t.hotkey))?.key === t.hardware &&
-            probes.every(p=>p.positions.length===8 && observed.get(p.id)?.length===8 &&
-              observed.get(p.id)!.every(q=>q.top.length===5 && q.top.every(x=>Number.isFinite(x.logprob))));
-          const score = complete && scoreFingerprint({...fp,probes},observed);
-          const pass = score && score.pass && score.compared >= 50 && guards[i]?.uninterrupted();
-          audit.push({source:'launch_fingerprint', probes:probes.length, ...(score||{})});
+          const pass = conclusive && proven === 4 && launchScore?.pass && launchScore.compared >= fp.probes.length * 7 &&
+            (await this.hardware(t.hotkey))?.key === t.hardware && this.bootstrap(t) && guards[i]?.uninterrupted();
+          audit.push({source:'launch_fingerprint', probes:fp.probes.length, ...launchScore});
           output = pass ? 'pass' : 'unavailable';
           if (!pass) {
             conclusive = false;

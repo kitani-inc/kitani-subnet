@@ -127,7 +127,8 @@ class Fleet implements LoadTestHub {
     const slow = now > this.capacity.get(m)!;
     try {
       const tag = String((body.messages as any)[0].content).length;
-      for (let i = 0; i < 30; i++) {
+      const n = (body.messages as any)[0].content.startsWith('probe') ? 8 : 30;
+      for (let i = 0; i < n; i++) {
         if (signal.aborted) throw Error('cancelled');
         await Bun.sleep(slow ? 12 : 1);
         const token = (packed || this.cheap.has(hotkey)) ? `cheap${i}` : `t${tag}_${i}`;
