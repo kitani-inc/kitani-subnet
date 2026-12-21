@@ -1,3 +1,4 @@
+import { inLaunch } from './deepseek-launch';
 import { DS1214, DS_SPEC } from './deepseek1214';
 /**
  * Gateway-run load tests for SN132 v2 capacity (docs/PAID-CAPACITY.md, "Proven concurrency").
@@ -11,10 +12,10 @@ import { DS1214, DS_SPEC } from './deepseek1214';
  *
  * Synthetic requests are not customer jobs: they create no job, no revenue, and no traffic credit.
  */
-import { randomBytes, randomInt } from 'node:crypto';
+import { createHash, randomBytes, randomInt } from 'node:crypto';
 import type { SQL } from 'bun';
 import { MODEL_SPECS, V2 } from './emissions-v2';
-import { agreement, chunkPositions, DEFAULT_THRESHOLDS, minerRequest, positionsFromChunks, seededThresholds, type Position } from './verify';
+import { agreement, chunkPositions, DEFAULT_THRESHOLDS, minerRequest, positionsFromChunks, seededThresholds, scoreFingerprint, type Fingerprint, type Position } from './verify';
 
 /**
  * Per-GPU unit ceilings by verified (SSH) GPU class. One unit is one reference Qwen position (4 concurrent
@@ -223,6 +224,11 @@ export async function corroboratePeer(first: unknown[], observed: Position[], ne
 export type Hardware = {key: string; classes: (string | null)[]};
 
 type Target = {hotkey: string; model: string; advertised: number; ceiling: number; hardware: string};
+export type LaunchPin = {binding: string; fingerprint: Fingerprint; start: number};
+export function launchBinding(hotkey: string, hardware: string, fp: Fingerprint) {
+  return createHash('sha256').update(JSON.stringify([hotkey, hardware, fp])).digest('hex');
+}
+
 type Sample = {body: Record<string, unknown>; positions: Position[]; level: number; batch: ReplayBatch};
 
 const TOPICS = ['a lighthouse keeper', 'a deep-sea survey', 'a mountain rail line', 'an orbital greenhouse', 'a desert observatory',
@@ -318,7 +324,20 @@ export class LoadTester {
   constructor(private sql: SQL, private hub: LoadTestHub, private referee: Referee,
     private hardware: (hotkey: string) => Promise<Hardware | undefined>,
     private o: {ceilings?: Readonly<Record<string, number>>; floors?: Readonly<Record<string, number>>; now?: () => number;
-      startGapMs?: number; retest?: {hotkey:string; model:string; after:number}; log?: (e: Record<string, unknown>) => void; persons?: () => ReadonlyMap<string, string>} = {}) {}
+      launchPin?: LaunchPin; startGapMs?: number; retest?: {hotkey:string; model:string; after:number}; log?: (e: Record<string, unknown>) => void; persons?: () => ReadonlyMap<string, string>} = {}) {}
+
+  // Operator-installed binding to a specific registration and frozen offline
+  // reference. Never learn a reference from the candidate during the test.
+  private bootstrap(t: Target) {
+    const pin = this.o.launchPin;
+    if (!pin || t.model !== DS1214 || !inLaunch(pin.start,this.now()) || t.advertised < 4 || t.ceiling < 4) return;
+    const fp = pin.fingerprint;
+    if (fp.model !== DS1214 || fp.max_tokens !== 8 || fp.probes.length < 7 ||
+        new Set(fp.probes.map(p=>p.id)).size !== fp.probes.length ||
+        launchBinding(t.hotkey,t.hardware,fp) !== pin.binding) return;
+    const hosts = this.hub.loadTestView().filter(h=>h.models.some(m=>m.id===DS1214 && m.verified));
+    if (hosts.length === 1 && hosts[0].hotkey === t.hotkey) return fp;
+  }
 
   private now() { return (this.o.now ?? Date.now)(); }
   private log(e: Record<string, unknown>) { (this.o.log ?? (x => console.info(JSON.stringify(x))))(e); }
@@ -452,14 +471,15 @@ export class LoadTester {
       }
       const members = group.map(t => view.find(m => m.hotkey === t.hotkey)!);
       const busy = members.some(m => m.busy || m.models.some(s => s.active > 0 || s.holding));
-      const drain = busy && now - this.dueSince.get(first.hotkey)! >= LOAD.drainAfterMs;
+      const bootstrap = group.length === 1 && !!this.bootstrap(first);
+      const drain = busy && (bootstrap || now - this.dueSince.get(first.hotkey)! >= LOAD.drainAfterMs);
       if (busy && !drain) continue;
       // Don't take the last free miner of a model away from customers, unless the test has been overdue for 6 hours
       // (otherwise a model's only miner could never prove anything). The test then takes about a minute.
       const models = new Set(group.map(t => t.model));
       const inGroup = new Set(group.map(t => t.hotkey));
       const overdue = now - this.dueSince.get(first.hotkey)! >= LOAD.drainAfterMs;
-      if (!overdue && [...models].some(model => !view.some(m => !inGroup.has(m.hotkey) && !this.running.has(m.hotkey) && !m.busy &&
+      if (!bootstrap && !overdue && [...models].some(model => !view.some(m => !inGroup.has(m.hotkey) && !this.running.has(m.hotkey) && !m.busy &&
         m.models.some(s => s.id === model && s.verified && !s.holding && s.active < s.max)))) continue;
       const needed = group.reduce((n, t) => n + Math.min(LOAD.maxLevel, ceilingConcurrency(t.model, t.ceiling), t.advertised), 0);
       if (this.streams + needed > LOAD.maxStreams) continue;
@@ -480,7 +500,11 @@ export class LoadTester {
         return records;
       }
       const guards = keys.map(k => this.hub.capacityObservation(k));
-      const ladders = group.map(t => ladder(t.model, t.ceiling, t.advertised));
+      const fp = group.length === 1 ? this.bootstrap(group[0]) : undefined;
+      const unused = fp ? [...fp.probes] : [];
+      const probes: Fingerprint['probes'] = [];
+      const observed = new Map<string,Position[]>();
+      const ladders = group.map(t => ladder(t.model, t.ceiling, fp ? 4 : t.advertised));
       const state = group.map(() => ({levels: [] as LevelResult[], stopped: false, samples: [] as (Sample & {reserve?: Sample})[]}));
       let interrupted = false;
       const reserved = ladders.reduce((n, l) => n + (l.at(-1) ?? 0), 0);
@@ -500,7 +524,12 @@ export class LoadTester {
           const tokenBudget = Math.min(4096, LOAD.maxTokens + Math.ceil(spread * .15));
           const jobs = [...live, ...background].map((i, n) => {
             const level = levels[n];
-            return {i, level, bodies: Array.from({length: level}, () => syntheticBody(group[i].model, tokenBudget, spread > 0))};
+            return {i, level, bodies: Array.from({length: level}, () => {
+              if (!fp) return syntheticBody(group[i].model, tokenBudget, spread > 0);
+              const [probe] = unused.splice(randomInt(unused.length),1);
+              probes.push(probe);
+              return minerRequest({model:fp.model, messages:probe.messages, temperature:0},tokenBudget);
+            })};
           });
           // Round-robin start order: when members share hardware, contention lands on all of them, not on whoever started last.
           const order: {job: number; k: number}[] = [];
@@ -525,6 +554,7 @@ export class LoadTester {
           if (guards.some(g => !g?.uninterrupted())) { interrupted = true; break; }
           jobs.forEach((j, n) => {
             const streams = order.map((o, x) => o.job === n ? results[x] : undefined).filter(Boolean) as typeof results;
+            if (fp) streams.forEach((stream,k)=>observed.set(probes[probes.length-j.level+k].id,stream.positions.slice(0,fp.max_tokens)));
             const r = evaluateLevel(j.level, streams, this.barMs, (this.o.floors ?? DECODE_FLOORS)[group[j.i].model] ?? 12);
             r.start_offsets_ms = streams.map(stream => stream.offset);
             r.planned_offsets_ms = order.flatMap((o,k)=>o.job===n?[k*gap]:[]);
@@ -564,7 +594,21 @@ export class LoadTester {
         // settlement never upgrades or replaces proof on missing overlap.
         const partial = !interrupted && overlapMissing && proven >= 2 &&
           s.samples.some(x=>x.level===proven) && s.samples.some(x=>x.level<proven);
-        if ((conclusive || partial) && proven > 0) {
+        if (fp) {
+          const complete = conclusive && proven === 4 && probes.length === 7 && guards[i]?.uninterrupted() &&
+            this.bootstrap(t) && (await this.hardware(t.hotkey))?.key === t.hardware &&
+            probes.every(p=>p.positions.length===8 && observed.get(p.id)?.length===8 &&
+              observed.get(p.id)!.every(q=>q.top.length===5 && q.top.every(x=>Number.isFinite(x.logprob))));
+          const score = complete && scoreFingerprint({...fp,probes},observed);
+          const pass = score && score.pass && score.compared >= 50 && guards[i]?.uninterrupted();
+          audit.push({source:'launch_fingerprint', probes:probes.length, ...(score||{})});
+          output = pass ? 'pass' : 'unavailable';
+          if (!pass) {
+            conclusive = false;
+            proven = 0;
+            reason ??= 'insufficient_comparison';
+          }
+        } else if ((conclusive || partial) && proven > 0) {
           // Two sampled outputs: one from the highest passed level, one at random. Both must agree with the referee.
           const top = s.samples.filter(x => x.level === proven), rest = s.samples.filter(x => x.level <= proven);
           const first = top[randomInt(Math.max(1, top.length))] ?? rest.at(-1);

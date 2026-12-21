@@ -475,7 +475,15 @@ if (loadTable?.ok && process.env.KITANI_LOAD_TESTS !== 'off') {
       throw new Error('Invalid KITANI_LOAD_TEST_RETEST');
     retest = {hotkey,model,after};
   }
-  loadTester = new LoadTester(sql, hub, referee, hardware, {ceilings, floors, startGapMs, retest, persons: () => persons});
+  let launchPin;
+  const dir = process.env.KITANI_SUBNET_FINGERPRINTS ?? join(import.meta.dir, '../fingerprints');
+  const pin = Bun.file(join(dir,'deepseek-launch.pin'));
+  if (await pin.exists()) {
+    const [launch] = await sql`SELECT started_at FROM subnet_model_launches WHERE model=${DS1214}`;
+    if (launch) launchPin = {binding:(await pin.text()).trim(), start:new Date(launch.started_at).getTime(),
+      fingerprint:await Bun.file(join(dir,'openuncensored_deepseek-v4.1-flash-uncensored.json')).json()};
+  }
+  loadTester = new LoadTester(sql, hub, referee, hardware, {launchPin, ceilings, floors, startGapMs, retest, persons: () => persons});
   loadTester.barMs = v2Bar;
   loadTester.start();
   console.info(JSON.stringify({event:'load_tests',ceilings,floors,max_groups:LOAD.maxGroups,max_streams:LOAD.maxStreams}));

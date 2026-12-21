@@ -345,7 +345,7 @@ export async function rosterCandidatesV2(sql: SQL, live: readonly Live[], now: n
     for (const model of new Set(miner.models)) {
       if (model === DS1214) {
         if (!validHardware(row.gpus)) continue;
-        progress.set(miner.hotkey, 'DeepSeek uses the Open tier. Capacity requires an independent matching load test.');
+        progress.set(miner.hotkey, 'DeepSeek uses the Open tier. Capacity requires a passing gateway load test.');
       } else if (!MODEL_SPECS.some(t => t.model === model)) continue;
       const kept = !!carriedSince && keeps(model);
       windows.push({hotkey: miner.hotkey, model, since: kept ? carriedSince! : regSince});
@@ -501,16 +501,18 @@ export class PaidRostersV2 {
         }
         return next;
       });
-      // Never reserve a slice of the pool for an unverified pilot. Bootstrap
-      // only once a candidate can actually take a seat. Keep normal incumbency.
+      // Show launch vacancies even before a candidate qualifies. Never publish an empty pilot allocation.
       const enroll = start !== undefined && (previous?.targets.some(t=>t.model===DS1214) ||
         candidates.some(c=>c.model===DS1214 && !qualification(c,this.o.barMs)));
-      const targets = sizeTargets(demand, previous?.targets, target, this.epochMs, enroll ? {start,now} : undefined);
+      const launching = start !== undefined && inLaunch(start,now);
+      const targets = sizeTargets(demand, previous?.targets, target, this.epochMs, (enroll || launching) && start !== undefined ? {start,now} : undefined);
       const preview = planRosterV2(target, targets, candidates, {previous, ready, barMs: this.o.barMs, now});
       // Publish every epoch of the term atomically, at least 24 hours before it starts. Never rewritten.
       if (target * this.epochMs - now <= DAY_MS + this.epochMs && !(await readRosterV2(this.sql, target, this.epochMs))) {
+        const publish = launching && !enroll ? planRosterV2(target, targets.filter(t=>t.model!==DS1214), candidates,
+          {previous, ready, barMs: this.o.barMs, now}) : preview;
         await this.sql`INSERT INTO subnet_paid_rosters(epoch,published_at,plan)
-          SELECT e,statement_timestamp(),jsonb_set(${JSON.stringify(preview)}::text::jsonb,'{epoch}',to_jsonb(e))
+          SELECT e,statement_timestamp(),jsonb_set(${JSON.stringify(publish)}::text::jsonb,'{epoch}',to_jsonb(e))
           FROM generate_series(${target}::bigint,${target + this.term - 1}::bigint) e
           WHERE statement_timestamp()<=${new Date(target * this.epochMs - DAY_MS)}
           ON CONFLICT(epoch) DO NOTHING`;

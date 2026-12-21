@@ -511,3 +511,31 @@ test('Qwen4 exact-text drift defers once only with a clean second input, never g
     expect(await run()).toMatchObject({conclusive:true,proven:0,reason:'output_mismatch'});
   }
 });
+
+test('launch fingerprint checks actual load streams only on the bound solo host during launch',async()=>{
+  const {launchBinding} = await import('../src/load-test');
+  const {DS1214} = await import('../src/deepseek1214');
+  const {positionsFromChunks} = await import('../src/verify');
+  const probes = await Promise.all(Array.from({length:14},async(_,i)=>{
+    const messages=[{role:'user',content:'probe'.repeat(i+1)}];
+    const positions=positionsFromChunks(await honestReferee(DS1214,{messages})).slice(0,8);
+    for(const p of positions) p.top.push(...extra());
+    return {id:String(i),messages,positions};
+  }));
+  const fingerprint={model:DS1214,max_tokens:8,thresholds:{top1:.9,overlap:.8,distance:.35},probes};
+  for(const mode of ['valid','wrong','changed','expired','peer','interrupted','no-top5']){
+    const fleet=new Fleet(), key='launch-'+mode;
+    fleet.five=mode!=='no-top5';
+    fleet.add(key,{model:DS1214,capacity:4});
+    if(mode==='peer') fleet.add('other',{model:DS1214,capacity:4});
+    if(mode==='wrong') fleet.cheap.add(key);
+    if(mode==='interrupted') fleet.interrupt=key;
+    const t=target(key,8,4,DS1214);
+    const launchPin={binding:launchBinding(key,mode==='changed'?'other':t.hardware,fingerprint),
+      fingerprint,start:Date.now()-(mode==='expired'?8:1)*86400000};
+    const tester=new LoadTester(sql,fleet,async()=>null,hw(Array(4).fill('rtxpro6000')),{startGapMs:0,launchPin,log:()=>{}});
+    const [r]=await tester.runGroup([t]);
+    if(mode==='valid') expect(r).toMatchObject({proven:4,units:4,conclusive:true,output_check:'pass'});
+    else expect(r.conclusive && r.output_check==='pass').toBe(false);
+  }
+});
