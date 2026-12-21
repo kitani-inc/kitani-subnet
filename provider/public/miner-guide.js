@@ -26,12 +26,20 @@
     { at: '2027-03-11T17:00:00Z', key: 'frozen', title: 'Split stays frozen until here', body: 'The 41% / 75% / 25% split cannot change before this date.' },
   ];
   const SCHEDULE_SLACK_MIN = 90; // earliest_start is rounded to an epoch boundary
+  // The API advertises the release date. The miner signs the shorter gateway ID.
+  const DEEPSEEK = 'openuncensored/deepseek-v4.1-flash-uncensored';
+  // The catalog's seven-day launch cap (gateway/src/launch.ts), not a promise of availability.
+  const pilotEnd = Date.parse('2026-12-23T22:24:19.652Z');
+  const isDeepSeek = id => id === DEEPSEEK || id === 'openuncensored/deepseek-v4.1-flash-1214-uncensored';
+  const deepSeekTitle = 'DeepSeek V4.1 Flash 1214 Uncensored';
+  const deepSeekGuide = 'https://github.com/kitani-inc/kitani-subnet-miner/blob/main/DEEPSEEK1214.md';
   const MODELS = {
     'qwen/qwen4-35b-a3b': { name: 'Qwen4 35B A3B', hw: '1 GPU (RTX 5090 or RTX PRO 6000)', units: 1 },
     'qwen/qwen4-35b-a3b-uncensored': { name: 'Qwen4 35B A3B Uncensored', hw: '1 GPU (RTX 5090 or RTX PRO 6000)', units: 1 },
     'qwen/qwen4-35b-a3b-abliterated': { name: 'Qwen4 35B A3B Abliterated', hw: '1 GPU (RTX 5090 or RTX PRO 6000)', units: 1 },
     'qwen/qwen3.8-27b-uncensored': { name: 'Qwen3.8 27B Uncensored', hw: '1 GPU (RTX 5090 or RTX PRO 6000)', units: 1 },
     'z-ai/glm-5.3-flash-uncensored': { name: 'GLM 5.3 Flash Uncensored', hw: '4 Blackwell GPUs, one instance', units: 4 },
+    [DEEPSEEK]: { name: deepSeekTitle, hw: '4 or 8 × RTX PRO 6000 Blackwell (96 GB each) on one host' },
   };
   // Explicit ?mock=1 demo only. Never substitute these prices for missing quotes.
   const DEMO_QUOTE = { miner_pool_usd_per_day: 2470, capacity_units: 49, updated: '2026-12-08T17:00:00Z', demo: true };
@@ -65,7 +73,7 @@
   const usd = (n, d) => n == null || !isFinite(n) ? '—' : (n < 0 ? '−' : '') + '$' + Math.abs(n).toLocaleString('en-US', { minimumFractionDigits: d ?? (Math.abs(n) < 100 ? 2 : 0), maximumFractionDigits: d ?? (Math.abs(n) < 100 ? 2 : 0) });
   const range = (a, b, d) => Math.abs(a - b) < 0.005 ? usd(a, d) : a < 0 || b < 0 ? usd(a, d) + ' to ' + usd(b, d) : usd(a, d) + '–' + usd(b, d).replace('$', '');
   const pct = n => (n * 100).toLocaleString('en-US', { maximumFractionDigits: 1 }) + '%';
-  const model = id => MODELS[id] || { name: id, hw: '', units: 1 };
+  const model = id => MODELS[isDeepSeek(id) ? DEEPSEEK : id] || { name: id, hw: '', units: 1 };
   const short = k => k.slice(0, 6) + '…' + k.slice(-4);
   // Status icons: a filled circle with the mark cut out of it, so the card shows through.
   const MARKS = { ok: 'M5 8.2 7.1 10.3 11 6', bad: 'M5.6 5.6l4.8 4.8M10.4 5.6l-4.8 4.8', warn: 'M8 4.8V8l2.1 1.4', info: 'M8 7.4v3.6M8 5.2v.1' };
@@ -345,6 +353,49 @@
       h('p', { class: 'mg-small mg-mt-s' }, h('b', {}, 'Re-tests are random, '), 'every 12 to 24 hours and after any hardware change. A failed re-test lowers your units.')));
   }
 
+  // Pilot miners have no verified slots. Count online hotkeys once, including
+  // those promoted to regular service. Never infer paid units from a connection.
+  function deepSeekOnline(board) {
+    if (!Array.isArray(board?.miners) || board.mock) return 'Miner count unavailable';
+    const online = new Map();
+    for (const m of board.miners) {
+      if (m?.online && m.hotkey && Array.isArray(m.models) && m.models.some(isDeepSeek)) online.set(m.hotkey, m.uid);
+    }
+    const uid = online.size === 1 ? online.values().next().value : null;
+    return online.size + (online.size === 1 ? ' miner online' : ' miners online') +
+      (Number.isInteger(uid) ? ' · UID ' + uid : '');
+  }
+  const pilotLabels = [];
+  function updateNetwork(board) {
+    const text = deepSeekOnline(board);
+    for (const label of pilotLabels) label.textContent = text;
+  }
+  function pilotCount() {
+    const label = h('span', { class: 'mg-pilot-count' }, 'Checking miners…');
+    pilotLabels.push(label);
+    return label;
+  }
+  function setupLink() {
+    return h('a', { href: deepSeekGuide, target: '_blank', rel: 'noopener' }, 'DeepSeek setup guide ↗');
+  }
+  function renderPilot(root) {
+    const info = model(DEEPSEEK);
+    const expired = Date.now() >= pilotEnd;
+    root.replaceChildren(h('article', { class: 'mg-card mg-pad mg-pilot' },
+      h('div', { class: 'mg-pilot-head' }, h('span', { class: 'mg-chip mg-warn' }, expired ? 'Pilot ended' : 'Open tier · Pilot'), pilotCount()),
+      h('h3', {}, info.name),
+      h('p', {}, info.hw + ', at least 512 GiB of RAM and 600 GB of free NVMe storage.'),
+      h('p', { class: 'mg-muted' }, 'Independent operators needed for model verification. Each load test needs a peer with the same GPU count.'),
+      h('p', { class: 'mg-status mg-status-warn' }, expired ? 'The pilot window has closed. Check with Kitani before renting hardware.' :
+        'Pilot requests earn no emissions or roster credit. Use existing hardware. The pilot ends by Dec 23, 2026 at 22:24 UTC.'),
+      h('div', { class: 'mg-pilot-links' }, setupLink(), h('span', { class: 'mg-small' }, 'Miner ID ', h('code', {}, DEEPSEEK)))));
+  }
+  function renderPilotSummary(root) {
+    root.replaceChildren(h('div', { class: 'mg-card mg-pad mg-pilot-summary' },
+      h('a', { href: '#deepseek' }, deepSeekTitle), pilotCount(),
+      h('span', { class: 'mg-muted' }, 'Pilot traffic is excluded from verified slots and the demand chart.')));
+  }
+
   /* ---------- 2. Should I rent a GPU? ---------- */
   async function renderRent(root) {
     root.replaceChildren(h('p', { class: 'mg-muted' }, 'Loading roster capacity…'));
@@ -439,7 +490,7 @@
         const devices = count === 4 || count === 8 ? Array.from({length: count}, (_, i) => i).join(',') : '<device indices>';
         add('warn', connection === 'missing_device_count' ? 'SSH passed · signed GPU count missing' : 'SSH passed · GPU count mismatch',
           'Update kitani-miner and restart only the connector with --gpu-work-devices ' + devices + ' for the registered GPUs.');
-      } else if (connection === 'hardware_verified') add('ok', 'Online · SSH verified', 'Launch traffic only. Model verification is pending.');
+      } else if (connection === 'hardware_verified') add('warn', 'Online · SSH verified', 'Launch traffic only. Model verification is pending.');
       else add('warn', 'Connected · SSH verified', 'Awaiting model verification.');
     } else if (!miner && acct?.registered === false) add('bad', 'Not registered on SN132', 'Check the hotkey and network before registering.');
     else if (!miner) add('warn', acct?.registered ? 'Registered on SN132' : 'No current gateway session',
@@ -454,6 +505,12 @@
       if (!hw.ok) add('bad', 'SSH hardware check', 'Last check failed: ' + (hw.failures || []).join(', '), [h('span', {}, 'Fix the listed failure and re-register. Exact meaning of each failure: '), h('a', { href: 'https://github.com/kitani-inc/kitani-subnet/blob/main/docs/HARDWARE.md', target: '_blank', rel: 'noopener' }, 'HARDWARE.md')]);
       else if (age > 24) add('bad', 'SSH hardware check', `Passed, but ${Math.round(age)} hours ago. Positions need a pass from the last 24 hours.`, [h('span', {}, 'Make sure the kitani-check login still accepts the key, then re-register to trigger a new check.')]);
       else add('ok', 'SSH hardware check', `Passed ${hw.checked_at ? et(hw.checked_at) : ''}${hw.gpus && hw.gpus.length ? ' · ' + hw.gpus.length + '× ' + hw.gpus[0].name.replace('NVIDIA ', '') : ''}`);
+    }
+
+    if (connection !== 'verified' && !Object.keys(miner?.slots || {}).some(isDeepSeek) && (miner?.models?.some(isDeepSeek) ||
+      lb.connections?.some(c => c.hotkey === hotkey && isDeepSeek(c.model)))) {
+      add('info', deepSeekTitle, 'Pilot requests earn no emissions or roster credit. The gateway must verify the model before regular load tests can start.', [setupLink()]);
+      return showChecks(out, items, hotkey, mock);
     }
 
     // Load test (v2): v2.load_test, else the busiest evidence row's.
@@ -542,10 +599,17 @@
 
     // Projected
     const units = member ? member.units : v2 && v2.position ? v2.position.units : lt && lt.units > 0 ? +lt.units : ev ? model(ev.model).units : (miner && miner.models && miner.models[0] ? model(miner.models[0]).units : 1);
+    if (units == null) {
+      add('info', 'DeepSeek capacity', 'No paid capacity estimate is available for this model.');
+      return showChecks(out, items, hotkey, mock);
+    }
     const proj = v2 && v2.projected_usd_per_day;
     const projLine = proj ? `≈ ${usd(proj.capacity)} capacity + ${usd(proj.traffic)} traffic${proj.leftover ? ' + ' + usd(proj.leftover) + ' leftover' : ''} per day${proj.basis === 'if_assigned' || (!member && !(v2 && v2.position)) ? ' if you win a position' : ''}` : p.unit == null ? 'Unit price unavailable' : member || (v2 && v2.position) ? `≈ ${usd(p.unit * units)} per day capacity pay, plus traffic` : `If you win a position: ≈ ${usd(p.unit * units)} per day capacity pay. Until then: $0 capacity, traffic pay only`;
     add('info', 'Projected v2 earnings', projLine + (econ && quoteStale(econ) ? '. Based on the last known quote.' : '. Prices and units can change.'));
 
+    showChecks(out, items, hotkey, mock);
+  }
+  function showChecks(out, items, hotkey, mock) {
     const bad = items.filter(i => i.state === 'bad').length, wait = items.filter(i => i.state === 'warn').length;
     out.replaceChildren(
       h('div', { class: 'mg-verdict mg-' + (bad ? 'bad' : wait ? 'warn' : 'ok') }, h('b', {}, bad ? `${bad} thing${bad > 1 ? 's' : ''} to fix` : wait ? `${wait} checks pending` : 'Everything checks out'), h('span', {}, ' · ' + short(hotkey)),
@@ -582,7 +646,10 @@
       ['Optional: ZDR', 'Only for ZDR positions. Open positions need no KYC.', [
         h('p', {}, 'Verify your coldkey once with Sumsub and sign the operator agreement on the ', h('a', { href: 'https://provider.kitani.ai/#zdr' }, 'provider portal'), '. Then choose which hotkeys may serve ZDR requests.')]],
     ];
-    root.replaceChildren(h('ol', { class: 'mg-steps' }, ...steps.map(([t, lead, body], i) =>
+    root.replaceChildren(h('p', { class: 'mg-status mg-status-warn' },
+      'Hosting DeepSeek V4.1 Flash 1214? Use the dedicated TP4 or TP8 instructions in the ', setupLink(),
+      '. Pilot requests earn no emissions.'),
+      h('ol', { class: 'mg-steps' }, ...steps.map(([t, lead, body], i) =>
       h('li', { class: 'mg-card mg-pad' }, h('span', { class: 'mg-num' }, String(i + 1)), h('div', { class: 'mg-stepbody' }, h('h3', {}, t), h('p', { class: 'mg-muted' }, lead), ...body)))));
   }
 
@@ -732,6 +799,14 @@ background:linear-gradient(180deg,#17181b,#111214);box-shadow:inset 0 1px 0 rgb(
 .mg-sel-row[aria-selected=true]{background:rgb(255 255 255 / .04)}.mg-sel-row[aria-selected=true] .mg-sel-text b::after{content:'  ✓';color:var(--mg-ink2)}
 .mg-sel-aside{margin-left:auto;padding-left:8px;color:var(--mg-ink2);font-size:13px;font-variant-numeric:tabular-nums}
 /* rent cards */
+.mg-pilot{display:grid;gap:10px;margin-top:18px}
+.mg-pilot h3{font-size:18px}
+.mg-pilot-head,.mg-pilot-links,.mg-pilot-summary{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px 18px}
+.mg-pilot-count{font-size:13px;font-weight:510;font-variant-numeric:tabular-nums}
+.mg-pilot-links{margin-top:4px;overflow-wrap:anywhere}
+.mg-pilot-links a{color:var(--mg-accent);font-weight:510}
+.mg-pilot-summary{margin-bottom:12px;font-size:13px}
+.mg-pilot-summary .mg-muted{font-size:12px}
 .mg-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:12px;margin-top:14px}
 .mg-model{display:flex;flex-direction:column;gap:12px}
 .mg-model-head{display:flex;justify-content:space-between;gap:12px}.mg-model-head p{margin-top:2px;font-size:12.5px}
@@ -790,6 +865,7 @@ background:linear-gradient(180deg,#17181b,#111214);box-shadow:inset 0 1px 0 rgb(
 .mg-copy{position:absolute;top:8px;right:8px;height:24px;padding:0 10px;border:1px solid #050506;border-radius:999px;background:linear-gradient(180deg,#2a2c31,#1a1b1e);box-shadow:inset 0 1px 0 rgb(255 255 255 / .1),0 1px 2px rgb(0 0 0 / .6);color:#d9dbe0;font:510 11.5px/1 inherit;font-family:inherit;cursor:pointer;transition:background .15s,color .15s}
 .mg-copy:hover{color:#fff;background:linear-gradient(180deg,#33353b,#202125)}
 /* steps */
+.mg-status+.mg-steps{margin-top:14px}
 .mg-steps{display:grid;grid-template-columns:minmax(0,1fr);gap:12px;margin:0;padding:0;list-style:none}
 .mg-steps li{display:flex;gap:16px;min-width:0}
 .mg-num{display:grid;place-items:center;flex:none;width:28px;height:28px;border:1px solid #050506;border-radius:50%;background:linear-gradient(180deg,#2a2c31,#1a1b1e);box-shadow:inset 0 1px 0 rgb(255 255 255 / .1),0 1px 2px rgb(0 0 0 / .6);color:#d9dbe0;font-weight:550;font-size:12.5px;font-variant-numeric:tabular-nums}
@@ -828,7 +904,7 @@ background:linear-gradient(180deg,#17181b,#111214);box-shadow:inset 0 1px 0 rgb(
 .mg-grid{grid-template-columns:1fr}}
 @media (prefers-reduced-motion:reduce){.mg-caret{transition:none}}`;
 
-  const RENDER = { pay: renderPay, rent: renderRent, stand: renderStand, setup: renderSetup, timeline: renderTimeline, faq: renderFaq };
+  const RENDER = { pay: renderPay, rent: renderRent, pilot: renderPilot, pilotSummary: renderPilotSummary, stand: renderStand, setup: renderSetup, timeline: renderTimeline, faq: renderFaq };
   function mount(opts) {
     API = Object.assign({
       leaderboard: '/v1/subnet/leaderboard', capacity: '/v1/subnet/leaderboard?view=capacity',
@@ -841,7 +917,23 @@ background:linear-gradient(180deg,#17181b,#111214);box-shadow:inset 0 1px 0 rgb(
       el.classList.add('mg');
       Promise.resolve(f(el)).catch(err => { console.error(err); el.replaceChildren(h('p', { class: 'mg-status mg-status-bad' }, 'This section could not load. Refresh to try again.')); });
     }
+    // The subnet page feeds its existing 30-second snapshot. The provider
+    // portal uses its same-origin proxy only while the guide is visible.
+    if (pilotLabels.length && !opts?.externalBoard) {
+      let pending = false;
+      const refresh = async () => {
+        if (pending || document.hidden || !pilotLabels.some(el => el.getClientRects().length)) return;
+        pending = true;
+        try { updateNetwork(await get(API.leaderboard)); }
+        catch { updateNetwork(null); }
+        finally { pending = false; }
+      };
+      refresh();
+      setInterval(refresh, 30_000);
+      addEventListener('hashchange', refresh);
+      document.addEventListener('visibilitychange', refresh);
+    }
   }
   // check(hotkey) fills every "Where do I stand?" widget on the page, e.g. from another hotkey form.
-  window.KitaniMinerGuide = { mount, RULES, TIMELINE, check: hk => { if (HK.test(hk)) standers.forEach(f => f(hk)); } };
+  window.KitaniMinerGuide = { mount, updateNetwork, isDeepSeek, deepSeekTitle, RULES, TIMELINE, check: hk => { if (HK.test(hk)) standers.forEach(f => f(hk)); } };
 })();

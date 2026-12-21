@@ -333,7 +333,7 @@
       <li><a class="card" href="#stand"><span>3 · Where you stand</span><b>Paste your hotkey</b><small>A checklist with the fix for each item.</small></a></li>
       <li><a class="card" href="#timeline"><span>4 · Dates</span><b>v2 live <time id="tldr-launch" datetime="2026-12-11T17:00:00Z">Fri Dec 11, 12:00 PM EST</time></b><small>Assignments by Thu Dec 10, 11:48 AM.</small></a></li>
     </ol>
-    <p class="epoch-key"><span>Run a miner: <a href="https://github.com/kitani-inc/kitani-subnet-miner">kitani-inc/kitani-subnet-miner</a></span><span>Validators: <a href="https://github.com/kitani-inc/kitani-subnet-validator">kitani-subnet-validator</a></span><span>Customers: <a href="https://api.kitani.ai">api.kitani.ai</a></span><span>ZDR verification: <a href="https://provider.kitani.ai/#zdr">provider.kitani.ai</a></span></p>
+    <p class="epoch-key"><span><a href="#deepseek">Host DeepSeek V4.1 Flash 1214 ↗</a> · Open pilot · No pilot emissions</span><span>Run a miner: <a href="https://github.com/kitani-inc/kitani-subnet-miner">kitani-inc/kitani-subnet-miner</a></span><span>Validators: <a href="https://github.com/kitani-inc/kitani-subnet-validator">kitani-subnet-validator</a></span><span>Customers: <a href="https://api.kitani.ai">api.kitani.ai</a></span><span>ZDR verification: <a href="https://provider.kitani.ai/#zdr">provider.kitani.ai</a></span></p>
   </div>
   <section id="timeline" aria-labelledby="timeline-title">
     <div class="head"><h2 id="timeline-title">Timeline</h2><div class="meta">US Eastern</div></div>
@@ -350,6 +350,7 @@
   <section id="rent" aria-labelledby="rent-title">
     <div class="head"><h2 id="rent-title">Should I rent a GPU?</h2><div class="meta">Capacity units by model and tier</div></div>
     <div data-mg="rent"></div>
+    <div id="deepseek" data-mg="pilot"></div>
   </section>
 
  </div>
@@ -390,7 +391,7 @@
       <div class="bars" id="demand-bars" role="group" aria-label="Served requests by model"></div>
       <div class="legend" id="demand-legend" role="group" aria-label="Models. Select one to highlight it in the chart."></div>
     </div>
-    <p class="note">Each bar is one complete UTC hour or day, stacked by model. Hover a bar for its breakdown and select a model to pick it out. Empty periods have no recorded requests.</p>
+    <p class="note">Each bar is one complete UTC hour or day, stacked by model. Hover a bar for its breakdown and select a model to pick it out. This chart covers verified activity. <a href="#deepseek">DeepSeek pilot requests</a> are excluded.</p>
   </section>
 
   <section id="leaderboard" aria-labelledby="lb-title">
@@ -406,9 +407,9 @@
     <p class="versions" id="lb-versions"></p>
     <div class="stale" id="lb-stale" role="status" hidden></div>
     <div class="find">
-      <label class="search" for="find"><span class="sr-only">Find your miner by UID or hotkey</span>
+      <label class="search" for="find"><span class="sr-only">Find by UID, hotkey or model</span>
         <svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="7" cy="7" r="4.75" stroke="currentColor" stroke-width="1.5"/><path d="m10.5 10.5 3 3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
-        <input type="search" id="find" placeholder="Find your miner by UID or hotkey" autocomplete="off" spellcheck="false" aria-controls="lb-rows"></label>
+        <input type="search" id="find" placeholder="Find by UID, hotkey or model" autocomplete="off" spellcheck="false" aria-controls="lb-rows"></label>
       <output id="find-count" for="find"></output>
     </div>
     <div class="scroll card table-card">
@@ -420,7 +421,7 @@
         <tbody id="lb-rows"><tr class="blank"><td colspan="7" class="empty">Loading…</td></tr></tbody>
       </table>
     </div>
-    <p class="note">Select a row for GPU, tier, slots, uptime and gating. Requests are for the current epoch (about 72 minutes). Rank, weight, uptime and gating are from the last closed epoch, the signed result validators set on chain. Software version is reported by the miner itself and does not verify model weights. Refreshes every 30 seconds.</p>
+    <p class="note">Select a row for GPU, tier, slots, uptime and gating. Requests are for the current epoch (about 72 minutes) and exclude pilot traffic. Rank, weight, uptime and gating are from the last closed epoch, the signed result validators set on chain. Software version is reported by the miner itself and does not verify model weights. Refreshes every 30 seconds.</p>
     <div class="tip" id="tip" role="tooltip" hidden></div>
   </section>
 
@@ -429,11 +430,14 @@
       <h2 id="cap-title">Capacity</h2>
       <div class="meta" id="cap-meta">Loading…</div>
     </div>
+    <div data-mg="pilotSummary"></div>
     <div class="pools" id="pools"><div class="empty">Loading…</div></div>
     <p class="note">One pool per model. Each bubble is a miner, sized by the concurrent requests it accepts; the water is how much of the pool is busy right now.</p>
   </section>
  </div>
 </main>
+<script src="/miner-guide.js?v=3f366ffc"></script>
+<script>KitaniMinerGuide.mount({externalBoard:true});</script>
 <script>
 // Five pages in one document. The hash picks the page: a page name (#network) or any section inside one
 // (#pay, #stand?hotkey=…, #leaderboard). /leaderboard with no hash opens the network page.
@@ -470,7 +474,8 @@
 (() => {
   const $ = id => document.getElementById(id);
   const short = h => h.slice(0, 6) + '…' + h.slice(-4);
-  const model = m => m.split('/').pop();
+  const model = m => window.KitaniMinerGuide?.isDeepSeek(m) ? KitaniMinerGuide.deepSeekTitle : m.split('/').pop();
+  const pilot = m => board?.connections?.some(c => c.hotkey === m.hotkey && c.status === 'hardware_verified');
   let ends = 0;
   function el(tag, attrs, text) {
     const e = document.createElement(tag);
@@ -561,7 +566,7 @@
     const box = $('pools'); box.replaceChildren();
     const total = [...byModel.values()].flat().reduce((a, m) => a + m.slot.max, 0);
     $('cap-meta').textContent = total.toLocaleString() + ' concurrent requests across ' + byModel.size + (byModel.size === 1 ? ' model' : ' models');
-    if (!byModel.size) { box.append(el('div', { class: 'empty' }, 'No miners online.')); return; }
+    if (!byModel.size) { box.append(el('div', { class: 'empty' }, 'No verified slots online.')); return; }
     for (const [model, ms] of [...byModel].sort((a, b) => b[1].length - a[1].length)) box.append(pool(model, ms));
   }
   let publishedVersion = '0.2.7'; // Last confirmed full rollout if GitHub is unavailable.
@@ -670,13 +675,17 @@
       const name = el('span', { title: id }); name.append(swatch(id), document.createTextNode(id));
       row.append(name, track, el('b', {}, s.active + ' / ' + s.max + ' busy')); list.append(row);
     }
-    dl.append(fact('Slots by model', slots.length ? list : m.online ? 'No verified models' : 'Offline', 'wide')[0]);
+    dl.append(fact('Slots by model', slots.length ? list : pilot(m) ? 'Pilot · Hardware passed. Model verification pending. Pilot traffic earns no emissions.' : m.online ? 'No verified models' : 'Offline', 'wide')[0]);
     td.append(dl); tr.append(td); return tr;
   }
   function matches(m, query) {
     if (!query) return true;
-    // All digits is an exact UID, so 1 finds UID 1 and not 10 or 114. Anything else is part of a hotkey.
-    return /^\d+$/.test(query) ? m.uid === Number(query) : m.hotkey.toLowerCase().includes(query.toLowerCase());
+    // Keep numeric searches exact so UID 1 never matches 10 or 114.
+    if (/^\d+$/.test(query)) return m.uid === Number(query);
+    const term = query.toLowerCase();
+    return m.hotkey.toLowerCase().includes(term) || m.models.some(id =>
+      id.toLowerCase().includes(term) || model(id).toLowerCase().includes(term) ||
+      (window.KitaniMinerGuide?.isDeepSeek(term) && KitaniMinerGuide.isDeepSeek(id)));
   }
   function toggle(hotkey, open) {
     if (open) { expanded.add(hotkey); collapsed.delete(hotkey); } else { expanded.delete(hotkey); collapsed.add(hotkey); }
@@ -706,7 +715,7 @@
       const who = el('td'); who.append(el('span', { class: 'hk', title: m.hotkey }, short(m.hotkey))); tr.append(who);
       const state = m.online ? (m.draining ? 'draining' : 'online') : 'offline';
       const status = el('td', { class: 'status' });
-      status.append(el('span', { class: 'state ' + state, title: state === 'draining' ? 'Finishing current requests and taking no new ones' : '' }, state[0].toUpperCase() + state.slice(1)));
+      status.append(el('span', { class: 'state ' + state, title: state === 'draining' ? 'Finishing current requests and taking no new ones' : '' }, pilot(m) ? 'Pilot' : state[0].toUpperCase() + state.slice(1)));
       if (m.last_gated === true) status.append(badge('gated', 'gated', 'Gated last epoch', m));
       tr.append(status);
       const s = software(m), soft = el('td', { class: 'software' }); soft.append(badge('ver', s.kind, s.label, m)); tr.append(soft);
@@ -716,7 +725,10 @@
       if (m.models.length > 2) models.append(el('span', { class: 'pill', title: m.models.slice(2).join(', ') }, '+' + (m.models.length - 2)));
       if (!m.models.length) models.append(el('span', { class: 'muted' }, '–'));
       tr.append(models);
-      tr.append(el('td', { class: 'num', 'data-label': 'Requests this epoch' }, m.epoch_requests.toLocaleString()));
+      const unscored = pilot(m) && !m.epoch_requests;
+      tr.append(el('td', { class: 'num', 'data-label': 'Requests this epoch',
+        title: unscored ? 'Pilot traffic is excluded from scored requests' : 'Scored requests this epoch' },
+        unscored ? '—' : m.epoch_requests.toLocaleString()));
       const w = el('td', { class: 'num', 'data-label': 'Rank · weight, last epoch' }), wrap = el('span', { class: 'w' });
       const bar = el('i'); bar.style.width = Math.round(32 * m.last_weight / top) + 'px';
       wrap.append(el('span', { class: 'rank', title: 'Rank by last-epoch weight' }, '#' + rank.get(m.hotkey)), bar, el('span', {}, (m.last_weight * 100).toFixed(1) + '%')); w.append(wrap);
@@ -729,7 +741,7 @@
       const tr = el('tr', { class: 'blank' });
       tr.append(el('td', { colspan: 7, class: 'empty' }, !query ? 'No miners yet. Be the first.'
         : /^\d+$/.test(query) ? 'No miner with UID ' + Number(query) + ' is on this leaderboard. It lists miners that are online, served a request this epoch, or were scored last epoch.'
-        : 'No hotkey on this leaderboard contains "' + query + '".'));
+        : 'No hotkey or model on this leaderboard matches "' + query + '".'));
       rows.append(tr);
     }
     body.replaceChildren(rows);
@@ -779,6 +791,7 @@
       const b = await r.json();
       if (!b || !Array.isArray(b.miners) || !b.epoch) throw new Error('shape');
       board = b; miners = b.miners;
+      window.KitaniMinerGuide?.updateNetwork(b);
       minimumVersion = b.version_policy?.minimum ?? null;
       ends = b.epoch.ends; countdown();
       pools(miners);
@@ -786,6 +799,7 @@
       $('s-requests').textContent = miners.reduce((a, m) => a + m.epoch_requests, 0).toLocaleString();
       summary(); freshness(0); renderRows();
     } catch (e) {
+      window.KitaniMinerGuide?.updateNetwork(null);
       // Keep the last good board on screen; say plainly that it is old.
       freshness(Date.now()); placeTip();
     }
@@ -893,7 +907,5 @@
   load(); setInterval(load, 30000); setInterval(countdown, 1000);
 })();
 </script>
-<script src="/miner-guide.js?v=0b6eeec3"></script>
-<script>KitaniMinerGuide.mount();</script>
 </body>
 </html>

@@ -49,3 +49,54 @@ test('scales GLM targets and separates fractional awards by tier and model', asy
 test('missing roster data never advertises sample openings', async () => {
   assert.match(await render({ models: [] }), /unavailable/);
 });
+
+function renderPilotCards() {
+  const source = fs.readFileSync(require.resolve('../site/miner-guide.js'), 'utf8');
+  const element = () => ({
+    nodeType: 1, children: [], classList: { add() {} }, setAttribute() {},
+    append(child) { this.children.push(child); },
+    replaceChildren(...children) { this.children = children; },
+    toString() { return this.textContent ?? this.children.join(' '); },
+  });
+  const roots = ['pilot', 'pilotSummary'].map(mg => Object.assign(element(), {dataset: {mg}}));
+  const window = {};
+  const document = {createElement: element, createTextNode: String, getElementById: () => true, querySelectorAll: () => roots};
+  vm.runInNewContext(source, {window, document, location: {search: ''}, console});
+  window.KitaniMinerGuide.mount({externalBoard: true});
+  return board => {
+    window.KitaniMinerGuide.updateNetwork(board);
+    return roots.map(String);
+  };
+}
+
+test('DeepSeek pilots without slots are visible, with no fictitious paid units', () => {
+  const show = renderPilotCards();
+  const model = 'openuncensored/deepseek-v4.1-flash-uncensored';
+  const pilot = {hotkey: 'a', uid: 67, online: true, models: [model], slots: {}};
+  const board = {connections: [{hotkey: 'a', model, status: 'hardware_verified'}], miners: [
+    pilot, {...pilot, hotkey: 'b', online: false}, {...pilot, hotkey: 'c', models: ['other']},
+  ]};
+  const cards = show(board);
+  for (const text of cards) {
+    assert.match(text, /DeepSeek V4.1 Flash 1214 Uncensored/);
+    assert.match(text, /1 miner online · UID 67/);
+    assert.doesNotMatch(text, /units? open/);
+  }
+  assert.match(cards[0], /4 or 8 × RTX PRO 6000/);
+  assert.match(cards[0], /DeepSeek setup guide/);
+  assert.match(cards[0], /no emissions|pilot window has closed/i);
+  assert.match(cards[0], /openuncensored\/deepseek-v4.1-flash-uncensored/);
+  const promoted = {...pilot, models: ['openuncensored/deepseek-v4.1-flash-1214-uncensored'], slots: {[model]: {max: 4}}};
+  for (const text of show({miners: [pilot, promoted, {...promoted, hotkey: 'd', uid: 77}]})) {
+    assert.match(text, /2 miners online/);
+    assert.doesNotMatch(text, /UID 67/);
+  }
+});
+
+test('pilot counter distinguishes a genuine zero from unavailable or sample data', () => {
+  const show = renderPilotCards();
+  assert.match(show({miners: []})[0], /0 miners online/);
+  for (const board of [null, {}, {mock: true, miners: []}]) {
+    for (const text of show(board)) assert.match(text, /Miner count unavailable/);
+  }
+});
