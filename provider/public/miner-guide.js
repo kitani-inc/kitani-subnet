@@ -413,6 +413,23 @@
   }
 
   /* ---------- 2. Should I rent a GPU? ---------- */
+  // Before enrollment the gateway deliberately omits the model from targets.
+  // Keep planned capacity separate from actual term totals and projections.
+  function deepSeekWaitingCard(launch) {
+    if (!isDeepSeek(launch?.model)) return null;
+    const waiting = launch.phase === 'awaiting_peer_test';
+    const offer = waiting || launch.phase === 'active';
+    const reason = waiting
+      ? 'Waiting for an independent load test. Two operators need matching GPU counts and different IPs.'
+      : 'No paid DeepSeek positions in this term. Check the next preview before renting.';
+    return h('article', { class: 'mg-card mg-pad mg-model mg-waiting' },
+      h('div', { class: 'mg-model-head' },
+        h('div', {}, h('h3', {}, deepSeekTitle), h('p', { class: 'mg-muted' }, model(DEEPSEEK).hw)),
+        h('div', { class: 'mg-big' }, h('b', {}, '0'), h('small', {}, 'units open'))),
+      offer ? h('p', { class: 'mg-small' }, 'Planned launch · Up to 8 units total. One primary and one reserve can each hold up to 4 units.') : null,
+      h('div', { class: 'mg-status mg-status-warn' }, reason),
+      h('div', { class: 'mg-tiers' }, h('span', { class: 'mg-chip' }, 'Open tier only'), setupLink()));
+  }
   async function renderRent(root) {
     root.replaceChildren(h('p', { class: 'mg-muted' }, 'Loading roster capacity…'));
     const r = forceMock ? MOCK.roster() : await once('roster', () => get(API.capacity));
@@ -425,12 +442,16 @@
     const rows = rosterRows(pl).filter(x => x.total > 0);
     const card = r => {
       const info = model(r.model);
-      const intro = isDeepSeek(r.model) && pl.targets.some(t => t.model === r.model && t.launchStartedAt);
+      const intro = isDeepSeek(r.model) && pl.targets.find(t => t.model === r.model && t.tier === 'open' && t.launchStartedAt);
       const count = intro ? pl.members.filter(m => m.model === r.model).length : 0;
-      const open = intro ? Math.max(0, 2 - count) : r.total - r.filled;
+      // A partially proven seat cannot be split into a third position.
+      const vacancies = intro ? Math.max(0, intro.primary + intro.reserve - count) : 0;
+      const open = intro ? Math.min(r.total - r.filled, vacancies * intro.gpuUnits) : r.total - r.filled;
       const status = open === 0
         ? h('div', { class: 'mg-status mg-status-bad' }, intro ? 'Both launch positions are assigned.' : 'Full. All units are assigned.')
-        : h('div', { class: 'mg-status mg-status-warn' }, 'Check your tier below. Unassigned units do not guarantee a paid position.');
+        : h('div', { class: 'mg-status mg-status-warn' }, intro
+          ? `${vacancies} launch ${vacancies === 1 ? 'position' : 'positions'} available. Each can hold up to ${intro.gpuUnits} proven units.`
+          : 'Check your tier below. Unassigned units do not guarantee a paid position.');
       const tierLine = intro ? h('div', { class: 'mg-tiers' }, h('span', {class:'mg-chip'}, 'Open · 1 primary + 1 reserve')) : r.tiers ? h('div', { class: 'mg-tiers' }, ...['zdr', 'open'].filter(t => r.tiers[t]).map(t => {
         const x = r.tiers[t], left = x.total - x.filled;
         return h('span', { class: 'mg-chip ' + (left <= 0 ? 'mg-bad' : 'mg-ok') }, (t === 'zdr' ? 'ZDR' : 'Open') + ': ' + (left <= 0 ? 'full' : left + ' open'), ' · ', `${x.filled}/${x.total} units`);
@@ -439,7 +460,7 @@
         h('i', { class: 'on', style: `width:${100 * r.filled / r.total}%` }));
       return h('article', { class: 'mg-card mg-pad mg-model mg-' + (open ? 'open' : 'full') },
         h('div', { class: 'mg-model-head' }, h('div', {}, h('h3', {}, info.name), h('p', { class: 'mg-muted' }, info.hw)),
-          h('div', { class: 'mg-big' }, h('b', {}, open), h('small', {}, intro ? (open === 1 ? 'seat open' : 'seats open') : open === 1 ? 'unit open' : 'units open'))),
+          h('div', { class: 'mg-big' }, h('b', {}, open), h('small', {}, open === 1 ? 'unit open' : 'units open'))),
         bar, h('p', { class: 'mg-small' }, `${r.filled} of ${r.total} units assigned` + (isDeepSeek(r.model) ? ' in Open' : ' across both tiers')), status, tierLine);
     };
     root.replaceChildren(...[
@@ -447,7 +468,8 @@
       h('p', { class: 'mg-fine' }, 'One miner can hold multiple units. Published rosters are fixed. Check your hotkey below for your current assignment.'),
       rows.length ? null : h('p', { class: 'mg-status mg-status-warn mg-mt-s' }, 'No positions are published right now. Wait for the next preview before renting.'),
 
-      h('div', { class: 'mg-grid' }, ...rows.map(card)),
+      h('div', { class: 'mg-grid' }, ...rows.map(card),
+        !r.mock && !rows.some(row => isDeepSeek(row.model)) ? deepSeekWaitingCard(r.deepseek_launch) : null),
       h('p', { class: 'mg-fine' }, `Positions follow demand and grow when paid demand stays above ${RULES.growAbove * 100}% of capacity. Nobody is guaranteed one, so check before you rent.`)].filter(Boolean));
   }
 
@@ -830,6 +852,7 @@ background:linear-gradient(180deg,#17181b,#111214);box-shadow:inset 0 1px 0 rgb(
 .mg-model-head{display:flex;justify-content:space-between;gap:12px}.mg-model-head p{margin-top:2px;font-size:12.5px}
 .mg-big{text-align:right}.mg-big b{display:block;color:var(--mg-ink);font-size:30px;font-weight:550;line-height:1;letter-spacing:-.03em;font-variant-numeric:tabular-nums}
 .mg-big small{color:var(--mg-muted);font-size:12px}
+.mg-waiting .mg-big b{color:var(--mg-warn)}.mg-waiting a{font-size:12px;color:var(--mg-accent);align-self:center}
 .mg-full .mg-big b{color:var(--mg-bad)}.mg-open .mg-big b{color:var(--mg-ok)}.mg-crowded .mg-big b{color:var(--mg-warn)}
 
 .mg-bar{height:8px;border-radius:2px;background:#1d1e21;overflow:hidden}.mg-bar i{display:block;height:100%}.mg-big{flex:none}.mg-bar i.on{background:var(--mg-accent)}
