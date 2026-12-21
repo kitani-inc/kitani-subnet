@@ -3,6 +3,8 @@
  * incumbency, vesting and the per-epoch allocation. The database wrappers live in roster-v2.ts
  * and miner-rewards.ts. All money is integer microdollars until the final weight conversion.
  */
+import { DS1214, DS_SPEC } from './deepseek1214';
+import { DS_LAUNCH, inLaunch } from './deepseek-launch';
 import type { VersionCounts } from './version-weights';
 
 export const V2_POLICY = 'demand-roster-v2';
@@ -50,7 +52,7 @@ export const epochAt = (at: string | number, epochBlocks: number) => {
 
 export type Demand = {model: string; tier: Tier; p99: number; peak: number};
 export type Shrink = {primary: number; reserve: number; noticedEpoch: number; effectiveEpoch: number};
-export type TierTarget = {model: string; tier: Tier; primary: number; reserve: number; slots: number; gpuUnits: number; p99: number; peak: number; shrink?: Shrink};
+export type TierTarget = {model: string; tier: Tier; primary: number; reserve: number; slots: number; gpuUnits: number; p99: number; peak: number; launchStartedAt?: number; shrink?: Shrink};
 
 /** Time-weighted p99 and peak concurrent requests over [from, to). */
 export function concurrencyStats(intervals: readonly (readonly [number, number])[], from: number, to: number) {
@@ -89,12 +91,16 @@ export function requiredPositions(slots: number, p99: number, peak: number) {
  * primary capacity) applies at the next term. A shrink is announced in the published plan and
  * takes effect only for terms starting at least seven days after the announcement.
  */
-export function sizeTargets(demand: readonly Demand[], previous: readonly TierTarget[] | undefined, epoch: number, epochMs: number): TierTarget[] {
+export function sizeTargets(demand: readonly Demand[], previous: readonly TierTarget[] | undefined, epoch: number, epochMs: number, deepSeek?: {start: number; now: number}): TierTarget[] {
   const notice = epochsFor(V2.shrinkNoticeMs, epochMs);
-  return TIERS.flatMap(tier => MODEL_SPECS.map(spec => {
+  const specs: {model:string; slots:number; gpuUnits:number}[] = [...MODEL_SPECS];
+  if (deepSeek && deepSeek.now >= deepSeek.start) specs.push({model: DS1214, slots: DS_LAUNCH.slots, gpuUnits: DS_LAUNCH.gpuUnits});
+  return TIERS.flatMap(tier => specs.filter(s => s.model !== DS1214 || tier === 'open').map(spec => {
     const d = demand.find(x => x.model === spec.model && x.tier === tier) ?? {p99: 0, peak: 0};
     const want = requiredPositions(spec.slots, d.p99, d.peak);
     const base = {model: spec.model, tier, slots: spec.slots, gpuUnits: spec.gpuUnits, p99: d.p99, peak: d.peak};
+    if (spec.model === DS1214 && deepSeek && inLaunch(deepSeek.start, deepSeek.now))
+      return {...base, primary: 1, reserve: 1, launchStartedAt: deepSeek.start};
     const p = previous?.find(x => x.model === spec.model && x.tier === tier);
     if (!p) return {...base, ...want};
     const due = !!p.shrink && p.shrink.effectiveEpoch <= epoch;
@@ -129,6 +135,9 @@ export type V2Candidate = {
   /** Highest concurrency the gateway's own load test proved on the current hardware, and the GPU-class unit ceiling. */
   provenSlots: number; ceilingUnits: number; freshLoadPass?: boolean; loadTestedAt?: string | null; loadTestReason?: string | null;
   /** Start of the counted evidence window, and whether it reaches back before a same-class re-registration. */
+  /** Gateway snapshot only, never from the miner. */
+  launchActive?: boolean;
+  awaitingPeer?: boolean;
   trialOnly?: boolean; attempts?: number; dayCompleted?: number; concentrated?: boolean; lastCompletedAt?: string; evidenceSince?: string; evidenceCarried?: boolean;
   serviceMs?: number | null; unhealthy?: boolean; dispatchWarning?: string;
   uptime7d: number; sshPassRate: number; gpuWorkRate: number;
@@ -137,15 +146,19 @@ export type V2Candidate = {
   kyc?: 'verified' | 'pending' | 'none'; agreement?: boolean; sshHistoryDays?: number;
 };
 
+export const requestMinimum = (c: V2Candidate) =>
+  c.model === DS1214 && (c.awaitingPeer || c.launchActive) ? DS_LAUNCH.minRequests : V2.minRequests;
+
 export function qualification(c: V2Candidate, barMs: number = V2.ttftBarMs, retainLowDemandZdr = false): string | undefined {
   if (!c.hotkey || !c.owner || !c.gpus.length || new Set(c.gpus).size !== c.gpus.length) return 'Register distinct verified GPUs.';
   if (c.unhealthy) return c.dispatchWarning ?? 'Recent dispatch failure limit exceeded.';
-  if (!retainLowDemandZdr && !(c.requests >= V2.minRequests)) return `Accumulating eligible requests (${c.requests}/${V2.minRequests}).`;
+  if (c.model === DS1214 && c.awaitingPeer) return 'Waiting for the first independent DeepSeek load test to pass.';
+  if (!retainLowDemandZdr && !(c.requests >= requestMinimum(c))) return `Accumulating eligible requests (${c.requests}/${requestMinimum(c)}).`;
   if ((!retainLowDemandZdr || (c.attempts ?? c.requests) > 0) && !(Number.isFinite(c.success) && c.success >= .99 && c.success <= 1)) return 'Completion below 99%.';
   if ((!retainLowDemandZdr || (c.attempts ?? c.requests) > 0) && !(Number.isFinite(c.p95Seconds) && c.p95Seconds > 0 && c.p95Seconds <= V2.completionBarSeconds)) return 'p95 completion time above 180 s.';
   if (!(Number.isSafeInteger(c.provenSlots) && c.provenSlots >= 1)) return 'Awaiting a passing gateway load test.';
   if (!(unitsOf(c) > 0)) return 'No unit ceiling for the verified GPU class.';
-  if (c.ttftP95Ms === null) return retainLowDemandZdr && c.requests < V2.minRequests ? undefined : `Awaiting ${V2.minTimedSamples} timed responses for the latency bar.`;
+  if (c.ttftP95Ms === null) return retainLowDemandZdr && c.requests < requestMinimum(c) ? undefined : `Awaiting ${V2.minTimedSamples} timed responses for the latency bar.`;
   if (!(c.ttftP95Ms <= barMs)) return `p95 normalized TTFT ${Math.round(c.ttftP95Ms)} ms is above the ${barMs} ms bar.`;
   return undefined;
 }
@@ -159,7 +172,7 @@ export function retainsLowDemandSeat(c: V2Candidate, target: TierTarget | undefi
   if (target.tier === 'zdr' && target.p99 === 0) return true;
   // Primaries can absorb routine demand even when p99 is nonzero. Only waive
   // missing samples for a standby that can still deliver its assigned slots.
-  return seat.role === 'reserve' && c.requests < V2.minRequests && c.uptime7d >= .95 &&
+  return seat.role === 'reserve' && c.requests < requestMinimum(c) && c.uptime7d >= .95 &&
     c.freshLoadPass === true && !c.trialOnly && c.provenSlots >= seat.slots;
 }
 
@@ -184,7 +197,7 @@ export const personOf = (c: {person?: string; owner: string}) => c.person || c.o
 const step8 = (x: number) => Math.floor(x * 8 + 1e-9) / 8;
 /** Credited units for proven concurrency: gpuUnits x proven / reference concurrency, at most the GPU-class ceiling, in 1/8 steps. */
 export function unitsFor(model: string, provenSlots: number, ceilingUnits: number) {
-  const spec = MODEL_SPECS.find(s => s.model === model);
+  const spec = model === DS1214 ? DS_SPEC : MODEL_SPECS.find(s => s.model === model);
   if (!spec || !(provenSlots > 0) || !(ceilingUnits > 0)) return 0;
   return step8(Math.min(ceilingUnits, spec.gpuUnits * provenSlots / spec.slots));
 }
@@ -194,7 +207,9 @@ export const unitsOf = (c: V2Candidate) => unitsFor(c.model, c.provenSlots, c.ce
 export const slotsFor = (t: {slots: number; gpuUnits: number}, units: number) => Math.max(1, Math.floor(units * t.slots / t.gpuUnits + 1e-9));
 export const memberCap = (t: TierTarget) => Math.max(t.gpuUnits, (t.primary + t.reserve - 1) * t.gpuUnits);
 export const groupKey = (model: string, tier: Tier) => `${model}|${tier}`;
-const eligibleFor = (c: V2Candidate, tier: Tier) => tier === 'open' || c.zdr;
+const eligibleFor = (c: V2Candidate, tier: Tier) => tier === 'open' || (c.model !== DS1214 && c.zdr);
+const introductory = (t: TierTarget) => t.model === DS1214 && t.tier === 'open' && t.launchStartedAt !== undefined;
+
 
 /** `slots` is the credited concurrency (units x reference concurrency / gpuUnits); `proven` and `ceiling` are the load-test evidence it came from. */
 export type V2Member = {hotkey: string; owner: string; person: string; model: string; tier: Tier; role: 'primary' | 'reserve'; rank: number; slots: number; units: number;
@@ -218,6 +233,7 @@ export function planRosterV2(epoch: number, targets: readonly TierTarget[], cand
     candidates.filter(c => c.model === a.model && eligibleFor(c, a.tier) && valid(c,a)).length - candidates.filter(c => c.model === b.model && eligibleFor(c, b.tier) && valid(c,b)).length ||
     a.model.localeCompare(b.model));
   for (const t of order) {
+    const twoHosts = introductory(t);
     const targetU = (t.primary + t.reserve) * t.gpuUnits, primaryU = t.primary * t.gpuUnits, cap = memberCap(t);
     const pool = candidates.filter(c => c.model === t.model && eligibleFor(c, t.tier) && free(c) && valid(c,t));
     const was = new Map(opts.previous?.members.filter(m => m.model === t.model && m.tier === t.tier).map(m => [m.hotkey, m.units]));
@@ -232,18 +248,18 @@ export function planRosterV2(epoch: number, targets: readonly TierTarget[], cand
     const chosen: V2Candidate[] = [];
     let retained = 0;
     for (const c of byRank(pool.filter(c => was.has(c.hotkey)))) {
-      if (retained >= targetU) break;
+      if (retained >= targetU || (twoHosts && chosen.length === 2)) break;
       chosen.push(c); take(c);
       retained += Math.min(capacity(c), was.get(c.hotkey)!);
     }
     for (const challenger of byRank(pool.filter(c => !was.has(c.hotkey) && opts.ready?.has(groupKey(t.model, t.tier) + '|' + c.hotkey)))) {
-      if (filled(chosen) < targetU) break; // vacancies are filled below in rank order
+      if (twoHosts ? chosen.length < 2 : filled(chosen) < targetU) break; // vacancies are filled below in rank order
       const weakest = byRank(chosen)[chosen.length - 1];
       if (!beats(challenger, weakest)) continue;
       chosen[chosen.indexOf(weakest)] = challenger;
       held.set(personOf(weakest), held.get(personOf(weakest))! - 1); take(challenger);
     }
-    while (filled(chosen) < targetU) {
+    while (filled(chosen) < targetU && (!twoHosts || chosen.length < 2)) {
       const next = pool.filter(c => !chosen.includes(c)).sort((a, b) => compareCandidates(a, b, t.slots, held))[0];
       if (!next) break;
       chosen.push(next); take(next);
@@ -267,7 +283,7 @@ export function planRosterV2(epoch: number, targets: readonly TierTarget[], cand
     for (const c of byRank(chosen)) {
       const u = awards.get(c)!;
       if (!(u > 0)) continue;
-      members.push({hotkey: c.hotkey, owner: c.owner, person: personOf(c), model: t.model, tier: t.tier, role: at < primaryU ? 'primary' : 'reserve',
+      members.push({hotkey: c.hotkey, owner: c.owner, person: personOf(c), model: t.model, tier: t.tier, role: (twoHosts ? rank === 0 : at < primaryU) ? 'primary' : 'reserve',
         rank: ++rank, slots: slotsFor(t, u), units: u, proven: c.provenSlots, ceiling: c.ceilingUnits, gpus: c.gpus, incumbent: was.has(c.hotkey)});
       at += u;
       usedKeys.add(c.hotkey); c.gpus.forEach(g => usedGpus.add(g));
@@ -285,7 +301,7 @@ export function beatingNow(previous: V2Roster | undefined, candidates: readonly 
   for (const t of previous.targets) {
     const was = new Set(previous.members.filter(m => m.model === t.model && m.tier === t.tier).map(m => m.hotkey));
     const incumbents = candidates.filter(c => c.model === t.model && was.has(c.hotkey) && eligibleFor(c,t.tier) && !qualification(c,barMs,retainsLowDemandSeat(c,t,previous))).sort((a, b) => compareCandidates(a, b, t.slots));
-    const vacant = incumbents.reduce((n, c) => n + Math.min(unitsOf(c), memberCap(t)), 0) < (t.primary + t.reserve) * t.gpuUnits;
+    const vacant = introductory(t) ? incumbents.length < 2 : incumbents.reduce((n, c) => n + Math.min(unitsOf(c), memberCap(t)), 0) < (t.primary + t.reserve) * t.gpuUnits;
     const weakest = incumbents[incumbents.length - 1];
     const assigned = new Set(previous.members.map(m => m.hotkey));
     for (const c of valid) if (c.model === t.model && eligibleFor(c, t.tier) && !assigned.has(c.hotkey)) {
@@ -345,6 +361,11 @@ export function validateV2(plan: V2Roster) {
   }
   for (const t of plan.targets) {
     const group = plan.members.filter(m => m.model === t.model && m.tier === t.tier);
+    if (t.model === DS1214 && (t.tier !== 'open' || t.slots !== DS_LAUNCH.slots || t.gpuUnits !== DS_LAUNCH.gpuUnits))
+      throw Error('invalid_deepseek_target');
+    if (t.launchStartedAt !== undefined && (!introductory(t) || !inLaunch(t.launchStartedAt, Date.parse(plan.preparedAt)) ||
+        t.primary !== 1 || t.reserve !== 1 || group.length > 2 || group.some((m,i) => m.role !== (i === 0 ? 'primary' : 'reserve'))))
+      throw Error('invalid_deepseek_launch');
     if (group.reduce((n, m) => n + m.units, 0) > (t.primary + t.reserve) * t.gpuUnits) throw Error('roster_over_target');
   }
   if (filled > plan.totalUnits || filled !== plan.filledUnits) throw Error('roster_over_budget');
@@ -388,7 +409,7 @@ export function cleanStreak(hotkey: string, current: Record<string, {uptime: num
 
 export type V2Input = {hotkey: string; cash: bigint; debit: bigint};
 export type V2Account = {hotkey: string; gross: bigint; credit: bigint; vested: bigint; released: bigint; leftover: bigint; base: bigint; usage: bigint;
-  recovered: bigint; debt: bigint; pending: bigint; forfeited: bigint};
+  recovered: bigint; debt: bigint; pending: bigint; launchPending: bigint; forfeited: bigint};
 
 /** Largest-remainder split of `amount` by positive integer scores, hotkey order on exact ties. */
 export function splitByScore(amount: bigint, scores: ReadonlyMap<string, number | bigint>) {
@@ -443,6 +464,7 @@ export function splitRollover(amount: bigint, scores: ReadonlyMap<string, number
 export function allocateV2(a: {
   pool: bigint; owner: string; scale: number; scores: ReadonlyMap<string, number>; inputs: readonly V2Input[];
   samples?: ReadonlyMap<string, VersionCounts>; identity?: ReadonlyMap<string, {eligible: number; total: number}>;
+  launch?: {members: ReadonlySet<string>; pending: ReadonlyMap<string,bigint>; vestEpochs:number};
   pending?: ReadonlyMap<string, bigint>; streak: (hotkey: string) => number; vestEpochs: number;
 }) {
   const {pool, owner} = a;
@@ -455,7 +477,7 @@ export function allocateV2(a: {
   const accounts = new Map<string, V2Account>();
   const acct = (hotkey: string) => {
     let x = accounts.get(hotkey);
-    if (!x) accounts.set(hotkey, x = {hotkey, gross: 0n, credit: 0n, vested: 0n, released: 0n, leftover: 0n, base: 0n, usage: 0n, recovered: 0n, debt: 0n, pending: a.pending?.get(hotkey) ?? 0n, forfeited: 0n});
+    if (!x) accounts.set(hotkey, x = {hotkey, gross: 0n, credit: 0n, vested: 0n, released: 0n, leftover: 0n, base: 0n, usage: 0n, recovered: 0n, debt: 0n, pending: a.pending?.get(hotkey) ?? 0n, launchPending: a.launch?.pending.get(hotkey) ?? 0n, forfeited: 0n});
     return x;
   };
   const seen = new Set<string>();
@@ -465,6 +487,11 @@ export function allocateV2(a: {
     const x = acct(i.hotkey); x.gross = i.hotkey === owner ? 0n : i.cash; x.debt = i.debit;
   }
   for (const [k, p] of a.pending ?? []) if (p < 0n || k === owner) throw Error('Invalid pending capacity'); else acct(k);
+  if (a.launch && (!Number.isSafeInteger(a.launch.vestEpochs) || a.launch.vestEpochs <= 0 || a.launch.vestEpochs > a.vestEpochs))
+    throw Error('Invalid launch vesting period');
+  for (const [key, amount] of a.launch?.pending ?? [])
+    if (amount < 0n || amount > (a.pending?.get(key) ?? 0n)) throw Error('Invalid launch balance');
+  const required = (h:string) => a.launch?.members.has(h) ? a.launch.vestEpochs : a.vestEpochs;
   const versionCut = (amount: bigint, hotkey: string) => {
     const c = a.samples?.get(hotkey);
     return c?.outdated ? amount * BigInt(c.outdated) / (2n * BigInt(c.outdated + c.current + c.unknown)) : 0n;
@@ -489,14 +516,24 @@ export function allocateV2(a: {
   for (const x of accounts.values()) {
     if (x.hotkey === owner) continue;
     const streak = a.streak(x.hotkey);
-    if (streak === 0) { x.forfeited = x.pending; x.pending = x.credit; continue; }
-    if (streak < a.vestEpochs) { x.pending += x.credit; continue; }
-    x.vested = x.credit; spent += x.credit;
-    if (x.pending > 0n) releases.set(x.hotkey, x.pending);
+    const accelerated = a.launch?.members.has(x.hotkey);
+    if (streak === 0) {
+      x.forfeited = x.pending; x.pending = x.credit; x.launchPending = accelerated ? x.credit : 0n;
+      continue;
+    }
+    // Only credits earned in launch seats can vest early. Never unlock a
+    // previous model's balance by switching a hotkey to DeepSeek.
+    const due = streak >= a.vestEpochs ? x.pending :
+      a.launch && streak >= a.launch.vestEpochs ? x.launchPending : 0n;
+    if (due > 0n) releases.set(x.hotkey, due);
+    if (streak < required(x.hotkey)) {
+      x.pending += x.credit;
+      if (accelerated) x.launchPending += x.credit;
+    } else { x.vested = x.credit; spent += x.credit; }
   }
   const wanted = [...releases.values()].reduce((n, v) => n + v, 0n), room = capacityBudget > spent ? capacityBudget - spent : 0n;
   const released = wanted <= room ? releases : splitByScore(room, releases);
-  for (const [hotkey, amount] of released) { const x = acct(hotkey); const r = amount > x.pending ? x.pending : amount; x.released = r; x.pending -= r; }
+  for (const [hotkey, amount] of released) { const x = acct(hotkey); const r = amount > x.pending ? x.pending : amount; x.released = r; x.pending -= r; x.launchPending -= r < x.launchPending ? r : x.launchPending; }
   // 3. Traffic: 70% of capped funded cash, scaled down to the traffic budget, never up.
   const due = new Map<string, bigint>();
   let dueTotal = 0n;
@@ -511,7 +548,7 @@ export function allocateV2(a: {
   for (const x of accounts.values()) allocated += x.vested + x.released + x.usage;
   const leftover = pool > allocated ? pool - allocated : 0n;
   const current = (h: string) => { const c = a.samples?.get(h); return !c || (!c.outdated); };
-  const pick = (vestedOnly: boolean) => new Map([...a.scores].filter(([h, s]) => s > 0 && current(h) && (!vestedOnly || a.streak(h) >= a.vestEpochs)));
+  const pick = (vestedOnly: boolean) => new Map([...a.scores].filter(([h, s]) => s > 0 && current(h) && (!vestedOnly || a.streak(h) >= required(h))));
   let recipients = pick(true);
   if (!recipients.size) recipients = pick(false);
   const awards = splitRollover(leftover, recipients);

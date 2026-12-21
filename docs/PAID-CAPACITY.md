@@ -6,6 +6,17 @@ The original cap applied per operator. The per-position cap applies to settlemen
 Already signed epochs stay unchanged. See [V2-ACTIVATION.md](V2-ACTIVATION.md) for activation steps.
 Before activation, the [v1 policy](#before-activation-v1) stays in force.
 
+## DeepSeek launch
+
+DeepSeek V4.1 Flash 1214 Uncensored uses the Open tier. [Setup and hardware](MINING.md#deepseek-1214-admission).
+After SSH and model verification, eligible funded traffic can earn emissions before a capacity seat is assigned. Provisional traffic earns nothing and does not count toward qualification.
+
+The first conclusive, positive gateway load test with a passing output check starts a single seven-day window for the whole model. A different operator on a different IP with the same verified GPU configuration must check the output. Check `deepseek_launch` on the public leaderboard for the phase and UTC dates. Waiting for a peer does not consume any of the seven days.
+
+For rosters prepared during that window, new applicants need 50 eligible requests in the rolling week instead of 100. Other checks and ranking rules still apply. Once a miner qualifies, the gateway can select one primary and one reserve. Each can earn up to four units, limited by proven concurrency and hardware. A published roster stays fixed.
+
+Capacity credits earned on these launch rosters vest after 24 outage-free hours (20 epochs). Existing balances and other models keep their original vesting schedule. A seat and a payout are never guaranteed. After seven days, new rosters use normal Open demand sizing, the 100-request entry threshold and 72-hour vesting. The launch cannot be restarted by reconnecting or changing hotkeys.
+
 The miners' 41% of SN132 emissions (the *miner pool*) is valued in USD once per epoch, before the epoch
 starts, and then split as follows:
 

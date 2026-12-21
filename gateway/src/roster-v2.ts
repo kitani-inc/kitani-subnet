@@ -1,3 +1,5 @@
+import { DS1214, validHardware } from './deepseek1214';
+import { DS_LAUNCH, inLaunch, launchInfo, launchStart } from './deepseek-launch';
 import {dispatchRule} from './route-health';
 import { readFileSync } from 'node:fs';
 import { QualificationController, type RecoveryTicket } from './qualification-controller';
@@ -7,7 +9,7 @@ import type { SQL } from 'bun';
 import { isBlockedMiner } from './miner-bans';
 import {
   splitRollover, V2, V2_POLICY, MODEL_SPECS, TIERS, beatingNow, cleanStreak, compareCandidates, epochsFor, rankKey, groupKey, planRosterV2, retainsLowDemandSeat, publicRosterV2,
-  qualification, advanceChallenges, sizeTargets, validateV2,
+  qualification, requestMinimum, advanceChallenges, sizeTargets, validateV2,
   type Demand, type Tier, type TierTarget, type V2Candidate, type V2Roster, unitsFor,
 } from './emissions-v2';
 import { CLASS_UNITS, LOAD, ceilingUnits, hardwareKey, provenAt, type Proven } from './load-test';
@@ -154,7 +156,7 @@ export async function weeklyEvidence(sql: SQL, now: number, wallets: string[], w
         SELECT hotkey,model,j.started,j.ended,j.status,
           row_number() OVER (PARTITION BY hotkey,model ORDER BY j.created_at DESC,j.job_id DESC) rn
         FROM j JOIN stats USING(hotkey,model)
-        WHERE stats.p95 > ${V2.completionBarSeconds} AND stats.requests >= ${V2.minRequests}
+        WHERE stats.p95 > ${V2.completionBarSeconds} AND stats.requests >= CASE WHEN model=${DS1214} THEN ${DS_LAUNCH.minRequests}::int ELSE ${V2.minRequests}::int END
       ) ranked WHERE rn <= ${V2.recoverySampleSize}
       GROUP BY hotkey,model
       HAVING count(*) FILTER(WHERE status='completed' AND ended>started) = ${V2.recoverySampleSize}
@@ -187,10 +189,12 @@ export async function weeklyEvidence(sql: SQL, now: number, wallets: string[], w
     if (kind === 'evidence') evidence.set(data.hotkey + '|' + data.model, data);
     else measured.set(groupKey(data.model, data.zdr ? 'zdr' : 'open'), data);
   }
-  const demand = TIERS.flatMap(tier => MODEL_SPECS.map(({model}) => {
+  const demand: Demand[] = TIERS.flatMap(tier => MODEL_SPECS.map(({model}) => {
     const d = measured.get(groupKey(model, tier));
     return {model, tier, peak: d?.peak ?? 0, p99: d?.p99 ?? 0};
   }));
+  const ds = measured.get(groupKey(DS1214,'open'));
+  if (ds) demand.push({model: DS1214,tier: 'open',peak: ds.peak,p99: ds.p99});
   return {evidence, demand};
 }
 
@@ -339,7 +343,10 @@ export async function rosterCandidatesV2(sql: SQL, live: readonly Live[], now: n
     const zdr = !!identity;
     progress.set(miner.hotkey, zdr ? 'Eligible for ZDR and open positions.' : 'Eligible for open positions. ZDR positions need Sumsub verification and the signed operator agreement.');
     for (const model of new Set(miner.models)) {
-      if (!MODEL_SPECS.some(t => t.model === model)) continue;
+      if (model === DS1214) {
+        if (!validHardware(row.gpus)) continue;
+        progress.set(miner.hotkey, 'DeepSeek uses the Open tier. Capacity requires an independent matching load test.');
+      } else if (!MODEL_SPECS.some(t => t.model === model)) continue;
       const kept = !!carriedSince && keeps(model);
       windows.push({hotkey: miner.hotkey, model, since: kept ? carriedSince! : regSince});
       build.push(e => {
@@ -350,7 +357,7 @@ export async function rosterCandidatesV2(sql: SQL, live: readonly Live[], now: n
         const attempt = attempts.get(miner.hotkey+'|'+model);
         const recent = !current && attempt?.hardware===hwKey ? attempt : undefined;
         const provenSlots = !current ? 0 : now - current.testedAt <= LOAD.freshMs ? current.proven : Math.min(current.proven, peak);
-        return {hotkey: miner.hotkey, owner: miner.owner, person: o.persons?.get(miner.owner), model, gpus, zdr,
+        return {hotkey: miner.hotkey, owner: miner.owner, person: o.persons?.get(miner.owner), model, gpus, zdr: model !== DS1214 && zdr,
           freshLoadPass: !!current && !current.legacyMismatch && current.proven > 0 &&
             current.testedAt <= now && now - current.testedAt <= LOAD.freshMs,
           provenSlots, ceilingUnits: current ? Math.min(current.ceiling, ceiling) : ceiling, trialOnly:!!recent?.partial,
@@ -381,6 +388,7 @@ export async function rosterCandidatesV2(sql: SQL, live: readonly Live[], now: n
 }
 
 export class PaidRostersV2 {
+  private deepSeekStart?: number;
   private trials = new QualificationController();
   private context?: {wallets:string[]; persons:ReadonlyMap<string,string>};
   private currentAsOf = 0;
@@ -430,21 +438,30 @@ export class PaidRostersV2 {
       this.currentAsOf=epoch;
       // Load published assignments immediately, but don't adjudicate challenges
       // against a partial fleet during the initial reconnect wave.
+      if (reconnecting && this.deepSeekStart === undefined) {
+        const [launch] = await this.sql`SELECT started_at FROM subnet_model_launches WHERE model=${DS1214}`;
+        if (launch) this.deepSeekStart = new Date(launch.started_at).getTime();
+      }
       if (reconnecting || now - this.lastPreview < 300_000) return;
       const next = this.from + Math.max(0, Math.floor((epoch - this.from) / this.term) + 1) * this.term;
       const target = next * this.epochMs - now < DAY_MS ? next + this.term : next;
       const progress = new Map<string, string>();
       const persons = await this.persons?.().catch(() => undefined);
       const awaitingProbe = new Set<string>();
-      const {candidates, demand, wallets, live} = await this.sql.begin(async tx => {
+      const {candidates, demand, wallets, live, start} = await this.sql.begin(async tx => {
         await tx`SET LOCAL statement_timeout='20s'`;
         const live = this.live(), wallets = await minerWallets(tx as unknown as SQL, live, now);
         const demand: Demand[] = [];
         const candidates = await rosterCandidatesV2(tx as unknown as SQL, live, now, progress,
           {awaitingProbe, livenessSeconds: this.o.livenessSeconds, persons, wallets, completedOnly:this.newTrials(), ceilings: this.o.ceilings, demand});
-        return {candidates, demand, wallets, live};
+        const start = this.deepSeekStart ?? await launchStart(tx as unknown as SQL,now);
+        return {candidates, demand, wallets, live, start};
       });
       for (const c of candidates) {
+        if (c.model === DS1214) {
+          c.awaitingPeer = start === undefined;
+          c.launchActive = inLaunch(start,now);
+        }
         const q = this.quality?.(c.hotkey, c.model);
         c.serviceMs = q?.service_ms; c.unhealthy = q?.deprioritized;
         if(q?.deprioritized && q.attempts && q.failed!=null)
@@ -478,7 +495,11 @@ export class PaidRostersV2 {
         }
         return next;
       });
-      const targets = sizeTargets(demand, previous?.targets, target, this.epochMs);
+      // Never reserve a slice of the pool for an unverified pilot. Bootstrap
+      // only once a candidate can actually take a seat. Keep normal incumbency.
+      const enroll = start !== undefined && (previous?.targets.some(t=>t.model===DS1214) ||
+        candidates.some(c=>c.model===DS1214 && !qualification(c,this.o.barMs)));
+      const targets = sizeTargets(demand, previous?.targets, target, this.epochMs, enroll ? {start,now} : undefined);
       const preview = planRosterV2(target, targets, candidates, {previous, ready, barMs: this.o.barMs, now});
       // Publish every epoch of the term atomically, at least 24 hours before it starts. Never rewritten.
       if (target * this.epochMs - now <= DAY_MS + this.epochMs && !(await readRosterV2(this.sql, target, this.epochMs))) {
@@ -492,6 +513,7 @@ export class PaidRostersV2 {
       const published = await readRosterV2(this.sql, target, this.epochMs);
       this.preview = published ?? preview;
       this.frozen = !!published;
+      this.deepSeekStart = start;
       this.evidencePrevious = previous; this.evidenceTargets = targets;
       this.candidates = candidates; this.progress = progress; this.challenges = challenges; this.pauses = pauses; this.demand = demand;
       this.lastPreview = now;
@@ -557,7 +579,7 @@ export class PaidRostersV2 {
     const byOwner = new Map<string, string[]>();
     for (const c of this.candidates) {
       if (c.model !== model || !available.has(c.hotkey) || assigned.has(c.hotkey) || c.unhealthy ||
-        (c.requests >= V2.minRequests && c.ttftP95Ms !== null)) continue;
+        (c.requests >= requestMinimum(c) && c.ttftP95Ms !== null)) continue;
       byOwner.set(c.owner, [...(byOwner.get(c.owner) ?? []), c.hotkey]);
     }
     const owners = [...byOwner.keys()].sort();
@@ -592,7 +614,7 @@ export class PaidRostersV2 {
   }
 
   private ranked(model: string, tier: Tier) {
-    const slots = MODEL_SPECS.find(s => s.model === model)!.slots;
+    const slots = model === DS1214 ? DS_LAUNCH.slots : MODEL_SPECS.find(s => s.model === model)!.slots;
     return this.candidates.filter(c => c.model === model && (tier === 'open' || c.zdr) && !qualification(c, this.o.barMs, this.retainsSeat(c, tier)))
       .sort((a, b) => compareCandidates(a, b, slots));
   }
@@ -613,7 +635,7 @@ export class PaidRostersV2 {
       return {model: c.model, load_test: loadTestOf(c), assigned: member ? {tier: member.tier, role: member.role, rank: member.rank, units: member.units, incumbent: member.incumbent} : null,
         tiers, qualification: fail ?? 'Qualified for selection', qualified: !fail,
         progress: {...(this.context && this.trials.fresh(this.now(),this.active()) && this.now()-this.lastPreview<=600_000 ? this.trials.lookup(c) : {}),
-          requests: c.requests, required_requests: retained ? 0 : V2.minRequests, success: c.success, p95_completion_seconds: c.p95Seconds, observed_slots: c.observedSlots,
+          requests: c.requests, required_requests: retained ? 0 : requestMinimum(c), success: c.success, p95_completion_seconds: c.p95Seconds, observed_slots: c.observedSlots,
           evidence_since: c.evidenceSince ?? null, carried_from_previous_hardware: !!c.evidenceCarried},
         uptime_7d: c.uptime7d, ssh_pass_rate_7d: c.sshPassRate, gpu_work_rate_7d: c.gpuWorkRate,
         normalized_ttft_ms: {p95: c.ttftP95Ms, median: c.ttftMedianMs, basis: c.latencyBasis, bar_p95: this.o.barMs},
@@ -630,7 +652,10 @@ export class PaidRostersV2 {
     const member = this.preview?.members.find(m => m.hotkey === hotkey);
     const c = (member && own.find(x => x.model === member.model)) ?? own.find(x => !qualification(x, this.o.barMs, TIERS.some(tier => this.retainsSeat(x, tier)))) ?? own[0];
     const tier: Tier = member?.tier ?? (c.zdr ? 'zdr' : 'open');
-    const vest = epochsFor(V2.vestMs, this.epochMs), hours = (e: number) => Math.round(e * this.epochMs / 3_600_000);
+    const early = c.model === DS1214 && (member
+      ? this.preview?.targets.some(t=>t.model===DS1214 && t.launchStartedAt !== undefined)
+      : c.awaitingPeer || c.launchActive);
+    const vest = epochsFor(early ? DS_LAUNCH.vestMs : V2.vestMs, this.epochMs), hours = (e: number) => Math.round(e * this.epochMs / 3_600_000);
     const target = this.preview?.targets.find(t => t.model === c.model && t.tier === tier);
     const ranked = this.ranked(c.model, tier), at = ranked.findIndex(x => x.hotkey === hotkey);
     const holders = this.preview?.members.filter(m => m.model === c.model && m.tier === tier) ?? [];
@@ -682,9 +707,11 @@ export class PaidRostersV2 {
       normalized_ttft_ms: best.normalized_ttft_ms, projected_usd_day: projected?.total_usd_day ?? null, projection_basis: projected ? (best.projected_v2 ? 'assigned' : 'if_assigned') : null};
   }
 
+  deepSeekLaunch() { return launchInfo(this.deepSeekStart,this.now()); }
+
   view() {
     const pub = (p?: V2Roster) => p ? publicRosterV2(p) : null;
-    return {policy: V2_POLICY, qualification_routing: this.o.qualificationFrom ? {
+    return {policy: V2_POLICY, deepseek_launch: this.deepSeekLaunch(), qualification_routing: this.o.qualificationFrom ? {
       from_epoch:this.o.qualificationFrom,active:this.newTrials(),evidence_at:this.trials.observed || null,
       ready:!this.needsSnapshot && !!this.context && this.currentAsOf===Math.floor(this.now()/this.epochMs) && this.trials.fresh(this.now(),this.active()) && this.now()-this.lastPreview<=600_000,
       full_share:0.05,vacant_share:0.10,customer_diversity:'observe_only'} : undefined, from_epoch: this.from, activation: new Date(this.from * this.epochMs).toISOString(),
@@ -696,7 +723,7 @@ export class PaidRostersV2 {
       latency_bar: {p95_normalized_ttft_ms: this.o.barMs, customers: 'US', min_samples: V2.minTimedSamples},
       ranking: ['uptime_7d', 'ssh_pass_rate_7d', 'gpu_work_rate_7d', 'operator_diversity', 'observed_concurrency', 'normalized_service_time', 'hotkey'],
       demand_7d: this.demand,
-      models: MODEL_SPECS.map(({model}) => ({model, tiers: Object.fromEntries(TIERS.map(tier => {
+      models: [...MODEL_SPECS, {model:DS1214}].map(({model}) => ({model, tiers: Object.fromEntries(TIERS.filter(tier=>model!==DS1214 || tier==='open').map(tier => {
         const t = this.preview?.targets.find(x => x.model === model && x.tier === tier);
         return [tier, {positions: t ? t.primary + t.reserve : 0, filled: this.preview?.members.filter(m => m.model === model && m.tier === tier).length ?? 0}];
       }))})),

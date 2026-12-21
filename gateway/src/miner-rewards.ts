@@ -1,3 +1,5 @@
+import { DS1214 } from './deepseek1214';
+import { DS_LAUNCH } from './deepseek-launch';
 import { planRoster, readRoster, rosterCapacity, rosterReadiness } from './paid-roster';
 import type { SQL } from 'bun';
 import { capacityIdentitySamples, type IdentitySamples } from './reward-identity';
@@ -507,21 +509,28 @@ async function settleV2(sql: SQL, epoch: number, epochMs: number, owner: string,
   const inputs = [...keys].map(hotkey => ({hotkey, cash: (cash.get(hotkey) ?? 0n) > 0n ? cash.get(hotkey)! : 0n, debit: debit.get(hotkey) ?? 0n}));
   // Vesting: pending balances after the previous v2 epoch, and outage history from signed epochs.
   const vestEpochs = epochsFor(V2.vestMs, epochMs);
-  const pending = new Map<string, bigint>();
-  for (const r of await sql`SELECT hotkey,pending_micro_usd FROM subnet_capacity_vesting
-      WHERE epoch=(SELECT max(epoch) FROM subnet_capacity_vesting WHERE epoch<${epoch}) AND pending_micro_usd>0`)
+  const pending = new Map<string, bigint>(), launchPending = new Map<string,bigint>();
+  // A published term keeps its enrollment conditions through its last epoch.
+  // A missed publication must not extend the offer indefinitely.
+  const intro = plan.targets.find(t => t.model === DS1214 && t.tier === 'open' && t.launchStartedAt !== undefined);
+  const launchMembers = new Set(intro && epoch === plan.epoch ? plan.members.filter(m=>m.model===DS1214 && m.tier==='open').map(m=>m.hotkey) : []);
+  const launch = {members: launchMembers, pending:launchPending, vestEpochs:epochsFor(DS_LAUNCH.vestMs,epochMs)};
+  for (const r of await sql`SELECT hotkey,pending_micro_usd,launch_pending_micro_usd FROM subnet_capacity_vesting
+      WHERE epoch=(SELECT max(epoch) FROM subnet_capacity_vesting WHERE epoch<${epoch}) AND pending_micro_usd>0`) {
     pending.set(r.hotkey, BigInt(r.pending_micro_usd));
+    if (BigInt(r.launch_pending_micro_usd)>0n) launchPending.set(r.hotkey,BigInt(r.launch_pending_micro_usd));
+  }
   const history = await readVestingHistory(sql, epoch, vestEpochs - 1);
   const streaks = new Map<string, number>();
   const streak = (h: string) => { let n = streaks.get(h); if (n === undefined) streaks.set(h, n = cleanStreak(h, stats, history)); return n; };
-  const result = allocateV2({ pool: BigInt(quote.pool_micro_usd), owner, scale, scores, inputs, samples, identity, pending, streak, vestEpochs});
+  const result = allocateV2({ pool: BigInt(quote.pool_micro_usd), owner, scale, scores, inputs, samples, identity, pending, streak, vestEpochs, launch});
   if (apply) {
     const rows = result.accounts.filter(a => a.gross || a.usage || a.debt || raw.get(a.hotkey)).map(a => ({
       epoch, hotkey: a.hotkey, gross_cash: (raw.get(a.hotkey) ?? 0n).toString(),
       usage_value: (a.usage > (raw.get(a.hotkey) ?? 0n) ? raw.get(a.hotkey) ?? 0n : a.usage).toString(), debt_micro_usd: a.debt.toString()}));
     if (rows.length) await sql`INSERT INTO subnet_reward_accounts ${sql(rows)}`;
     const vesting = result.accounts.filter(a => a.pending || a.released || a.forfeited).map(a => ({epoch, hotkey: a.hotkey,
-      pending_micro_usd: a.pending.toString(), released_micro_usd: a.released.toString(), forfeited_micro_usd: a.forfeited.toString()}));
+      pending_micro_usd: a.pending.toString(), launch_pending_micro_usd:a.launchPending.toString(), released_micro_usd: a.released.toString(), forfeited_micro_usd: a.forfeited.toString()}));
     if (vesting.length) await sql`INSERT INTO subnet_capacity_vesting ${sql(vesting)}`;
   }
   const n = (x: bigint) => Number(x);
@@ -555,6 +564,7 @@ async function settleV2(sql: SQL, epoch: number, epochMs: number, owner: string,
       leftover_position_cap: Number(V2.rolloverCapPercent) / 100,
       leftover_unallocated_micro_usd: n(result.unallocatedRollover),
       vesting_epochs: vestEpochs,
+      ...(launchMembers.size ? {deepseek_launch_vesting_epochs: launch.vestEpochs, deepseek_launch_members:launchMembers.size} : {}),
       customer_cap: limit === Infinity ? null : Math.round(limit),
       capacity_epoch: epoch,
       ...(Number(quote.epoch) === epoch ? {} : {quote_fallback: {source_epoch: Number(quote.epoch), reason: 'missing_pre_epoch_quote'}}),

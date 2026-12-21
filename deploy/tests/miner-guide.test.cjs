@@ -100,3 +100,19 @@ test('pilot counter distinguishes a genuine zero from unavailable or sample data
     for (const text of show(board)) assert.match(text, /Miner count unavailable/);
   }
 });
+
+test('DeepSeek launch follows server status through the peer gate and the seven-day cutoff', () => {
+  const render = renderPilotCards();
+  const card = phase => render({miners: [], deepseek_launch: {model:'openuncensored/deepseek-v4.1-flash-uncensored',
+    phase, ends_at:'2027-01-02T14:30:00Z'}})[0];
+  const before = card('awaiting_peer_test');
+  assert.match(before, /Awaiting peer test/);
+  assert.match(before, /7 days after the first independent load test passes/);
+  assert.match(before, /50 funded requests instead of 100/);
+  assert.match(before, /24 clean hours instead of 72/);
+  const active = card('active');
+  assert.match(active, /Launch live/);
+  assert.match(active, /2027-01-02 14:30 UTC/);
+  assert.doesNotMatch(card('standard'), /50 funded|Launch live/);
+  assert.match(card('standard'), /offer has ended/);
+});

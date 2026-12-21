@@ -508,7 +508,7 @@ export function leaderboard(deps: AppDeps) {
         last_weight: weight.get(hotkey) ?? 0, last_uptime: st?.uptime ?? null, last_gated: st?.gated ?? null,
         ...(deps.rostersV2 ? { v2: deps.rostersV2.brief(hotkey) } : {}) };
     }).sort((a, b) => b.last_weight - a.last_weight || b.epoch_requests - a.epoch_requests || a.hotkey.localeCompare(b.hotkey));
-    return { connections, updated: Date.now(), recommended_miner_version: RECOMMENDED_MINER_VERSION,
+    return { connections, deepseek_launch: deps.rostersV2?.deepSeekLaunch(), updated: Date.now(), recommended_miner_version: RECOMMENDED_MINER_VERSION,
       version_policy: deps.epochs.versionPolicy ? { from_epoch: deps.epochs.versionPolicy.from, minimum: MINIMUM_REWARD_VERSION, outdated_factor: OUTDATED_FACTOR } : null,
       epoch: { current: live.epoch, started: live.started, ends: live.ends, last_closed: closed?.epoch ?? null }, miners };
   })();

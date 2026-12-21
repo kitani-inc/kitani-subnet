@@ -844,3 +844,85 @@ test('two missed quote windows recover in order with original provenance and a v
   await sql`DELETE FROM subnet_epochs WHERE epoch>=${base}`;
   await sql`DELETE FROM subnet_paid_rosters WHERE epoch>=${base}`;
 });
+
+test('DeepSeek enrollment keeps its terms through publication lag and settles 24-hour credits separately in Postgres', async()=>{
+  const {DS1214}=await import('../src/deepseek1214');
+  const epoch=1100120,ms=4320000,start=(epoch-160)*ms,prepared=start+139*ms;
+  const owner='5'+'r'.repeat(47),hotkey='ds-operator';
+  const targets=sizeTargets([],undefined,epoch,ms,{start,now:prepared}).filter(t=>t.model===DS1214);
+  const plan=planRosterV2(epoch,targets,[{hotkey,owner,model:DS1214,gpus:['a','b','c','d'],zdr:false,observedSlots:4,
+    provenSlots:4,ceilingUnits:8,requests:50,launchActive:true,success:1,p95Seconds:20,uptime7d:.99,sshPassRate:1,
+    gpuWorkRate:.8,ttftP95Ms:1000,ttftMedianMs:600,latencyBasis:'us'}],{now:prepared});
+  expect(plan.members.length).toBe(1);
+  const checks=[{hotkey,kind:'liveness',ok:true,detail:'miner_version=0.2.7;readiness_v1='+owner+',100'}];
+  const stats={[hotkey]:{uptime:1,gated:false}};
+  await sql`INSERT INTO subnet_load_tests(hotkey,model,tested_at,conclusive,proven,units,ceiling_units,advertised,hardware,output_check,levels,group_hotkeys)
+    VALUES(${hotkey},${DS1214},${new Date(prepared-1000)},true,4,4,8,4,'ds-hw','pass','[]','[]')`;
+  // Signed epoch with no sample before this hotkey first joined.
+  await sql`INSERT INTO subnet_epochs(epoch,payload,signature) VALUES(${epoch-19},'{"stats":{}}','x')`;
+  for(let i=1;i<=18;i++)
+    await sql`INSERT INTO subnet_epochs(epoch,payload,signature) VALUES(${epoch-i},${JSON.stringify({stats})},'x')`;
+  const settle=async(n:number)=>{
+    await sql`INSERT INTO subnet_paid_rosters(epoch,published_at,plan)
+      VALUES(${n},${new Date(prepared)},${JSON.stringify({...plan,epoch:n})}::text::jsonb)`;
+    await sql`INSERT INTO subnet_reward_quotes VALUES(${n},100000000,${new Date(n*ms-1000)},100,20)`;
+    return rewardSettlement(sql,n,ms,'burn',stats,true,countVersionSamples(checks),{from:epoch-5,checks},
+      [],undefined,undefined,undefined,undefined,epoch);
+  };
+  expect((await settle(epoch)).summary).toMatchObject({capacity_pending_micro_usd:37500000,deepseek_launch_vesting_epochs:20,vesting_epochs:60});
+  const [balance]=await sql`SELECT launch_pending_micro_usd FROM subnet_capacity_vesting WHERE epoch=${epoch} AND hotkey=${hotkey}`;
+  expect(BigInt(balance.launch_pending_micro_usd)).toBe(37500000n);
+  await sql`INSERT INTO subnet_epochs(epoch,payload,signature) VALUES(${epoch},${JSON.stringify({stats})},'x')`;
+  expect((await settle(epoch+1)).summary).toMatchObject({capacity_pending_micro_usd:0,capacity_vested_micro_usd:37500000,capacity_released_micro_usd:37500000});
+});
+
+test('live DeepSeek roster preview opens after verified checks, accepts 50 funded jobs, and returns to 100 on day seven',async()=>{
+  const {DS1214:model}=await import('../src/deepseek1214');
+  const hotkey='5'+'u'.repeat(47), owner='5'+'v'.repeat(47), ms=4320000;
+  const start=Date.now()-3600000, registration=new Date(start-86400000);
+  let now=start+3600000;
+  const from=Math.floor(now/ms)+60;
+  const cards=Array.from({length:4},(_,i)=>({uuid:'GPU-1234567'+i+'-0000-0000-0000-000000000000',class:'rtxpro6000',memory_gib:95}));
+  await sql.unsafe('ALTER TABLE jobs ADD COLUMN IF NOT EXISTS created_at text, ADD COLUMN IF NOT EXISTS claimed_at text, ADD COLUMN IF NOT EXISTS completed_at text');
+  await sql`INSERT INTO subnet_hardware_hosts(hotkey,host,port,login,signed_at,signature,registered_at)
+    VALUES(${hotkey},'h',22,'kitani',${registration},'s',${registration})`;
+  const refreshChecks=async()=>{
+    await sql`INSERT INTO subnet_hardware_results(hotkey,mode,ok,gpus,trigger,checked_at)
+      VALUES(${hotkey},'active',true,${JSON.stringify(cards)}::text::jsonb,'schedule',${new Date(now-60000)})`;
+    for(const g of cards)await sql`INSERT INTO subnet_gpu_claims(uuid,hotkey,last_seen) VALUES(${g.uuid},${hotkey},${new Date(now)})
+      ON CONFLICT(uuid) DO UPDATE SET last_seen=EXCLUDED.last_seen`;
+    await sql`INSERT INTO subnet_checks(hotkey,epoch,kind,ok,detail,created_at)
+      VALUES(${hotkey},1,'liveness',true,${'miner_version=0.2.7;readiness_v1='+owner+',100'},${new Date(now-1000)})`;
+  };
+  await refreshChecks();
+  const live=()=>[{hotkey,owner,models:[model]}];
+  const r=new PaidRostersV2(sql,from,ms,live,{livenessSeconds:300,barMs:6000},()=>now);
+  await r.refresh();
+  expect(r.view().deepseek_launch.phase).toBe('awaiting_peer_test');
+  expect(r.lookup(hotkey).evidence[0]).toMatchObject({qualified:false,progress:{required_requests:50}});
+  expect(r.lookup(hotkey).evidence[0]?.qualification).toContain('independent');
+  expect(r.lookup(hotkey).v2?.vesting.of).toBe(24);
+  expect(r.view().preview?.targets.some(t=>t.model===model)).toBe(false);
+  await sql`INSERT INTO subnet_load_tests(hotkey,model,tested_at,conclusive,proven,units,ceiling_units,advertised,hardware,output_check,levels,group_hotkeys)
+    VALUES(${hotkey},${model},${new Date(start)},true,4,4,8,4,${hardwareKey(registration,cards.map(g=>g.uuid))},'pass','[]','[]')`;
+  await sql`INSERT INTO api_keys VALUES('ds-test-key','ds-test-buyer')`;
+  for(let i=0;i<50;i++){
+    const id='ds-test-'+i,at=new Date(start+1000+i*30000);
+    await sql`INSERT INTO jobs(id,api_key_id,status,charged_cost_usd,created_at,completed_at)
+      VALUES(${id},'ds-test-key','completed',1,${at.toISOString()},${new Date(+at+10000).toISOString()})`;
+    await sql`INSERT INTO subnet_served(job_id,hotkey,model,epoch,usd,zdr,region,normalized_ttft_ms,created_at)
+      VALUES(${id},${hotkey},${model},1,0,false,'US',600,${at})`;
+    await sql`INSERT INTO subnet_funding_events(job_id,delta,funded_at,occurred_at) VALUES(${id},1000000,${at},${at})`;
+  }
+  now+=310000;
+  await r.refresh();
+  expect(r.view().deepseek_launch.phase).toBe('active');
+  expect(r.lookup(hotkey).evidence[0]).toMatchObject({qualified:true,progress:{requests:50,required_requests:50}});
+  expect(r.lookup(hotkey).v2).toMatchObject({tier:'open',vesting:{of:24},position:{model,role:'primary',units:4}});
+  now=start+7*86400000;
+  await refreshChecks();
+  await r.refresh();
+  expect(r.view().deepseek_launch.phase).toBe('standard');
+  expect(r.lookup(hotkey).evidence[0]).toMatchObject({qualified:false,progress:{requests:50,required_requests:100}});
+  expect(r.lookup(hotkey).v2?.vesting.of).toBe(72);
+});

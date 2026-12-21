@@ -28,8 +28,6 @@
   const SCHEDULE_SLACK_MIN = 90; // earliest_start is rounded to an epoch boundary
   // The API advertises the release date. The miner signs the shorter gateway ID.
   const DEEPSEEK = 'openuncensored/deepseek-v4.1-flash-uncensored';
-  // The catalog's seven-day launch cap (gateway/src/launch.ts), not a promise of availability.
-  const pilotEnd = Date.parse('2026-12-23T22:24:19.652Z');
   const isDeepSeek = id => id === DEEPSEEK || id === 'openuncensored/deepseek-v4.1-flash-1214-uncensored';
   const deepSeekTitle = 'DeepSeek V4.1 Flash 1214 Uncensored';
   const deepSeekGuide = 'https://github.com/kitani-inc/kitani-subnet-miner/blob/main/DEEPSEEK1214.md';
@@ -365,10 +363,29 @@
     return online.size + (online.size === 1 ? ' miner online' : ' miners online') +
       (Number.isInteger(uid) ? ' · UID ' + uid : '');
   }
-  const pilotLabels = [];
+  const pilotLabels = [], launchLabels = [];
+  function launchLabel(field, tag, cls) {
+    const node = h(tag, { class: cls }, field === 'tag' ? 'Open tier' : 'Checking launch status…');
+    launchLabels.push({ field, node });
+    return node;
+  }
+  function launchText(board) {
+    const status = board?.deepseek_launch;
+    if (board?.mock || !status || !isDeepSeek(status.model))
+      return {tag: 'Open tier', details: 'Launch status unavailable. Check again before renting hardware.'};
+    if (status.phase === 'standard') return {tag: 'Open tier', details:
+      'The launch offer has ended. New rosters require 100 qualifying requests and 72 hours of uptime for capacity vesting.'};
+    const active = status.phase === 'active' && Number.isFinite(Date.parse(status.ends_at));
+    const when = active ? 'For rosters prepared before ' + new Date(status.ends_at).toISOString().slice(0,16).replace('T',' ') + ' UTC' :
+      'For 7 days after the first independent load test passes';
+    return {tag: active ? 'Open tier · Launch live' : 'Open tier · Awaiting peer test',
+      details: when + ', qualify with 50 funded requests instead of 100. Capacity credits vest after 24 clean hours instead of 72. One primary and one reserve position. All other checks apply.'};
+  }
   function updateNetwork(board) {
     const text = deepSeekOnline(board);
     for (const label of pilotLabels) label.textContent = text;
+    const launch = launchText(board);
+    for (const {field, node} of launchLabels) node.textContent = launch[field];
   }
   function pilotCount() {
     const label = h('span', { class: 'mg-pilot-count' }, 'Checking miners…');
@@ -380,20 +397,19 @@
   }
   function renderPilot(root) {
     const info = model(DEEPSEEK);
-    const expired = Date.now() >= pilotEnd;
     root.replaceChildren(h('article', { class: 'mg-card mg-pad mg-pilot' },
-      h('div', { class: 'mg-pilot-head' }, h('span', { class: 'mg-chip mg-warn' }, expired ? 'Pilot ended' : 'Open tier · Pilot'), pilotCount()),
+      h('div', { class: 'mg-pilot-head' }, launchLabel('tag', 'span', 'mg-chip mg-warn'), pilotCount()),
       h('h3', {}, info.name),
       h('p', {}, info.hw + ', at least 512 GiB of RAM and 600 GB of free NVMe storage.'),
-      h('p', { class: 'mg-muted' }, 'Independent operators needed for model verification. Each load test needs a peer with the same GPU count.'),
-      h('p', { class: 'mg-status mg-status-warn' }, expired ? 'The pilot window has closed. Check with Kitani before renting hardware.' :
-        'Pilot requests earn no emissions or roster credit. Use existing hardware. The pilot ends by Dec 23, 2026 at 22:24 UTC.'),
+      h('p', { class: 'mg-muted' }, 'Each load test needs a different operator with the same GPU count. Verified miners can earn traffic emissions on eligible funded requests before getting a seat.'),
+      launchLabel('details', 'p', 'mg-status mg-status-warn'),
+      h('p', { class: 'mg-small' }, 'Unverified pilot requests earn no emissions or roster credit. A seat and earnings are never guaranteed.'),
       h('div', { class: 'mg-pilot-links' }, setupLink(), h('span', { class: 'mg-small' }, 'Miner ID ', h('code', {}, DEEPSEEK)))));
   }
   function renderPilotSummary(root) {
     root.replaceChildren(h('div', { class: 'mg-card mg-pad mg-pilot-summary' },
       h('a', { href: '#deepseek' }, deepSeekTitle), pilotCount(),
-      h('span', { class: 'mg-muted' }, 'Pilot traffic is excluded from verified slots and the demand chart.')));
+      h('span', { class: 'mg-muted' }, 'Only verified traffic counts toward the demand chart and emissions.')));
   }
 
   /* ---------- 2. Should I rent a GPU? ---------- */
@@ -409,11 +425,13 @@
     const rows = rosterRows(pl).filter(x => x.total > 0);
     const card = r => {
       const info = model(r.model);
-      const open = r.total - r.filled;
+      const intro = isDeepSeek(r.model) && pl.targets.some(t => t.model === r.model && t.launchStartedAt);
+      const count = intro ? pl.members.filter(m => m.model === r.model).length : 0;
+      const open = intro ? Math.max(0, 2 - count) : r.total - r.filled;
       const status = open === 0
-        ? h('div', { class: 'mg-status mg-status-bad' }, 'Full. All units are assigned.')
+        ? h('div', { class: 'mg-status mg-status-bad' }, intro ? 'Both launch positions are assigned.' : 'Full. All units are assigned.')
         : h('div', { class: 'mg-status mg-status-warn' }, 'Check your tier below. Unassigned units do not guarantee a paid position.');
-      const tierLine = r.tiers ? h('div', { class: 'mg-tiers' }, ...['zdr', 'open'].filter(t => r.tiers[t]).map(t => {
+      const tierLine = intro ? h('div', { class: 'mg-tiers' }, h('span', {class:'mg-chip'}, 'Open · 1 primary + 1 reserve')) : r.tiers ? h('div', { class: 'mg-tiers' }, ...['zdr', 'open'].filter(t => r.tiers[t]).map(t => {
         const x = r.tiers[t], left = x.total - x.filled;
         return h('span', { class: 'mg-chip ' + (left <= 0 ? 'mg-bad' : 'mg-ok') }, (t === 'zdr' ? 'ZDR' : 'Open') + ': ' + (left <= 0 ? 'full' : left + ' open'), ' · ', `${x.filled}/${x.total} units`);
       })) : h('div', { class: 'mg-tiers' }, h('span', { class: 'mg-chip' }, 'ZDR / Open split comes with the assignments'));
@@ -421,8 +439,8 @@
         h('i', { class: 'on', style: `width:${100 * r.filled / r.total}%` }));
       return h('article', { class: 'mg-card mg-pad mg-model mg-' + (open ? 'open' : 'full') },
         h('div', { class: 'mg-model-head' }, h('div', {}, h('h3', {}, info.name), h('p', { class: 'mg-muted' }, info.hw)),
-          h('div', { class: 'mg-big' }, h('b', {}, open), h('small', {}, open === 1 ? 'unit open' : 'units open'))),
-        bar, h('p', { class: 'mg-small' }, `${r.filled} of ${r.total} units assigned across both tiers`), status, tierLine);
+          h('div', { class: 'mg-big' }, h('b', {}, open), h('small', {}, intro ? (open === 1 ? 'seat open' : 'seats open') : open === 1 ? 'unit open' : 'units open'))),
+        bar, h('p', { class: 'mg-small' }, `${r.filled} of ${r.total} units assigned` + (isDeepSeek(r.model) ? ' in Open' : ' across both tiers')), status, tierLine);
     };
     root.replaceChildren(...[
       h('p', { class: 'mg-stamp' }, h('span', { class: 'mg-tag' }, label, pl.epoch ? ' · Term ' + pl.epoch : ''), ' ', pl.preparedAt ? 'Updated ' + et(pl.preparedAt) : ''),
@@ -648,7 +666,7 @@
     ];
     root.replaceChildren(h('p', { class: 'mg-status mg-status-warn' },
       'Hosting DeepSeek V4.1 Flash 1214? Use the dedicated TP4 or TP8 instructions in the ', setupLink(),
-      '. Pilot requests earn no emissions.'),
+      '. Only verified miners can earn emissions.'),
       h('ol', { class: 'mg-steps' }, ...steps.map(([t, lead, body], i) =>
       h('li', { class: 'mg-card mg-pad' }, h('span', { class: 'mg-num' }, String(i + 1)), h('div', { class: 'mg-stepbody' }, h('h3', {}, t), h('p', { class: 'mg-muted' }, lead), ...body)))));
   }

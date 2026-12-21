@@ -67,7 +67,7 @@ that `/metrics` is not public, and a graceful drain.
 
 ### Spot verifier reviews
 
-Apply `gateway/schema/111-verifier-reviews.sql` and `gateway/schema/112-challenge-pause.sql` as the database owner before deploying the gateway.
+Apply `gateway/schema/111-verifier-reviews.sql`, `gateway/schema/112-challenge-pause.sql` and `gateway/schema/113-deepseek-launch.sql` as the database owner before deploying the gateway. The last migration adds the persistent model launch time and tracks launch credits within existing pending balances. Leave the launch table empty until the first independent pass. Keep this state through deployments. Install the private DeepSeek reference in the read-only fingerprint mount before starting the gateway. See [operator instructions](../docs/MINING.md#deepseek-1214-admission).
 An operator may append a review for an exact `disagreed_with_majority` verifier check ID after reviewing the evidence.
 Set `restore_vesting` only when the signed uptime and contemporaneous hardware, ban and integrity records establish that this was the only reason for the gate.
 The review affects future eligibility and vesting calculations. Signed epochs, settled payouts and published rosters are retained.

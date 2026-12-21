@@ -1,4 +1,6 @@
-import {personOf, qualification, V2, type V2Candidate, type V2Roster} from './emissions-v2';
+import {DS1214} from './deepseek1214';
+import {DS_LAUNCH} from './deepseek-launch';
+import {personOf, qualification, requestMinimum, V2, type V2Candidate, type V2Roster} from './emissions-v2';
 import {QualificationScheduler, type TrialCandidate} from './qualification';
 import type {QualificationEvidence} from './qualification-evidence';
 
@@ -35,9 +37,10 @@ function latencyRecovery(c: V2Candidate, barMs: number) {
 
 export function trialExclusion(c:V2Candidate, seated:Set<string>, barMs:number = V2.ttftBarMs) {
   if (seated.has(c.hotkey)) return 'Already on the current roster.';
+  if (c.model === DS1214 && c.awaitingPeer) return 'Waiting for the first independent DeepSeek load test to pass.';
   if (c.unhealthy) return 'Recent dispatch failures.';
   if (!((c.provenSlots > 0 || c.trialOnly) && c.ceilingUnits > 0)) return 'Waiting for a valid load test.';
-  if (c.requests >= V2.minRequests && c.ttftP95Ms !== null && !latencyRecovery(c,barMs)) return 'Request and timing samples collected.';
+  if (c.requests >= requestMinimum(c) && c.ttftP95Ms !== null && !latencyRecovery(c,barMs)) return 'Request and timing samples collected.';
   return null;
 }
 
@@ -71,14 +74,20 @@ export class QualificationController {
     for (const c of candidates) {
       const key = keyOf(c);
       let reason = trialExclusion(c,seated,barMs);
-      if (!reason && c.requests >= V2.minRequests && c.ttftP95Ms !== null) {
+      if (!reason && c.requests >= requestMinimum(c) && c.ttftP95Ms !== null) {
         const used = Math.max(completed.get(key) ?? 0,this.recoveryStarts.get(key)?.length ?? 0);
         remaining.set(key,RECOVERY_LIMIT-used);
         if (used>=RECOVERY_LIMIT) reason = recoveryPause;
       }
       exclusions.set(key,reason);
     }
-    for (const t of plan.targets) {
+    // Trial routing cannot depend on a seat that requires those trials.
+    // Give verified candidates a lane without modifying the published roster.
+    const lanesToCheck = [...plan.targets];
+    if (candidates.some(c => c.model === DS1214) && !lanesToCheck.some(t => t.model === DS1214))
+      lanesToCheck.push({model:DS1214, tier:'open', primary:1, reserve:1, slots:DS_LAUNCH.slots,
+        gpuUnits:DS_LAUNCH.gpuUnits, peak:0, p99:0});
+    for (const t of lanesToCheck) {
       const zdr = t.tier === 'zdr', model = t.model;
       const filled = plan.members.filter(m=>m.model===model && m.tier===t.tier).reduce((n,m)=>n+m.units,0);
       const vacant = filled < (t.primary+t.reserve)*t.gpuUnits;
@@ -116,7 +125,7 @@ export class QualificationController {
       const lane = lanes.get(laneKey(c.model,false));
       if (!lane) continue;
       const eligible = [lane, c.zdr && lanes.get(laneKey(c.model,true))].filter((x):x is Lane=>!!x);
-      progress.set(key,{qualification_rate_per_hour:rate,estimated_hours_remaining:rate && !remaining.has(key) ? Math.max(0,V2.minRequests-c.requests)/rate : null,
+      progress.set(key,{qualification_rate_per_hour:rate,estimated_hours_remaining:rate && !remaining.has(key) ? Math.max(0,requestMinimum(c)-c.requests)/rate : null,
         last_qualifying_request_at:c.lastCompletedAt ?? null,
         trial_exclusion:exclusions.get(key) ?? (!eligible.some(l=>l.candidates.some(x=>x.hotkey===c.hotkey)) ?
           'Awaiting a recent liveness sample.' : !eligible.some(l=>l.demand) ? 'No qualifying demand in the last hour.' : null),
