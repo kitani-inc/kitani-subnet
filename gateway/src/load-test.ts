@@ -161,6 +161,13 @@ function comparisonEvidence(referee: Position[], observed: Position[], resumedAf
   return {metrics, verdict} as const;
 }
 
+// A single full greedy match with close top-five membership may be batch drift.
+// Only defer a failure. This cannot turn a disputed sample into capacity proof.
+function greedyFive(p: Position) {
+  return p.top.length === 5 && new Set(p.top.map(t=>t.token)).size === 5 &&
+    p.top[0].token === p.token && p.top.every(t=>Number.isFinite(t.logprob) && t.logprob <= p.top[0].logprob && t.logprob <= 0);
+}
+
 export function supportsNegativeVerdict(chunks: unknown[], observed: Position[]) {
   const {verdict} = comparisonEvidence(positionsFromChunks(chunks).slice(0, 12), observed);
   return verdict === 'fail' || verdict === 'early_outside_top5';
@@ -357,17 +364,23 @@ export class LoadTester {
     this.latest = latest;
     this.mismatchDue = due;
   }
-  private async compareSample(target: Target, sample: Sample, exclude: Set<string>) {
+  private async compareSample(target: Target, sample: Sample, exclude: Set<string>, audit: object[]) {
     const chunks = await this.referee(target.model, sample.body, exclude, sample.positions, target.hotkey, sample.batch).catch(() => null);
     if (chunks === 'unconfirmed_peer_mismatch') return chunks;
     if (!chunks) return 'unavailable';
     const aligned = Array.isArray(chunks) ? undefined : chunks;
     const trusted = aligned?.positions ?? positionsFromChunks(chunks as unknown[]).slice(0,12);
     const {metrics: m, verdict} = comparisonEvidence(trusted, sample.positions, aligned?.resumedAfter);
-    this.log({event: 'load_test_comparison', concurrency: sample.level, resumed_after: aligned?.resumedAfter, hotkey: target.hotkey, model: target.model, sample: (sample.body.messages as {content: string}[])[0].content.match(/reference ([a-f0-9]+)/)?.[1], compared: m.compared,
+    const drift = target.model.startsWith('qwen/qwen4-35b-a3b') && !aligned &&
+      m.reason === 'spread_mismatch' && m.compared === 12 && m.outside === 0 &&
+      m.overlap >= 0.94 && m.distance > 0.5 && m.distance <= 1.25 &&
+      trusted.every((p,i)=>p.token === sample.positions[i]?.token && greedyFive(p) && greedyFive(sample.positions[i]));
+    audit.push({level: sample.level, compared: m.compared, outside: m.outside, overlap: m.overlap,
+      distance: m.distance, exact: trusted.filter((p,i)=>p.token===sample.positions[i]?.token).length, verdict, drift});
+    this.log({event: 'load_test_comparison', drift, concurrency: sample.level, resumed_after: aligned?.resumedAfter, hotkey: target.hotkey, model: target.model, sample: (sample.body.messages as {content: string}[])[0].content.match(/reference ([a-f0-9]+)/)?.[1], compared: m.compared,
       candidate_tokens: sample.positions.slice(0, 12).map(x => x.token.slice(0, 80)), referee_tokens: trusted.map(x => x.token.slice(0, 80)),
       referee_positions: trusted.length, overlap: m.overlap, distance: m.distance, outside: m.outside, reason: m.reason});
-    return verdict;
+    return drift ? 'matched_text_drift' : verdict;
   }
 
   /** Latest conclusive result per `hotkey|model`, for the public lookup. */
@@ -538,6 +551,7 @@ export class LoadTester {
       const exclude = new Set(keys);
       for (const [i, t] of group.entries()) {
         const s = state[i];
+        const audit: object[] = [];
         let proven = provenLevel(s.levels);
         let output: LoadTestRecord['output_check'] = 'skipped', reason: string | null = s.levels.find(l => !l.pass)?.reason ?? null;
         // Lack of overlapping decode cannot isolate a dispatch delay, short output,
@@ -557,15 +571,20 @@ export class LoadTester {
           const others = rest.filter(sample => sample !== first);
           const picks = [first, others.length ? others[randomInt(others.length)] : undefined];
           output = 'pass';
-          let earlyContradiction = false;
+          let earlyContradiction = false, drift = false, passed = false;
           for (const sample of picks) {
             if (!sample) continue;
-            let verdict = await this.compareSample(t, sample, exclude);
+            let verdict = await this.compareSample(t, sample, exclude, audit);
             // Only compatible distributions that diverged early qualify for a reserve.
             // It was selected at the same load before consulting any reviewer.
             if (verdict === 'compatible_short_prefix' && sample.reserve)
-              verdict = await this.compareSample(t, sample.reserve, exclude);
-            if (verdict === 'pass') continue;
+              verdict = await this.compareSample(t, sample.reserve, exclude, audit);
+            if (verdict === 'pass') { passed = true; continue; }
+            if (verdict === 'matched_text_drift') {
+              if (drift) { output = 'fail'; break; }
+              drift = true;
+              continue;
+            }
             if (verdict === 'early_outside_top5') {
               // Two distinct sampled inputs must reproduce an early out-of-distribution
               // token. A second comparison on the same input cannot supply this evidence.
@@ -580,6 +599,17 @@ export class LoadTester {
             if (verdict === 'unconfirmed_peer_mismatch') reason = verdict;
             break;
           }
+          if (drift && output !== 'fail') {
+            // Require an independent passing sample. Bound deferrals across restarts
+            // and hardware swaps so repeated drift cannot preserve an old result.
+            const previous = passed && conclusive && await this.sql`SELECT 1 FROM subnet_load_tests
+              WHERE hotkey=${t.hotkey} AND model=${t.model} AND reason='matched_text_drift'
+                AND tested_at >= ${new Date(this.now()-86_400_000)} LIMIT 1`;
+            if (previous && !previous.length) {
+              output = 'unavailable';
+              reason = 'matched_text_drift';
+            } else output = 'fail';
+          }
           if (output === 'unavailable') conclusive = false;
           if (partial && output === 'pass') reason = 'verified_lower_level';
           if (output === 'fail') { proven = 0; reason = 'output_mismatch'; }
@@ -592,7 +622,7 @@ export class LoadTester {
         records.push(rec);
         await this.sql`INSERT INTO subnet_load_tests(hotkey,model,tested_at,conclusive,proven,units,ceiling_units,advertised,hardware,reason,output_check,levels,group_hotkeys)
           VALUES(${t.hotkey},${t.model},${new Date(this.now())},${conclusive},${proven},${units},${t.ceiling},${t.advertised},${t.hardware},${rec.reason},${output},
-          ${JSON.stringify(s.levels.map((level, i) => i === 0 && output === 'fail' ? {...level, comparison_version: 9} : level))}::text::jsonb,${JSON.stringify(keys)}::text::jsonb)`;
+          ${JSON.stringify(s.levels.map((level, i) => i === 0 && audit.length ? {...level, comparisons: audit, ...(output === 'fail' ? {comparison_version: 9} : {})} : level))}::text::jsonb,${JSON.stringify(keys)}::text::jsonb)`;
         const k = `${t.hotkey}|${t.model}`;
         const retry = overlapMissing && !interrupted ? 10 * 60_000 : LOAD.inconclusiveRetryMs;
         this.next.set(k, conclusive ? this.now() + LOAD.retestMinMs + randomInt(LOAD.retestMaxMs - LOAD.retestMinMs) : this.now() + retry);

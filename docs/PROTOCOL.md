@@ -66,8 +66,10 @@ compared position, up to the first divergence.
 
 - Verifiers: ≥ 7 days of history, no failed non-liveness check in 30 days, never the same miner or IP;
   private requests only go to private-tier verifiers. The verifier does not learn whose output it checks.
-- Disagreement escalates: second verifier, then the Kitani reference endpoint. Only a reference-confirmed
-  mismatch penalises the miner; verifiers contradicted are marked dishonest. No reference → nobody penalised.
+- Disagreement escalates: second verifier, then the Kitani reference endpoint. Without a reference,
+  Qwen4 35B A3B disagreements remain unconfirmed. For other models, including Qwen3.8,
+  two independent verifiers can confirm a mismatch when both fail the miner after retries
+  and agree with each other. Ambiguous sampled-tail cases remain inconclusive.
 - Verifiers are graded with known-answer tasks sent exactly like spot checks.
   A spread mismatch triggers one fresh probe with a distinct prompt on the same verifier.
   Only two complete spread mismatches in that pair record a confirmed failure.

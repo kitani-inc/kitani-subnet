@@ -103,6 +103,7 @@ afterAll(async () => { await sql.end(); });
 
 /** A fake fleet. Each "machine" serves `capacity` concurrent streams at full speed; extra streams decode slowly. */
 class Fleet implements LoadTestHub {
+  five = false;
   view: LoadTestMiner[] = [];
   machine = new Map<string, string>(); capacity = new Map<string, number>(); active = new Map<string, number>();
   prefillWindowMs = 0; previousStart = -Infinity; serialize = false;
@@ -130,7 +131,7 @@ class Fleet implements LoadTestHub {
         if (signal.aborted) throw Error('cancelled');
         await Bun.sleep(slow ? 12 : 1);
         const token = (packed || this.cheap.has(hotkey)) ? `cheap${i}` : `t${tag}_${i}`;
-        yield {choices: [{delta: {content: token}, logprobs: {content: [{token, logprob: -0.1, top_logprobs: [{token, logprob: -0.1}, {token: 'alt', logprob: -3}]}]}}]};
+        yield {choices: [{delta: {content: token}, logprobs: {content: [{token, logprob: -0.1, top_logprobs: [{token, logprob: -0.1}, {token: 'alt', logprob: -3}, ...(this.five ? extra() : [])]}]}}]};
       }
       yield {choices: [{delta: {}, finish_reason: 'length'}]};
     } finally { this.active.set(m, this.active.get(m)! - 1); }
@@ -485,4 +486,28 @@ test('only the first output mismatch after a same-hardware pass gets a 30 minute
   now += 30*60_000;
   await restarted.refresh();
   expect(restarted.due('retry',QWEN,t.hardware)).toBe(false);
+});
+
+const extra = () => ['b','c','d'].map(token=>({token, logprob:-4.5}));
+test('Qwen4 exact-text drift defers once only with a clean second input, never grants proof',async()=>{
+  for (const mode of ['isolated','both','extreme','malformed']) {
+    const fleet = new Fleet(), key = 'drift-'+mode;
+    fleet.five = true;
+    fleet.add(key,{capacity:8});
+    let calls=0;
+    const referee: Referee = async (model,body)=>{
+      const chunks=await honestReferee(model,body);
+      const change = ++calls%2===1 || mode==='both';
+      for(const chunk of chunks) {
+        const top=chunk.choices[0].logprobs.content[0].top_logprobs;
+        top.push(...extra());
+        if(change) for(const t of top.slice(1)) t.logprob -= mode==='extreme'?4:0.9;
+        if(mode==='malformed') top.pop();
+      }
+      return chunks;
+    };
+    const run=async()=> (await tester(fleet,['rtx5090'],referee).runGroup([target(key,1,2)]))[0];
+    if(mode==='isolated') expect(await run()).toMatchObject({conclusive:false,output_check:'unavailable',reason:'matched_text_drift'});
+    expect(await run()).toMatchObject({conclusive:true,proven:0,reason:'output_mismatch'});
+  }
 });

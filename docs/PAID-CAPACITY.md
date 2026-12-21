@@ -112,6 +112,10 @@ A failure that happens later, under the group's combined load, lowers an earlier
   hardware re-registration.
 - After that, tests come at a **random, unannounced** time 12 to 24 hours after the last conclusive one, so
   at least daily.
+- Qwen4 load tests can defer one isolated probability mismatch per hotkey and model
+  per 24 hours when all 12 greedy tokens match, the top-five distributions overlap
+  closely, and a separate sample passes. The result proves no new capacity.
+  An idle retry is due after 30 minutes. Repeated mismatches still fail.
 - After an output mismatch, the gateway schedules one early retry after 30 minutes
   if the previous conclusive test in the seven-day window passed on the same hotkey,
   model and registered hardware. Idle and group scheduling still apply. Capacity
