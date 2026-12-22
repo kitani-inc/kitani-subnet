@@ -430,6 +430,14 @@ export function splitByScore(amount: bigint, scores: ReadonlyMap<string, number 
   return out;
 }
 
+// Use the earning epoch even when settlement is delayed or a roster carries forward.
+export const ROLLOVER_BURN_FROM = 416198;
+export function rolloverBudget(epoch: number, leftover: bigint) {
+  if (!Number.isSafeInteger(epoch) || epoch < 0 || leftover < 0n) throw Error('Invalid rollover budget');
+  const policyBurn = epoch >= ROLLOVER_BURN_FROM ? leftover / 2n : 0n;
+  return {policyBurn, distributable: leftover - policyBurn};
+}
+
 /** One cap per eligible roster member. The roster validates unique hotkeys and
  * distinct hardware. Multiple units behind one position share a single cap.
  * Freeze saturated positions before redistributing the excess by capacity.
@@ -464,9 +472,10 @@ export function splitRollover(amount: bigint, scores: ReadonlyMap<string, number
  *              an outage forfeits only that hotkey's pending balance
  *  traffic_h = min(70% x customer-capped funded cash_h, pro rata share of the traffic budget), less the version cut
  *  leftover  = pool - paid capacity - traffic - version cut, split over roster members by capacity score
- * Burn = version cut + refund recovery + rounding + rollover that cannot fit under the cap.
+ * Burn = policy burn + version cut + refund recovery + rounding + rollover that cannot fit under the cap.
  */
 export function allocateV2(a: {
+  epoch: number;
   pool: bigint; owner: string; scale: number; scores: ReadonlyMap<string, number>; inputs: readonly V2Input[];
   samples?: ReadonlyMap<string, VersionCounts>; identity?: ReadonlyMap<string, {eligible: number; total: number}>;
   launch?: {members: ReadonlySet<string>; pending: ReadonlyMap<string,bigint>; vestEpochs:number};
@@ -556,7 +565,8 @@ export function allocateV2(a: {
   const pick = (vestedOnly: boolean) => new Map([...a.scores].filter(([h, s]) => s > 0 && current(h) && (!vestedOnly || a.streak(h) >= required(h))));
   let recipients = pick(true);
   if (!recipients.size) recipients = pick(false);
-  const awards = splitRollover(leftover, recipients);
+  const {policyBurn, distributable} = rolloverBudget(a.epoch, leftover);
+  const awards = splitRollover(distributable, recipients);
   for (const [hotkey, amount] of awards) acct(hotkey).leftover = amount;
   // 5. Refund recovery comes off each hotkey's total and burns.
   let burned = pool;
@@ -577,7 +587,7 @@ export function allocateV2(a: {
   const sum = (f: (x: V2Account) => bigint) => list.reduce((n, x) => n + f(x), 0n);
   const distributed = sum(x => x.leftover);
   return {weights, accounts: list, burned, withheld, identityCut, leftover: distributed, leftoverRecipients: awards.size,
-    unallocatedRollover: leftover - distributed,
+    policyBurn, unallocatedRollover: distributable - distributed,
     credit: sum(x => x.credit), vested: sum(x => x.vested), released: sum(x => x.released), pending: sum(x => x.pending),
     forfeited: sum(x => x.forfeited), usage: sum(x => x.usage), recovered: sum(x => x.recovered)};
 }

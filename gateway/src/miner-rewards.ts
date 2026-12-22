@@ -523,7 +523,7 @@ async function settleV2(sql: SQL, epoch: number, epochMs: number, owner: string,
   const history = await readVestingHistory(sql, epoch, vestEpochs - 1);
   const streaks = new Map<string, number>();
   const streak = (h: string) => { let n = streaks.get(h); if (n === undefined) streaks.set(h, n = cleanStreak(h, stats, history)); return n; };
-  const result = allocateV2({ pool: BigInt(quote.pool_micro_usd), owner, scale, scores, inputs, samples, identity, pending, streak, vestEpochs, launch});
+  const result = allocateV2({ epoch, pool: BigInt(quote.pool_micro_usd), owner, scale, scores, inputs, samples, identity, pending, streak, vestEpochs, launch});
   if (apply) {
     const rows = result.accounts.filter(a => a.gross || a.usage || a.debt || raw.get(a.hotkey)).map(a => ({
       epoch, hotkey: a.hotkey, gross_cash: (raw.get(a.hotkey) ?? 0n).toString(),
@@ -559,6 +559,7 @@ async function settleV2(sql: SQL, epoch: number, epochMs: number, owner: string,
       capacity_released_micro_usd: n(result.released),
       capacity_pending_micro_usd: n(result.pending),
       capacity_forfeited_micro_usd: n(result.forfeited),
+      ...(result.policyBurn > 0n ? {leftover_burn_micro_usd: n(result.policyBurn)} : {}),
       leftover_to_roster_micro_usd: n(result.leftover),
       leftover_recipients: result.leftoverRecipients,
       leftover_position_cap: Number(V2.rolloverCapPercent) / 100,

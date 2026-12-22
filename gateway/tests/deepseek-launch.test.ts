@@ -82,7 +82,7 @@ test('two Open primaries and one reserve, partial proof pays only proven units a
 });
 
 test('20 clean epochs accelerate only launch credits, even after a model switch, with no early release of other balances',()=>{
-  const run=(n:number,selected=true)=>allocateV2({pool:100000n,owner:'burn',scale:4,scores:new Map([['a',1],['b',1]]),
+  const run=(n:number,selected=true)=>allocateV2({epoch: 416198, pool:100000n,owner:'burn',scale:4,scores:new Map([['a',1],['b',1]]),
     inputs:[{hotkey:'c',cash:1000n,debit:0n}],pending:new Map([['a',700n],['b',500n]]),
     launch:{members:new Set(selected?['a']:[]),pending:new Map([['a',200n]]),vestEpochs:epochsFor(DS_LAUNCH.vestMs,ms)},
     streak:()=>n,vestEpochs:epochsFor(V2.vestMs,ms)});

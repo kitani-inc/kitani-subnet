@@ -8,7 +8,7 @@ import { loadQualificationEvidence } from './qualification-evidence';
 import type { SQL } from 'bun';
 import { isBlockedMiner } from './miner-bans';
 import {
-  splitRollover, V2, V2_POLICY, MODEL_SPECS, TIERS, beatingNow, cleanStreak, compareCandidates, epochsFor, rankKey, groupKey, planRosterV2, retainsLowDemandSeat, publicRosterV2,
+  rolloverBudget, ROLLOVER_BURN_FROM, splitRollover, V2, V2_POLICY, MODEL_SPECS, TIERS, beatingNow, cleanStreak, compareCandidates, epochsFor, rankKey, groupKey, planRosterV2, retainsLowDemandSeat, publicRosterV2,
   qualification, requestMinimum, advanceChallenges, sizeTargets, validateV2,
   type Demand, type Tier, type TierTarget, type V2Candidate, type V2Roster, unitsFor,
 } from './emissions-v2';
@@ -610,7 +610,9 @@ export class PaidRostersV2 {
     const scores = new Map(plan.members.map(m => [m.hotkey, Math.round(m.units * 1e6)]));
     if (!scores.has(hotkey) && units > 0 && this.candidates.some(c => c.hotkey === hotkey))
       scores.set(hotkey, Math.round(units * 1e6));
-    const shares = splitRollover(BigInt(Math.floor(unused * 1e6)), scores);
+    const epoch = Math.max(plan.epoch, Math.floor(this.now() / this.epochMs));
+    const {distributable} = rolloverBudget(epoch, BigInt(Math.floor(unused * 1e6)));
+    const shares = splitRollover(distributable, scores);
     const leftover = units > 0 ? Number(shares.get(hotkey) ?? 0n) / 1e6 : 0;
     const r = (x: number) => Math.round(x * 100) / 100;
     return {basis: 'shadow', capacity_usd_day: r(units * perUnit), traffic_usd_day: r(traffic), leftover_usd_day: r(leftover),
@@ -701,7 +703,7 @@ export class PaidRostersV2 {
       alpha_usd: null, miner_alpha_per_day: null, tao_usd: this.quote.tao_usd, miner_tao_per_day: this.quote.daily_miner_tao,
       miner_pool_usd_per_day: r(pool), miner_share: 0.41, capacity_share: 0.75, usage_share: 0.25, usage_cash_multiplier: 0.7, customer_cap: 0.25,
       capacity_units: units, usd_per_unit_day: units ? r(pool * 0.75 / units) : null, usage_revenue_usd_24h: this.revenue24h,
-      leftover: 'roster_capacity', leftover_position_cap: Number(V2.rolloverCapPercent) / 100, vesting_hours: V2.vestMs / 3_600_000};
+      leftover: 'roster_capacity', leftover_burn_from_epoch: ROLLOVER_BURN_FROM, leftover_burn_fraction: 0.5, leftover_position_cap: Number(V2.rolloverCapPercent) / 100, vesting_hours: V2.vestMs / 3_600_000};
   }
 
   /** Compact per-hotkey v2 preview for the main leaderboard. Full detail: ?view=capacity&hotkey=. */
@@ -725,7 +727,7 @@ export class PaidRostersV2 {
       full_share:0.05,vacant_share:0.10,customer_diversity:'observe_only'} : undefined, from_epoch: this.from, activation: new Date(this.from * this.epochMs).toISOString(),
       earliest_start: new Date(this.from * this.epochMs).toISOString(), publish_by: this.publishBy,
       notice_hours: 24, term_hours: 24, term_epochs: this.term, preview_frozen: this.frozen,
-      budget: {capacity_percent: 75, traffic_percent: 25, traffic_cash_multiplier: 0.7, customer_cap: 0.25, leftover: 'roster_capacity', leftover_position_cap: Number(V2.rolloverCapPercent) / 100},
+      budget: {capacity_percent: 75, traffic_percent: 25, traffic_cash_multiplier: 0.7, customer_cap: 0.25, leftover: 'roster_capacity', leftover_burn_from_epoch: ROLLOVER_BURN_FROM, leftover_burn_fraction: 0.5, leftover_position_cap: Number(V2.rolloverCapPercent) / 100},
       vesting_hours: V2.vestMs / 3_600_000, outage_uptime_below: V2.outageUptime, challenge_hours: V2.challengeMs / 3_600_000,
       growth: {trigger: 'peak_7d > 0.8 x roster capacity', headroom: V2.headroom, shrink_notice_days: V2.shrinkNoticeMs / DAY_MS},
       latency_bar: {p95_normalized_ttft_ms: this.o.barMs, customers: 'US', min_samples: V2.minTimedSamples},

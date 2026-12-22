@@ -1,7 +1,7 @@
 # SN132 v2 miner emissions: demand-sized paid capacity
 
 Policy `demand-roster-v2` takes effect at `KITANI_V2_FROM_EPOCH`.
-The December 14, 2026 rollover cap is an exception to the original three-month freeze.
+The December 14, 2026 rollover cap and December 22, 2026 leftover burn are exceptions to the original three-month freeze.
 The original cap applied per operator. The per-position cap applies to settlements that report `leftover_position_cap` in the signed summary.
 Already signed epochs stay unchanged. See [V2-ACTIVATION.md](V2-ACTIVATION.md) for activation steps.
 Before activation, the [v1 policy](#before-activation-v1) stays in force.
@@ -24,9 +24,9 @@ starts, and then split as follows:
 |---|---:|---|
 | Capacity | 75% | Paid-roster positions, sized to customer demand |
 | Traffic | 25% | Any admitted miner, for paid customer requests |
-| Leftover | Whatever capacity or traffic does not pay out | Eligible roster miners by capacity, capped at 10% of rollover per paid roster position |
+| Leftover | Whatever capacity or traffic does not pay out | Half burns from epoch 416198. Eligible positions share the rest by capacity, capped at 10% of rollover each |
 
-Unused funds roll over to eligible positions until each reaches the cap. Any remainder burns.
+The remaining funds roll over to eligible positions until each reaches the cap. Any remainder burns.
 Earned capacity, released credit and traffic payments are outside this cap. Nothing in this policy promises
 income, and you should not rent hardware on the assumption of an assignment.
 
@@ -460,7 +460,11 @@ usage_h        = due_h                                   if Σ due ≤ traffic_b
 ```
 allocated = Σ (credit paid now + released) + Σ usage + version cut
 leftover  = P − allocated
+policy burn = floor(leftover / 2) from earning epoch 416198, zero before
+rollover = leftover − policy burn
 ```
+
+The change starts December 22, 2026 at 21:36 UTC, including for rosters already in effect. Rounding uses whole microdollars.
 
 Leftover includes unfilled and under-demonstrated positions, pending credit, identity cuts and
 unused traffic budget. A recipient needs positive capacity score, a current miner version and a vested
@@ -468,15 +472,15 @@ streak. If no such member has vested, all positive-score members on the current 
 
 1. Each eligible paid roster member has one position for the cap. Multiple units credited
    to one hotkey share one cap. Distinct positions held by the same person each have their own cap.
-2. Split the leftover in proportion to each position's capacity score, rounding by largest
+2. Split the rollover in proportion to each position's capacity score, rounding by largest
    remainder with ties broken by hotkey. Each position can receive at most
-   `floor(leftover × 10 / 100)` microdollars, based on the original leftover amount.
+   `floor(rollover × 10 / 100)` microdollars, based on the amount after the policy burn.
 3. Fix each over-limit award at the cap. Redistribute the excess by score among the remaining
    positions and repeat until every award fits or all positions reach the cap.
 
-For example, if $100 remains, two eligible positions under one operator can receive up to $10 each.
-With eight eligible positions, each receives $10 and $20 burns. With at least ten eligible positions,
-the full amount can be distributed apart from rounding. A miner's total weight can still exceed 10%
+For example, if $100 remains, $50 burns and $50 rolls over. Two eligible positions under one operator can receive up to $5 each.
+With eight eligible positions, each receives $5 and another $10 burns. With at least ten eligible positions,
+the full $50 rollover can be distributed apart from rounding. A miner's total weight can still exceed 10%
 because payments for earned capacity, released credits and usage are separate.
 
 ## What burns
@@ -486,6 +490,7 @@ because payments for earned capacity, released credits and usage are separate.
 | Outdated-version cut | `amount × outdated_samples / (2 × all_samples)` of each capacity credit and each traffic award |
 | Refund recovery | `min(debt_h, base_h + usage_h)`, where debt is a reversal priced at the fraction originally credited plus carried debt |
 | Rounding | At most a few µ$ per epoch |
+| Policy burn | Half the leftover from epoch 416198 onward |
 | Unallocated rollover | The remainder after all eligible positions reach their limit, including the full amount if nobody qualifies |
 
 `burn_micro_usd` in the signed summary is the exact amount sent to UID 0.
@@ -511,14 +516,14 @@ cap. That gives `usage = 0.7 × 30` = **$21.00 per day**, inside the traffic bud
 
 **Leftover.** Suppose 40 of the 66 units are filled and demonstrated, and traffic pay totals $200 per day.
 Unused capacity is `26 × 28.07 = $729.77` and unused traffic is `617.50 − 200 = $417.50`. That makes $1,147.27
-per day of leftover. Assuming no position holds more than 4 units and all units qualify, this works out to **$28.68 per unit per day**.
+per day of leftover. Half rolls over. Assuming no position holds more than 4 units and all units qualify, this works out to **$14.34 per unit per day**.
 
-**Total.** The 5090 earns `28.07 + 21.00 + 28.68 =` **$77.75 per day**. A GLM member that proves 8 streams,
-whether one B300 or four 5090s, earns `4 × (28.07 + 28.68) = $227.00 per day` plus its traffic.
+**Total.** The 5090 earns `28.07 + 21.00 + 14.34 =` **$63.41 per day**. A GLM member that proves 8 streams,
+whether one B300 or four 5090s, earns `4 × (28.07 + 14.34) = $169.64 per day` plus its traffic.
 
-**Bigger cards.** An RTX PRO 6000 that proves 8 Qwen streams holds 2 units and earns `2 × (28.07 + 28.68) =
-$113.50` per day before traffic. A B300 proving 16 Qwen streams in the 10-unit open Qwen4 group holds 4 units,
-$227.00. One that advertises 64 slots but slows below 20 tokens/s per stream beyond 4 proves 4 and holds 1 unit,
+**Bigger cards.** An RTX PRO 6000 that proves 8 Qwen streams holds 2 units and earns `2 × (28.07 + 14.34) =
+$84.82` per day before traffic. A B300 proving 16 Qwen streams in the 10-unit open Qwen4 group holds 4 units,
+$169.64. One that advertises 64 slots but slows below 20 tokens/s per stream beyond 4 proves 4 and holds 1 unit,
 the same as a 5090.
 
 **A failed spot re-test.** If the PRO 6000's unannounced re-test on Thursday only passes 4 streams, its credit
@@ -530,8 +535,7 @@ an epoch's samples, 25% of that epoch's credit and traffic would burn instead.
 After 60 outage-free epochs it is vested. Its **$84.20** of pending credit is released in that epoch, within the
 capacity budget's room, and from then on it is paid every epoch. If it has an outage at hour 50, it forfeits
 the roughly $58 pending at that point. Its streak restarts, but nothing it was already paid is touched, and
-no other miner loses anything. Meanwhile its unpaid credit was leftover, paid to vested roster members in the
-epochs it was earned.
+no other miner loses anything. Meanwhile its unpaid credit entered the leftover calculation in each earning epoch.
 
 ## Verification counts per person
 
@@ -594,7 +598,7 @@ are `v2_from_epoch`, `paid_roster_policy`, `paid_roster_epoch` (the published pl
 earlier carried-forward term), `paid_positions`, `paid_units`, `load_tested_units` (the units actually credited after re-test caps) and
 `target_units`. The money fields are
 `capacity_credit_micro_usd`, `capacity_vested_micro_usd`, `capacity_released_micro_usd`,
-`capacity_pending_micro_usd`, `capacity_forfeited_micro_usd`, `leftover_to_roster_micro_usd`,
+`capacity_pending_micro_usd`, `capacity_forfeited_micro_usd`, `leftover_to_roster_micro_usd`, `leftover_burn_micro_usd` (policy burn when positive),
 `leftover_recipients`, `leftover_position_cap`, `leftover_unallocated_micro_usd`, `usage_micro_usd`, `version_withheld_micro_usd`, `identity_withheld_micro_usd`,
 `recovered_micro_usd`, `burn_micro_usd`, `vesting_epochs` and `customer_cap`. `capacity_micro_usd` includes
 vested, released and leftover pay. Signed epochs are never rewritten.
