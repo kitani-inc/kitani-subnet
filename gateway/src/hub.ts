@@ -6,7 +6,7 @@ import { isBlockedMiner } from './miner-bans';
 import { PassivePair, type StreamTap } from './passive-pair';
 import { CAPACITY_PILOT_VERSION, supportsCapacityPilot, type GpuWorkPilot } from './gpu-work-pilot';
 import type { CapacitySlot } from './pair-checks';
-import { dispatchRule, RouteHealth, deadlineReason, generatedDelta, decodeRate, median } from './route-health';
+import { type RetryEvidence, dispatchRule, RouteHealth, deadlineReason, generatedDelta, decodeRate, median } from './route-health';
 import type { OpenDevicePilot } from './open-device-pilot';
 import { RECOMMENDED_MINER_VERSION, Challenges, verifyHello, type Hello, type Tier } from './identity';
 import { confirmedAttestationFailure, type Attestor, type AttestationFrame, type Verdict } from './attestation';
@@ -73,7 +73,7 @@ export const OPEN: ReadonlySet<Tier> = new Set(['open']);
 export const ALL: ReadonlySet<Tier> = new Set(['private', 'open']);
 export type FreeEligibility = (hotkey: string, model: string) => boolean | undefined;
 type DispatchPriority = { free: FreeEligibility } | "paid";
-interface DispatchTiming { recovery?: RecoveryTicket; promptTokens: number; first: () => void; draining: () => boolean; firstTokens?: (chunk: unknown) => number; delivered?: () => number; passiveTokens?: () => number | null }
+interface DispatchTiming { evidence?: RetryEvidence; recovery?: RecoveryTicket; promptTokens: number; first: () => void; draining: () => boolean; firstTokens?: (chunk: unknown) => number; delivered?: () => number; passiveTokens?: () => number | null }
 interface Stream {
   rejection?: Detail;
   paidSession?: Session;
@@ -999,11 +999,11 @@ export class Hub {
     const paid = priority === 'paid' && !!timing && !capacityProbe && !spotReplay;
     // Untimed, unprioritized streams are internal checks. Never use the request body to classify work.
     const unpaid = !!free || !!capacityProbe || spotReplay || (!timing && !priority);
-    if (!unpaid) this.o.gpuWorkPilot?.interrupt(s.socket, paid);
+    if (!unpaid && !paid) this.o.gpuWorkPilot?.interrupt(s.socket);
     const id = `srv_${++this.seq}_${Math.random().toString(36).slice(2, 10)}`;
     // A chunk carries at least one token; allow some extra (role, finish, empty keep-alive chunks).
     const maxChunks = Number(body.max_tokens ?? 4096) * 2 + 64;
-    const st: Stream = { paidSession: paid ? s : undefined, hotkey: s.hello!.hotkey, chunks: [], done: false, queued: 0, bytes: 0, count: 0, maxChunks, sizes: [] };
+    const st: Stream = { hotkey: s.hello!.hotkey, chunks: [], done: false, queued: 0, bytes: 0, count: 0, maxChunks, sizes: [] };
     const due = performance.now() + STREAM_DEADLINE_MS;
     const deadline = setTimeout(() => { if (!st.done) { st.done = true; st.error = deadlineReason('stream_deadline', due, performance.now()); cancel(); st.wake?.(); } }, STREAM_DEADLINE_MS);
     this.streams.set(id, st); slot.active++; slot.starts = (slot.starts ?? 0) + 1;
@@ -1049,13 +1049,14 @@ export class Hub {
         settle(dispatchTime);
         settle=undefined;
       }
-      if (unpaid) {
+      if (paid || unpaid) {
         // Require immediate delivery to the socket. Holds, queued writes and miner claims are insufficient.
         const confirmed = typeof sentBytes === 'number' && Number.isFinite(sentBytes) && sentBytes > 0 &&
           !st.done && !signal?.aborted && s.state === 'serving' && !s.draining && slot.verified && this.byHotkey.get(st.hotkey) === s;
         // Never extend this window on miner chunks. A stalled stream cannot shelter future samples.
-        if (confirmed) st.unpaid = {session: s, until: this.now() + Math.min(timeout, 15_000)};
-        this.o.gpuWorkPilot?.interrupt(s.socket, false, confirmed);
+        if (confirmed && paid) st.paidSession = s;
+        if (confirmed && unpaid) st.unpaid = {session: s, until: this.now() + Math.min(timeout, 15_000)};
+        this.o.gpuWorkPilot?.interrupt(s.socket, paid && confirmed, unpaid && confirmed);
       }
       onSend?.(sentAt);
       dispatched = true;
@@ -1091,7 +1092,14 @@ export class Hub {
         if (clientRejection(st.error) && !firstAt && !finished) { /* judged by the caller */ } else {
         const tps = finished && firstAt && lastAt > firstAt && timing.delivered ? decodeRate(timing.delivered() - firstTokens, lastAt-firstAt) : undefined;
         const normalized = (firstAt-sent) / (1 + Math.max(0,timing.promptTokens-1000)/4000);
-        this.routeHealth.record(st.hotkey + '|' + body.model, timeout, !!error, tps, normalized, st.error);
+        const beforeStream = st.count===0 && !firstAt && st.error?.startsWith('miner_error:');
+        if (beforeStream) {
+          const name=st.error!.slice('miner_error:'.length);
+          const cause=/^(UnicodeEncodeError|ValueError|OverflowError|RecursionError|ReadTimeout|ConnectTimeout|RemoteProtocolError|ConnectError|ReadError|WriteError|upstream_[45]\d\d)$/.test(name) ? name : 'other';
+          console.info(JSON.stringify({event:'dispatch_failure',hotkey:st.hotkey,model:body.model,cause,at:Date.now()}));
+        }
+        this.routeHealth.record(st.hotkey + '|' + body.model, timeout, !!error, tps, normalized, st.error, undefined,
+          beforeStream && timing.evidence ? undo=>timing.evidence!.add(st.hotkey,s.owner,s.ip,st.error!,undo) : undefined);
         }
       }
       signal?.removeEventListener('abort', abort);

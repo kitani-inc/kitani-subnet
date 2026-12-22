@@ -136,3 +136,29 @@ test('unpaid preemptions cannot excuse expired, skewed or undelivered challenges
     expect(saved[0].unpaidBusyHotkeys).toBeUndefined();
   }
 });
+
+test('paid cancellation protects a live opening but never stale, expired or uncommitted work',()=>{
+  for (const [delay,commit,excuse] of [[300, true,true],[1600,true,false],[20001,true,false],[300,false,false]] as const){
+    const {saved,sampler,miner,advance}=rig();
+    const p=miner('p');
+    sampler.start([p]);advance(GPU_WORK_MS);
+    if(commit) sampler.receive(p.socket,{type:'gpu_work_commit',nonce:p.frames[0].nonce,roots:['00'.repeat(32)]});
+    advance(delay);
+    sampler.interrupt(p.socket,true);
+    expect(saved[0].busyHotkeys??[]).toEqual(excuse?['p']:[]);
+    expect(saved[0].rates).toEqual({});
+  }
+});
+
+test('customer dispatch cannot cancel or excuse a pending local verification',()=>{
+  const {saved,sampler,miner}=rig();
+  const p=miner('p');
+  sampler.start([p]);
+  const round=sampler['verifier']['active'].get(p.socket)!;
+  round.checking=new AbortController();
+  sampler.interrupt(p.socket,true);
+  expect(round.checking.signal.aborted).toBe(false);
+  expect(saved).toHaveLength(0);
+  sampler['verifier'].cancel(p.socket);
+  expect(saved[0].busyHotkeys??[]).toEqual([]);
+});

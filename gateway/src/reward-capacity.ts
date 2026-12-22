@@ -32,6 +32,7 @@ export class RewardCapacity {
     sending: boolean;
   };
   private verifier = new GpuWorkVerifier<Socket>({
+    now: () => this.now(),
     maxPeers: 256,
     verificationMs: 300_000,
     onResult: (socket, result) => this.complete(socket, result),
@@ -94,6 +95,8 @@ export class RewardCapacity {
     const round = this.active;
     const key = round?.pending.get(socket);
     const elapsed = round && this.now() - round.started;
+    const phase = this.verifier.preemption(socket);
+    if (paidDispatch && phase === 'checking') return;
     // cancel() invokes complete() synchronously. Defer publication of the
     // last result until we know which challenge actually got cancelled.
     const sending = round?.sending;
@@ -101,9 +104,9 @@ export class RewardCapacity {
     try {
       const nonce = this.verifier.cancel(socket);
       if (!nonce) return;
-      if (round && key && elapsed !== undefined && elapsed >= 0 && elapsed < GPU_WORK_MS) {
-        if (paidDispatch) round.busyHotkeys.push(key);
-        else if (unpaidDispatch && round.unanswered.get(socket) === nonce)
+      if (round && key && elapsed !== undefined && elapsed >= 0) {
+        if (paidDispatch && (phase === 'working' || phase === 'opening')) round.busyHotkeys.push(key);
+        else if (unpaidDispatch && elapsed < GPU_WORK_MS && round.unanswered.get(socket) === nonce)
           round.unpaidBusyHotkeys.push(key);
       }
       try {

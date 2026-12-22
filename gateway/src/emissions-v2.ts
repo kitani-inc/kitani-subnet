@@ -304,7 +304,10 @@ export function beatingNow(previous: V2Roster | undefined, candidates: readonly 
     const incumbents = candidates.filter(c => c.model === t.model && was.has(c.hotkey) && eligibleFor(c,t.tier) && !qualification(c,barMs,retainsLowDemandSeat(c,t,previous))).sort((a, b) => compareCandidates(a, b, t.slots));
     const vacant = introductory(t) ? incumbents.length < t.primary + t.reserve : incumbents.reduce((n, c) => n + Math.min(unitsOf(c), memberCap(t)), 0) < (t.primary + t.reserve) * t.gpuUnits;
     const weakest = incumbents[incumbents.length - 1];
-    const assigned = new Set(previous.members.map(m => m.hotkey));
+    // Open is a fallback for verified operators. A same-model upgrade still
+    // needs a full challenge. ZDR is allocated first and consumes the hotkey.
+    const assigned = new Set(previous.members.filter(m =>
+      !(t.tier === 'zdr' && m.tier === 'open' && m.model === t.model)).map(m => m.hotkey));
     for (const c of valid) if (c.model === t.model && eligibleFor(c, t.tier) && !assigned.has(c.hotkey)) {
       const key = groupKey(t.model, t.tier) + '|' + c.hotkey;
       if (vacant) vacancy?.add(key);

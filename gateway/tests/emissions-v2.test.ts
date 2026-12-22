@@ -428,3 +428,25 @@ test('recurring vacancies pause eligible challengers without free time, stale cl
   tick(38,true);
   expect(tick(41,true).clocks.size).toBe(0);
 });
+
+test('Open incumbency preserves a same-model ZDR challenge without granting a second position',()=>{
+  const t=only(QWEN,'zdr',1,0).map(x=>x.model===QWEN && x.tier==='open'?{...x,primary:1}:x);
+  const holder=cand({zdr:true,uptime7d:.95});
+  const applicant=cand({zdr:true,uptime7d:.99});
+  const first=planRosterV2(epoch,t,[holder]);
+  const key=groupKey(QWEN,'zdr')+'|'+applicant.hotkey;
+  const start=1_000_000;
+  const clocks=updateChallenges(new Map(),beatingNow(first,[holder,applicant]),start);
+  const next=planRosterV2(epoch+20,t,[holder,applicant],{previous:first});
+  expect(next.members.find(m=>m.hotkey===applicant.hotkey)?.tier).toBe('open');
+  const continuing=beatingNow(next,[holder,applicant]);
+  expect(continuing).toEqual(new Set([key]));
+  const end=start+24*3600000;
+  const after=updateChallenges(clocks,continuing,end-180000);
+  expect(readyChallenges(after,end-1).size).toBe(0);
+  const upgraded=planRosterV2(epoch+40,t,[holder,applicant],{previous:next,ready:readyChallenges(after,end)});
+  expect(upgraded.members.filter(m=>m.hotkey===applicant.hotkey).map(m=>m.tier)).toEqual(['zdr']);
+  expect(new Set(upgraded.members.map(m=>m.hotkey)).size).toBe(upgraded.members.length);
+  for(const patch of [{zdr:false},{uptime7d:.9},{unhealthy:true},{requests:0}])
+    expect(beatingNow(next,[holder,{...applicant,...patch}]).has(key)).toBe(false);
+});

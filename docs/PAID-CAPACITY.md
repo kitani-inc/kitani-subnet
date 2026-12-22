@@ -251,7 +251,11 @@ A candidate must pass all of these checks. None of them is a ranking.
      in `dispatch_qualification[model].upstream_400`. Connector labels are diagnostic only.
      Missing or unrecognized labels appear as `unknown`. No prompts, values or upstream
      error text appear in this breakdown. Null and empty-list stop options are omitted.
-     Invalid Unicode or empty stop strings fail before dispatch.
+     Invalid Unicode, non-finite numbers and empty stop strings fail before dispatch.
+     If all three attempts for one request report the same recognized serialization
+     error before any chunks, the gateway excludes those attempts from qualification
+     only when all three hotkeys, registered owners and IPs are distinct. Short-term
+     routing health still records the errors. Unknown and transport errors still count.
 6. **Latency bar.** The p95 of normalized TTFT must be at or below `KITANI_V2_P95_TTFT_MS` (default
    6,000 ms). Normalized TTFT is `(time from dispatch to first token) / (1 + max(0, prompt tokens − 1000) /
    4000)`. The bar uses **US customers'** requests (the country api2 forwards in `x-kitani-customer-country`)
@@ -341,6 +345,10 @@ Valid candidates for a model and tier are ordered by:
 3. verified GPU-work rate: the share of the last 7 days' joint GPU-work rounds in which the hotkey produced
    a verified rate, compared in 1% steps. The gateway excludes misses for GPU-work capable miners
    busy with paid customer traffic at sampling or interrupted by that traffic during a pending challenge.
+   A paid dispatch must reach the miner socket. After the work window, an opening
+   must still be within its deadline and have started or made validated progress
+   within 1.5 seconds. Once the gateway has the complete proof, it finishes checking
+   even if a customer request arrives. Excused rounds earn no verified work.
    Confirmed unpaid dispatches (free traffic, replays and probes) can excuse up to 2% of the remaining
    rounds, rounded down. Only active work within 15 seconds of dispatch or a direct interruption counts.
    A miner's own busy report alone earns no exemption. Unmarked historical rounds still count. The denominator is at least 25% of
@@ -370,6 +378,9 @@ Selection is not first-come-first-served, and there is no race at publication ti
   less than three consecutive hours. Paused time earns no progress. At three hours the clock resets.
   A paused clock cannot displace anyone. Vacancies are still filled in rank order.
   Each ready challenger replaces at most one incumbent per term.
+- An Open holder can start or continue a ZDR challenge for the same model if
+  fully ZDR-eligible. The usual 24-hour lead is required to replace a valid holder.
+  Winning the ZDR position releases the Open position in that same plan.
 - Challenge clocks are stored in `subnet_roster_challenges`, so they survive gateway restarts. They are
   public in the capacity view.
 

@@ -53,6 +53,7 @@ export interface MinerBehaviour {
   emptyOnTraffic?: boolean;          // end customer streams with no chunk at all
   contextLimit?: number;
   rejectionFields?: {reason:unknown;parameter:unknown};
+  connectorError?: string;
   rejectOnTraffic?: number | string;          // answer customer traffic with this model-server HTTP status (vLLM 400/413/422)
   junkOnTraffic?: boolean;           // malformed tool calls, junk logprob entries and a second choice on customer traffic
   scriptOnTraffic?: (body: any) => object[];   // send exactly these chunk payloads on customer traffic, then done           // return garbage logprobs for greedy logprob requests that are not fingerprint probes
@@ -100,6 +101,7 @@ export async function connectMiner(url: string, models: string[], b: MinerBehavi
         ws.send(JSON.stringify({ type: 'done', id: f.id }));
         return;
       }
+      if (b.connectorError && !known) { ws.send(JSON.stringify({ type: 'error', id:f.id, message:b.connectorError })); return; }
       if (b.rejectOnTraffic && !known) { ws.send(JSON.stringify({ type: 'error', id: f.id, message: `upstream_${b.rejectOnTraffic}`, ...b.rejectionFields })); return; }
       if (b.emptyOnTraffic && !known) { ws.send(JSON.stringify({ type: 'done', id: f.id })); return; }
       if (b.junkOnTraffic && !known) {

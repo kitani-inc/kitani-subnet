@@ -1427,3 +1427,34 @@ test('400 diagnostics are projected before logging and cannot change the corrobo
     expect(JSON.stringify(rows)).not.toContain('PRIVATE');
   } finally {deps.audit400=undefined;}
 });
+
+test('reject invalid Unicode across the payload before dispatch, preserving valid Unicode',async()=>{
+  const {m}=await join_(honest);
+  const before=m.events.length;
+  for(const bad of [{messages:[{role:'user',content:'\ud800'}]},{tools:[{type:'function',function:{name:'ok',parameters:{'\udfff':1}}}]}])
+    expect((await chat({...msg,...bad})).status).toBe(400);
+  expect(m.events.length).toBe(before);
+  expect((await chat({...msg,messages:[{role:'user',content:'hi 😀'}]})).status).toBe(200);
+});
+
+for(const mode of ['independent','owner','host','unknown','mixed','served']) test('shared connector refusals: '+mode,async()=>{
+  const miners=[];
+  for(let i=0;i<3;i++){
+    const connectorError=mode==='unknown'?'other':i===2 && mode==='mixed'?'ConnectError':i===2 && mode==='served'?undefined:'UnicodeEncodeError';
+    const {m}=await join_({...honest,connectorError});
+    const s=hub['byHotkey'].get(m.hotkey)!;
+    s.owner=mode==='owner'?'same':m.hotkey;
+    s.ip=mode==='host'?'same':'192.0.2.'+(i+1);
+    miners.push(m.hotkey);
+  }
+  const pick=spyOn(hub,'pick');
+  for(const h of miners) pick.mockImplementationOnce(()=>h);
+  try {
+    expect((await chat(msg)).status).toBe(mode==='served'?200:429);
+    for(const [i,h] of miners.entries()){
+      const failed=i===2 && mode==='served'?0:1;
+      expect(hub.qualificationQuality(h,MODEL)?.failed).toBe(mode==='independent'?0:failed);
+      expect(hub.supportState(h)?.models[0].recent_dispatch.errors).toBe(failed);
+    }
+  }finally{pick.mockRestore();}
+});

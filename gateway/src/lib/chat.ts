@@ -47,6 +47,20 @@ export function validateChat(v: unknown): ChatRequest {
     throw new ApiError(422, 'Invalid tool definitions.');
   validateSampling(v);
   validateGeneration(v);
+  // JSON permits lone surrogates, and large exponents can parse as Infinity.
+  // Reject before the Python connector tries to encode a strict UTF-8 payload.
+  const stack: unknown[] = [v];
+  const invalid = /[\uD800-\uDFFF]/u;
+  while (stack.length) {
+    const item = stack.pop();
+    if (typeof item === 'string' && invalid.test(item) || typeof item === 'number' && !Number.isFinite(item))
+      throw new ApiError(400,'Request contains invalid Unicode or a non-finite number.');
+    if (Array.isArray(item)) { for (const x of item) stack.push(x); }
+    else if (isObject(item)) for (const k of Object.keys(item)) {
+      if (invalid.test(k)) throw new ApiError(400,'Invalid Unicode in request key.');
+      stack.push(item[k]);
+    }
+  }
   return v as ChatRequest;
 }
 

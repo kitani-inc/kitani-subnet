@@ -1,6 +1,6 @@
 import { rejectionDetail, type Rejection, type Outcome } from './rejection-audit';
 import type { RecoveryTicket } from './qualification-controller';
-import { dispatchReason } from './route-health';
+import { dispatchReason, RetryEvidence } from './route-health';
 import type { PaidRosters } from './paid-roster';
 import type { PaidRostersV2 } from './roster-v2';
 import { MINIMUM_REWARD_VERSION, OUTDATED_FACTOR } from './version-weights';
@@ -283,6 +283,7 @@ export async function chat(deps: AppDeps, request: Request, zdr=false, free=fals
   // each other. Transport errors and 5xx are accounted independently in Hub.
   const rejected = new Map<string,string>();
   let contextRejections = 0;
+  const evidence = new RetryEvidence();
   const outcomes:string[] = [];
   const diagnostics:Rejection[]=[];
   const report = (result:Outcome) => {
@@ -301,7 +302,7 @@ export async function chat(deps: AppDeps, request: Request, zdr=false, free=fals
     try {
       dispatchedAt = performance.now(); firstTokenMs = undefined;
       provisional = allowLaunch && deps.hub.isLaunch(hotkey);
-      iterator = deps.hub.serve(hotkey, upstream, deadline === undefined ? abort.signal : AbortSignal.any([abort.signal, firstToken.signal]), {...sampleDecode, recovery, passiveTokens, promptTokens:inputTokens,
+      iterator = deps.hub.serve(hotkey, upstream, deadline === undefined ? abort.signal : AbortSignal.any([abort.signal, firstToken.signal]), {...sampleDecode, evidence, recovery, passiveTokens, promptTokens:inputTokens,
         draining:()=>!!deps.draining, first:()=>{
           // Same normalization as routing: prompt-adjusted time to first token from dispatch to this miner.
           firstTokenMs = (performance.now()-dispatchedAt) / (1 + Math.max(0, inputTokens-1000)/4000);
@@ -369,6 +370,8 @@ export async function chat(deps: AppDeps, request: Request, zdr=false, free=fals
     deps.hub.dispatchFault(key, body.model, status, diagnostics.find(row=>row.hotkey===key));
     deps.metrics?.inc('kitani_subnet_miner_failures_total', {tier:deps.hub.tierOf(key) ?? 'gone'});
   }
+  if (!served && tried.size===3 && outcomes.length===3 && outcomes.every(reason=>reason==='miner_error') && evidence.reconcile())
+    console.info(JSON.stringify({event:'shared_input_failure',model:body.model,attempts:3}));
   report(served ? 'served' : 'exhausted');
   if (!served || !hotkey) {
     if (contextRejections && contextRejections === tried.size) throw new ApiError(400, 'Prompt exceeds max context for this model.', 'context_length_exceeded');

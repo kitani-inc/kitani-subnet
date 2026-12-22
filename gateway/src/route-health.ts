@@ -6,6 +6,25 @@ export function dispatchRule(attempts:number) {
 }
 
 /** Recent settled dispatch attempts by miner/model. Only timing and bounded outcome categories are retained. */
+export class RetryEvidence {
+  private rows: {hotkey:string; owner:string; ip:string; cause:string; undo:()=>void}[] = [];
+  add(hotkey:string, owner:string|undefined, ip:string, message:string, undo:()=>void) {
+    if (!owner || !ip || !/^miner_error:(UnicodeEncodeError|ValueError|OverflowError|RecursionError)$/.test(message)) return;
+    this.rows.push({hotkey,owner,ip,cause:message,undo});
+  }
+  // One instance per customer request. No output, all retries exhausted,
+  // same bounded input exception, three distinct registered owners and hosts.
+  reconcile() {
+    const rows=this.rows;
+    this.rows=[];
+    if (rows.length!==3 || new Set(rows.map(r=>r.cause)).size!==1 ||
+        new Set(rows.map(r=>r.hotkey)).size!==3 || new Set(rows.map(r=>r.owner)).size!==3 ||
+        new Set(rows.map(r=>r.ip)).size!==3) return false;
+    for (const row of rows) row.undo();
+    return true;
+  }
+}
+
 export class RouteHealth {
   private hours = new Map<string,{hour:number;attempts:number;failed:number;timed:number;totalMs:number;reasons:Record<string,number>;rejections:Record<string,number>}[]>();
   failureReasons(key:string) {
@@ -37,7 +56,7 @@ export class RouteHealth {
   private pairs = new Map<string, {at: number; timeout: boolean; error: boolean; tps?: number; serviceMs?: number}[]>();
   constructor(private now = Date.now) {}
 
-  record(key: string, timeout: boolean, error = false, tps?: number, ttft?: number, reason?: string, detail?: Detail) {
+  record(key: string, timeout: boolean, error = false, tps?: number, ttft?: number, reason?: string, detail?: Detail, review?: (undo:()=>void)=>void) {
     const now = this.now();
     const hour=Math.floor(now/3_600_000), hours=this.hours.get(key)??[];
     let bucket=hours[hours.length-1];
@@ -55,6 +74,17 @@ export class RouteHealth {
         bucket.rejections[category]=(bucket.rejections[category]??0)+1;
       }
       bucket.reasons[label]=(bucket.reasons[label]??0)+1;
+      // Keep immediate routing health intact even on a corroborated refusal.
+      if (review && label==='miner_error') {
+        const b=bucket;
+        let counted=true;
+        review(()=>{
+          if (!counted) return;
+          counted=false;
+          b.attempts--; b.failed--;
+          if (--b.reasons[label]===0) delete b.reasons[label];
+        });
+      }
     }
     if(!error&&!timeout&&tps&&tps>0&&ttft!==undefined&&Number.isFinite(ttft)){
       bucket.timed++;bucket.totalMs+=ttft+32000/tps;

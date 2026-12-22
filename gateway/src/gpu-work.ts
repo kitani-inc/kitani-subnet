@@ -22,7 +22,7 @@ export interface GpuWorkResult {
   /** Gateway clock from challenge to commitment, with a floor of one full work window. */
   elapsedMs: number;
 }
-interface Openings { roots: string[]; rows: number[][]; checks: CellCheck[]; elapsedMs: number }
+interface Openings { progressAt: number; roots: string[]; rows: number[][]; checks: CellCheck[]; elapsedMs: number }
 interface Round {
   nonce: string; start: number; deadline: number; timer: ReturnType<typeof setTimeout>;
   send: (frame: GpuWorkOutbound) => void; openings?: Openings; checking?: AbortController;
@@ -89,6 +89,18 @@ export class GpuWorkVerifier<Peer extends object = object> {
     return nonce;
   }
 
+  // Local checks need no miner resources. Only a timely commitment with
+  // recent opening progress can extend paid preemption beyond active work.
+  preemption(peer: Peer) {
+    const r = this.active.get(peer);
+    if (!r) return;
+    if (r.checking) return 'checking';
+    const now = this.now();
+    if (now < r.start || now >= r.deadline) return;
+    if (!r.openings) return now-r.start < GPU_WORK_MS ? 'working' : undefined;
+    if (now >= r.openings.progressAt && now-r.openings.progressAt < 1500) return 'opening';
+  }
+
   cancel(peer: Peer): string | undefined {
     const nonce = this.active.get(peer)?.nonce;
     this.finish(peer, 'unavailable');
@@ -133,7 +145,7 @@ export class GpuWorkVerifier<Peer extends object = object> {
       }
       if (!f.roots.length) { this.finish(peer, 'unavailable'); return true; }
       const rows = this.chooseRows(f.roots.length);
-      round.openings = { roots: [...f.roots], rows, checks: [], elapsedMs: Math.max(GPU_WORK_MS, now - round.start) };
+      round.openings = { progressAt: now, roots: [...f.roots], rows, checks: [], elapsedMs: Math.max(GPU_WORK_MS, now - round.start) };
       round.deadline = now + OPEN_MS;
       clearTimeout(round.timer);
       round.timer = setTimeout(() => this.finish(peer, 'timeout'), OPEN_MS);
@@ -148,6 +160,7 @@ export class GpuWorkVerifier<Peer extends object = object> {
     const check = f.product === product && f.row === row ? openRow(product, row, open.roots[product], f.data, f.path) : null;
     if (!check) { this.finish(peer, 'invalid'); return true; }
     open.checks.push(check);
+    open.progressAt = now;
     if (open.checks.length === open.roots.length * ROWS) {
       // All transmitted openings arrived on time. Local CPU delay cannot make a miner late.
       clearTimeout(round.timer);

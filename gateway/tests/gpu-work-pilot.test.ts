@@ -83,14 +83,14 @@ test('large networks get a bounded concurrent sample with explicit coverage', ()
   expect(reports.at(-1)).toMatchObject({eligible:42, capable:41, idle_capable:40, tested:32, status:'inconclusive'});
 });
 
-test('a real customer dispatch interrupts the trial before issuing work to the miner', async () => {
+test('a confirmed customer dispatch interrupts the trial immediately after a successful write', async () => {
   const {hub,reports,session} = rig();
   const {socket,frames} = session('a');
   hub.sampleGpuWork();
   const stream = hub.serve('a',{model:'m'},undefined,{promptTokens:1,first() {},draining:()=>false},'paid');
   const first = stream.next();
-  expect(frames.slice(-2).map(f=>f.type)).toEqual(['gpu_work_cancel','serve']);
-  await hub.message(socket, JSON.stringify({type:'done',id:frames.at(-1)!.id}));
+  expect(frames.slice(-2).map(f=>f.type)).toEqual(['serve','gpu_work_cancel']);
+  await hub.message(socket, JSON.stringify({type:'done',id:frames.at(-2)!.id}));
   expect((await first).done).toBe(true);
   expect(reports.at(-1)?.reason).toBe('serving_or_session_changed');
 });
@@ -380,6 +380,25 @@ test('spot replay interrupts as unpaid only after a positive send',async()=>{
     socket.send=data=>{frames.push(JSON.parse(data));return result;};
     const pending=hub.collectIdlePeer('peer','origin','open',{model:'m'},10);
     pilot.start=cs=>{expect(cs.some(c=>c.unpaidBusy)).toBe(result>0);};
+    hub.sampleGpuWork();
+    if(result===0) await expect(pending).rejects.toThrow('gateway_send');
+    else {
+      await hub.message(socket,JSON.stringify({type:'done',id:frames.at(-1)!.id}));
+      await pending;
+    }
+    expect(calls).toEqual(result===0?[]:[result>0]);
+  }
+});
+
+test('failed or backpressured paid writes cannot excuse a round',async()=>{
+  for(const result of [0,-1,1]){
+    const {hub,pilot,session}=rig();
+    const {socket,frames}=session('peer');
+    const calls:boolean[]=[];
+    pilot.interrupt=(_,paid)=>{calls.push(!!paid);};
+    socket.send=data=>{frames.push(JSON.parse(data));return result;};
+    const pending=hub.serve('peer',{model:'m'},undefined,{promptTokens:1,first(){},draining:()=>false},'paid').next();
+    pilot.start=cs=>{expect(cs.some(c=>c.paidBusy)).toBe(result>0);};
     hub.sampleGpuWork();
     if(result===0) await expect(pending).rejects.toThrow('gateway_send');
     else {
