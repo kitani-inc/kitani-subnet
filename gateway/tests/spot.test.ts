@@ -407,3 +407,36 @@ test('no stop sequences are omitted without changing real stops',()=>{
   for(const stop of [null,[]]) expect(minerRequest({stop},512)).not.toHaveProperty('stop');
   for(const stop of ['\n',[' ', '🛑']]) expect(minerRequest({stop},512)).toMatchObject({stop});
 });
+
+test('Qwen3.8 independent review records conflicting evidence without changing enforcement', async () => {
+  const model='qwen/qwen3.8-27b-uncensored';
+  for (const mode of ['peer','reference','down','none','private','duplicate','ineligible','other']) {
+    const hub=fakeHub({V1:'real',V2:'real',V3:'other'},['V1','V2','V3']);
+    hub.sessionOwner=hub.ownerOf=(h:string)=>mode==='duplicate' && h==='V3'?'V1':h;
+    hub.auditPeer=(h:string)=>mode==='none' && h==='V3'?'V2':h;
+    const s=fakeStore(h=>mode!=='ineligible'||h!=='V3');
+    let trace:any, caught=0, sent:any;
+    const checker=new SpotChecker({hub,store:s.store,rate:1,knownAnswerRate:0,random:()=>.999,
+      fingerprints:new Map(), audit:t=>trace=t,onCaught:()=>caught++,
+      reviewReference:['reference','down','private','other'].includes(mode)?async body=>{
+        sent=body;
+        if(mode==='down') throw Error('offline');
+        return asChunks(gen('other'));
+      }:undefined});
+    const id=mode==='other'?'m':model;
+    expect(await checker.check(id,{...req,model:id,user:'secret'},'M',mode==='private'?'private':'open',gen('other'))).toBe('miner_caught');
+    expect(caught).toBe(1);
+    expect(s.credits).toEqual(['V1','V2']);
+    expect(s.records).toEqual([['M','spot',false,'verifiers_confirmed_mismatch']]);
+    if(mode==='reference'||mode==='down') {
+      expect(sent.temperature).toBe(0);
+      expect(sent.user).toBeUndefined();
+    } else expect(sent).toBeUndefined();
+    expect(hub.calls.includes('V3')).toBe(mode==='peer'||mode==='down');
+    const review=trace.checks.find((x:any)=>['third_peer','independent_reference'].includes(x.source)&&x.score);
+    if(['peer','reference','down'].includes(mode)) {
+      expect(review.score.verdict).toBe('pass');
+      expect(trace.checks.filter((c:any)=>c.source==='review_vs_peer'&&c.score?.verdict==='fail')).toHaveLength(2);
+    } else expect(review).toBeUndefined();
+  }
+});

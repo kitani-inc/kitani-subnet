@@ -8,7 +8,7 @@ export type SpotScore = {
 };
 export type SpotTrace = {
   model: string; miner: string; sampled: boolean; thresholds: Thresholds;
-  checks: {source: 'peer'|'retry'|'mutual'|'reference'|'known'; verifier?: string; score: SpotScore|null}[];
+  checks: {source: 'peer'|'retry'|'mutual'|'reference'|'known'|'third_peer'|'independent_reference'|'review_vs_peer'; verifier?: string; score: SpotScore|null}[];
 };
 export type SpotResult = Outcome|'error';
 const retention = 14 * 86_400_000;

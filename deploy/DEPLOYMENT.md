@@ -291,3 +291,15 @@ of decimal strings (one successful liveness check ID per reviewed miner) and a
 `reason`. Only use after verifying deployment times and clean readmissions.
 The file applies to one epoch and has no effect once that epoch leaves the vesting
 window. Retain it through the full 72-hour lookback and archive before replacing.
+
+### Qwen3.8 spot review
+
+For an independent Open-tier review, run the pinned Qwen3.8 config on a
+Kitani-controlled GPU outside the serving pool with request logging disabled.
+Verify the model revision, tokenizer and calibration before enabling it.
+Set gateway environment variable KITANI_QWEN38_REVIEW_URL to its full HTTPS
+chat completions endpoint and KITANI_QWEN38_REVIEW_KEY_FILE to a mounted
+read-only bearer secret. Never point it at customer routing or a miner endpoint.
+Without these settings only the third-peer review is available. The review
+cannot vote. Inspect spot_audit for independent_reference or third_peer
+and review_vs_peer scores and check qwen38_review_conflict events.

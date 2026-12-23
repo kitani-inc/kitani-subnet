@@ -70,6 +70,13 @@ compared position, up to the first divergence.
   Qwen4 35B A3B disagreements remain unconfirmed. For other models, including Qwen3.8,
   two independent verifiers can confirm a mismatch when both fail the miner after retries
   and agree with each other. Ambiguous sampled-tail cases remain inconclusive.
+- For Open Qwen3.8 penalties confirmed by two peers without a deciding reference,
+  the gateway requests a separate review. An operator-configured reference can
+  replay the request. Otherwise an eligible idle third peer with a different
+  coldkey and IP from the miner and both verifiers can review it. The gateway
+  compares the replay with all three outputs and flags conflicts for investigation.
+  The reviewer receives no credit and cannot change the outcome. No prompt or
+  generated tokens enter the audit log. A missing review leaves enforcement unchanged.
 - Verifiers are graded with known-answer tasks sent exactly like spot checks.
   A spread mismatch triggers one fresh probe with a distinct prompt on the same verifier.
   Only two complete spread mismatches in that pair record a confirmed failure.

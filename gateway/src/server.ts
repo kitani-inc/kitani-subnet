@@ -40,7 +40,7 @@ import { loadFingerprints, positionsFromChunks } from './verify';
 import { References, referenceRetake } from './references';
 import { loadTokenizers } from './tokenizer';
 import { serve } from './app';
-import { SpotChecker } from './spot';
+import { QWEN38, SpotChecker } from './spot';
 import { RateLimiter } from './limits';
 import { Metrics } from './metrics';
 import { sseEvents } from './lib/sse';
@@ -292,7 +292,27 @@ if (config.production) {
     }, 3_600_000).unref();
   } catch { console.error('spot_audit_unavailable'); }
 }
-const spot = new SpotChecker({ audit: (trace,outcome) => spotAudit?.record(epochs.current(),trace,outcome), hub, store: epochs, fingerprints, rate: config.spotRate, knownAnswerRate: config.knownAnswerRate,
+// Dedicated Open-only reviewer. Never use this endpoint as a deciding referee.
+const reviewUrl = process.env.KITANI_QWEN38_REVIEW_URL;
+const reviewKey = process.env.KITANI_QWEN38_REVIEW_KEY_FILE;
+const reviewReference = reviewUrl && reviewKey ? async (body: Record<string,unknown>) => {
+  const url = new URL(reviewUrl);
+  if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash ||
+      body.model !== QWEN38) throw Error('invalid_review_target');
+  const key = (await Bun.file(reviewKey).text()).trim();
+  if (!key) throw Error('missing_review_key');
+  const r = await fetch(url, {method:'POST',redirect:'error', signal:AbortSignal.timeout(15000),
+    headers:{'content-type':'application/json',authorization:'Bearer '+key},body:JSON.stringify(body)});
+  if (!r.ok || !r.body) throw Error('review_unavailable');
+  const out: unknown[] = [];
+  for await (const d of sseEvents(r.body)) {
+    if (d==='[DONE]') break;
+    out.push(JSON.parse(d));
+    if (out.length>128) throw Error('oversize_review');
+  }
+  return out;
+} : undefined;
+const spot = new SpotChecker({ reviewReference, audit: (trace,outcome) => spotAudit?.record(epochs.current(),trace,outcome), hub, store: epochs, fingerprints, rate: config.spotRate, knownAnswerRate: config.knownAnswerRate,
   reference, log: e => console.log(JSON.stringify(e)), onCaught: (miner, model) => hub.penalize(miner, model, 'spot_check_failed'),
   onOutcome: (outcome, model, tier) => metrics.inc('kitani_subnet_spot_checks_total', { outcome, model, tier }) });
 const minerUids = registryDisabled ? undefined : async () => {

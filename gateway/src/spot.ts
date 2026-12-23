@@ -34,7 +34,9 @@ export interface SpotStore {
   record(hotkey: string, kind: 'spot' | 'verifier', ok: boolean, model: string, detail?: string): Promise<void>;
   credit(hotkey: string, model: string): Promise<void>;
 }
+export const QWEN38 = 'qwen/qwen3.8-27b-uncensored';
 export interface SpotOptions {
+  reviewReference?: (body: Record<string, unknown>) => Promise<unknown[]>;
   hub: Hub; store: SpotStore; fingerprints: Map<string, Fingerprint>;
   rate: number;              // share of requests spot-checked
   knownAnswerRate: number;   // share of verifier assignments that are known-answer tests
@@ -66,12 +68,13 @@ export class SpotChecker {
   }
 
 
-  private async candidates(model: string, miner: string, tier: Tier) {
+  private async candidates(model: string, miner: string, tier: Tier, exclude?: Set<string>, excludedIps?: Set<string | null>) {
     // Draw owners first so extra keys cannot multiply verifier assignments
     // or supply both votes against another miner.
     const groups = new Map<string, string[]>();
     for (const peer of this.o.hub.peers(model, miner, tier, true)) {
       const owner = this.o.hub.ownerOf(peer);
+      if (exclude?.has(owner) || excludedIps?.has(this.o.hub.auditPeer(peer))) continue;
       const keys = groups.get(owner);
       if (keys) keys.push(peer);
       else groups.set(owner, [peer]);
@@ -91,7 +94,7 @@ export class SpotChecker {
           break;
         }
       }
-      if (out.length === 2) break;
+      if (out.length === (exclude ? 1 : 2)) break;
     }
     return out;
   }
@@ -134,6 +137,38 @@ export class SpotChecker {
       });
     return { verdict, sampledTailBoundary, compared: a.compared, overlap: a.overlap, distance: Number.isFinite(a.distance) ? a.distance : null,
       outside: a.outside, reason: a.reason };
+  }
+
+  // This reviewer can flag a disputed result for human inspection only. It never
+  // votes, earns credit, clears a mismatch or supplies evidence for an extra gate.
+  private async review(trace: SpotTrace, body: Record<string,unknown>, tokens: number,
+    peers: string[], ready: () => void, score: (result: Position[], verifier?: string) => void) {
+    const {model,miner} = trace;
+    if (this.o.reviewReference) {
+      ready();
+      try {
+        const result = positionsFromChunks(await this.o.reviewReference(minerRequest(body,tokens)));
+        if (result.length) { score(result); return; }
+      } catch { /* fall back to a separately identified peer */ }
+      trace.checks.push({source:'independent_reference', score:null});
+    }
+    const hub = this.o.hub;
+    const keys = [miner,...peers];
+    const owners = keys.map(k=>hub.sessionOwner(k));
+    const ips = keys.map(k=>hub.auditPeer(k));
+    if (owners.some(x=>!x) || ips.some(x=>!x)) return;
+    const others = await this.candidates(model,miner,'open',new Set(keys.map(k=>hub.ownerOf(k))),new Set([...ips,null]));
+    for (const key of others) {
+      const owner = hub.sessionOwner(key), ip = hub.auditPeer(key);
+      if (!owner || !ip || ips.includes(ip) || owners.includes(owner) || keys.includes(key)) continue;
+      if (keys.some((k,i)=>hub.sessionOwner(k)!==owners[i] || hub.auditPeer(k)!==ips[i])) return;
+      const pending = this.run(key,miner,'open',body,tokens);
+      ready();
+      const result = await pending;
+      if (result && hub.sessionOwner(key)===owner && hub.auditPeer(key)===ip) score(result,key);
+      else trace.checks.push({source:'third_peer', verifier:key, score:null});
+      return;
+    }
   }
 
   /** The reference only needs the compared positions: ask it for just those. */
@@ -260,9 +295,24 @@ export class SpotChecker {
     if (!ref) {
       // No reference: two independent verifiers that agree with each other and not with the miner settle it.
       if (!model.startsWith('qwen/qwen4-35b-a3b') && j1 === 'fail' && j2 === 'fail' && mutual?.verdict === 'pass') {
+        // The hub requires the origin to be connected when a third replay starts.
+        // Bound only the dispatch wait. Never wait for its answer to gate the miner.
+        let ready!: () => void;
+        const started = new Promise<void>(resolve => { ready = resolve; });
+        const review = model===QWEN38 && tier==='open' && r1 && r2 && v1 && v2
+          ? this.review(trace,rerun,tokens,[v1,v2],ready,(positions,verifier)=>{
+              const result = topFive(positions);
+              const score = evaluate(result);
+              trace.checks.push({source:verifier?'third_peer':'independent_reference',verifier,score});
+              for (const [key,sample] of [[v1,r1],[v2,r2]] as const)
+                trace.checks.push({source:'review_vs_peer',verifier:key,score:this.compare(model,result,sample)});
+              if (score?.verdict==='pass') this.o.log?.({spot:'qwen38_review_conflict',model,miner,source:verifier?'peer':'reference'});
+            }).catch(()=>{ this.o.log?.({spot:'review_unavailable',model}); }).finally(ready) : undefined;
         await this.o.store.record(miner, 'spot', false, model, 'verifiers_confirmed_mismatch');
         await this.o.store.credit(v1, model); await this.o.store.credit(v2, model);
+        if (review) await Promise.race([started, new Promise<void>(resolve => setTimeout(resolve, 500))]);
         this.o.onCaught?.(miner, model);
+        await review;
         return 'miner_caught';
       }
       if (!r1 && !r2) return 'no_verifier';
