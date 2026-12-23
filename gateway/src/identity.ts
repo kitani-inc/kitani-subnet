@@ -27,7 +27,8 @@ export class Challenges {
   private sweep() { const t = this.now(); for (const [n, e] of this.open) if (e < t) this.open.delete(n); }
 }
 
-export const RECOMMENDED_MINER_VERSION = '0.2.5';
+import {STABLE} from './rollout';
+export const RECOMMENDED_MINER_VERSION = STABLE.version;
 
 export type Tier = 'private' | 'open';
 export interface Hello {

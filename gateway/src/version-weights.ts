@@ -15,9 +15,9 @@ export function versionPolicy(setting: string | undefined, verifyBurn: () => Pro
 }
 
 type Sample = { hotkey: string; kind: string; ok: boolean; detail?: string | null };
-export type VersionCounts = { outdated: number; current: number; unknown: number };
+export type VersionCounts = { outdated: number; current: number; unknown: number; rolloutCut?: number };
 
-export function countVersionSamples(checks: Sample[]) {
+export function countVersionSamples(checks: Sample[], target?:{version:string;cut:number}) {
   const samples = new Map<string, VersionCounts>();
   for (const c of checks) {
     if (c.kind !== 'liveness' || !c.ok) continue;
@@ -25,7 +25,11 @@ export function countVersionSamples(checks: Sample[]) {
     // Read both historical version-only details and the gateway's appended readiness observations.
     const field = c.detail?.split(';readiness_v1=', 1)[0];
     const version = field?.startsWith('miner_version=') ? field.slice('miner_version='.length) : '';
-    if (!release.test(version)) counts.unknown++;
+    if (target?.cut) {
+      counts.rolloutCut = target.cut;
+      if (version===target.version) counts.current++;
+      else counts.outdated++;
+    } else if (!release.test(version)) counts.unknown++;
     else if (Bun.semver.order(version, MINIMUM_REWARD_VERSION) < 0) counts.outdated++;
     else counts.current++;
     samples.set(c.hotkey, counts);

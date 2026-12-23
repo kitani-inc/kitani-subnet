@@ -1,3 +1,4 @@
+import { POLICY_START, STABLE } from './rollout';
 import { DS1214, validHardware } from './deepseek1214';
 import { DS_LAUNCH, inLaunch, launchInfo, launchStart } from './deepseek-launch';
 import {dispatchRule} from './route-health';
@@ -15,7 +16,7 @@ import {
 import { CLASS_UNITS, LOAD, ceilingUnits, hardwareKey, provenAt, type Proven } from './load-test';
 
 const DAY_MS = 86_400_000, WEEK_MS = 7 * DAY_MS;
-type Live = {hotkey: string; owner: string; models: readonly string[]};
+type Live = {version?:string|null;hotkey: string; owner: string; models: readonly string[]};
 /** Public load-test evidence: proven concurrency, units, GPU-class ceiling and the last test time. The next test time is never shown. */
 const loadTestOf = (c: V2Candidate) => ({model: c.model, proven_concurrency: c.provenSlots, units: unitsFor(c.model, c.provenSlots, c.ceilingUnits),
   ceiling_units: c.ceilingUnits, last_test_at: c.loadTestedAt ?? null, note: c.loadTestReason ?? null});
@@ -464,6 +465,14 @@ export class PaidRostersV2 {
         const start = this.deepSeekStart ?? await launchStart(tx as unknown as SQL,now);
         return {candidates, demand, wallets, live, start};
       });
+      if(now>=POLICY_START && now>=STABLE.at+7*DAY_MS){
+        const [latest]=await this.sql`SELECT payload FROM subnet_epochs WHERE epoch=${epoch-1}`;
+        const policy=latest && JSON.parse(latest.payload).version_policy?.rollout;
+        if(policy?.exclude && policy.version===STABLE.version){
+          const versions=new Map(live.map(m=>[m.hotkey,m.version]));
+          for(const c of candidates) if(versions.get(c.hotkey)!==policy.version) c.requiredVersion=policy.version;
+        }
+      }
       for (const c of candidates) {
         if (c.model === DS1214) {
           c.awaitingPeer = start === undefined;
@@ -611,7 +620,7 @@ export class PaidRostersV2 {
     const perUnit = capacityDay / plan.totalUnits;
     const traffic = 0.7 * (this.cash7d.get(hotkey) ?? 0) / 7 / 1e6;
     const trafficTotal = [...this.cash7d.values()].reduce((n, c) => n + 0.7 * c / 7 / 1e6, 0);
-    const unused = Math.max(0, capacityDay - plan.filledUnits * perUnit) + Math.max(0, trafficDay - trafficTotal);
+    const unused = (Math.max(this.now(),plan.epoch*this.epochMs)>=POLICY_START ? 0 : Math.max(0, capacityDay - plan.filledUnits * perUnit)) + Math.max(0, trafficDay - trafficTotal);
     const scores = new Map(plan.members.map(m => [m.hotkey, Math.round(m.units * 1e6)]));
     if (!scores.has(hotkey) && units > 0 && this.candidates.some(c => c.hotkey === hotkey))
       scores.set(hotkey, Math.round(units * 1e6));

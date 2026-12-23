@@ -373,7 +373,7 @@ if(rewards?.paidFrom) {
 if(rewards?.v2From) {
   // v1 publishes no term from v2 activation on; v2 takes over routing preference, qualification traffic and the views.
   if(paidRosters)paidRosters.until=rewards.v2From;
-  const live=()=>hub.miners().filter(m=>!m.draining&&m.version&&Bun.semver.satisfies(m.version,'>=0.2.5')).map(m=>({hotkey:m.hotkey,owner:hub.sessionOwner(m.hotkey)??'',models:m.models})).filter(m=>m.owner);
+  const live=()=>hub.miners().filter(m=>!m.draining&&m.version&&Bun.semver.satisfies(m.version,'>=0.2.5')).map(m=>({version:m.version,hotkey:m.hotkey,owner:hub.sessionOwner(m.hotkey)??'',models:m.models})).filter(m=>m.owner);
   rostersV2=new PaidRostersV2(sql,rewards.v2From,epochMs,live,{livenessSeconds:config.livenessSeconds,barMs:v2Bar,ceilings:loadCeilings,
     qualificationFrom:config.netuid===132 ? SN132_TRIAL_EPOCH : undefined});
   setInterval(()=>void rostersV2!.refreshQualification(),30_000).unref();

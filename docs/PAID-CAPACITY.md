@@ -1,10 +1,45 @@
 # SN132 v2 miner emissions: demand-sized paid capacity
 
 Policy `demand-roster-v2` takes effect at `KITANI_V2_FROM_EPOCH`.
-The December 14, 2026 rollover cap and December 22, 2026 leftover burn are exceptions to the original three-month freeze.
+The December 14, 2026 rollover cap, December 22 leftover burn and December 23 changes below are exceptions to the original three-month freeze.
 The original cap applied per operator. The per-position cap applies to settlements that report `leftover_position_cap` in the signed summary.
 Already signed epochs stay unchanged. See [V2-ACTIVATION.md](V2-ACTIVATION.md) for activation steps.
 Before activation, the [v1 policy](#before-activation-v1) stays in force.
+
+## December 23 changes
+
+Starting with earning epoch 416214 (December 23, 2026 at 16:48 UTC), previously published rosters remain fixed.
+The gateway subtracts the cost of empty **published units** from residual capacity after vested pay,
+version deductions and old releases. It burns at most the remaining capacity budget. Missed tests,
+reduced uptime and unvested assignments do not create vacant units. The 50% rule applies to what remains.
+
+For future plans, when seven-day peak concurrency is below 30% of a model and tier’s capacity,
+primaries retained during notice can cover the peak without adding unnecessary new reserves.
+A further reduction in reserve demand during a notice may start its own seven-day notice
+(`reserveNotice`). The planner checks demand again before reducing capacity. Minimum primary and
+reserve counts, peak headroom and growth rules still apply. Positions can be lost at a shrink.
+
+### Connector adoption
+
+The first approved target is the signed 0.2.8 connector bundle. Before promoting another release,
+verify its signature using the miner repository’s `kitani_miner.patches.verify_manifest`, confirm
+100% rollout and update the reviewed `STABLE` version and timestamp in `gateway/src/rollout.ts`
+before distributing the update. Only one approved target is active. The gateway counts the version
+reported on successful liveness probes. This does not attest to the running binary.
+
+Use the later of policy activation and the approved release timestamp. For 24 hours and below 70%
+adoption, the legacy 0.2.5 floor still applies. After grace, a 70% adoption rate burns 50% of new
+capacity credit, traffic and rollover for nonmatching versions. At 90% adoption the cut rises to 75%.
+The cut is prorated by sample count. Existing pending balances are never charged a second time.
+After seven days, while the cut is active, the latest closed epoch also requires the approved
+version for selection in future rosters. Previously signed rewards and assignments remain fixed.
+
+Each linked person, or coldkey without a known identity link, counts once. Each qualifying hotkey
+must have at least three successful owner-bound probes, at least 85% uptime and no gate.
+All qualifying hotkeys of an operator must report the target throughout to count as upgraded.
+Enforcement pauses for missing identity mapping, fewer than ten operators, a drop above 20% in
+operator count from the prior epoch, no target reports or at least 10% unhealthy target reporters.
+The signed `version_policy.rollout` publishes counts, pause status, cut percentage and eligibility.
 
 ## DeepSeek launch
 
@@ -473,7 +508,8 @@ usage_h        = due_h                                   if Σ due ≤ traffic_b
 
 ```
 allocated = Σ (credit paid now + released) + Σ usage + version cut
-leftover  = P − allocated
+vacancy burn = min(unspent capacity after releases, floor(capacity budget × vacant units / target units)) from 416214
+leftover  = P − allocated − vacancy burn
 policy burn = floor(leftover / 2) from earning epoch 416198, zero before
 rollover = leftover − policy burn
 ```
@@ -481,7 +517,7 @@ rollover = leftover − policy burn
 The change starts December 22, 2026 at 21:36 UTC, including for rosters already in effect. Rounding uses whole microdollars.
 
 Leftover includes unfilled and under-demonstrated positions, pending credit, identity cuts and
-unused traffic budget. A recipient needs positive capacity score, a current miner version and a vested
+unused traffic budget. A recipient needs positive capacity score, a current miner version (or a prorated cut under active adoption enforcement) and a vested
 streak. If no such member has vested, all positive-score members on the current version qualify.
 
 1. Each eligible paid roster member has one position for the cap. Multiple units credited
@@ -501,7 +537,9 @@ because payments for earned capacity, released credits and usage are separate.
 
 | Burned | Amount |
 |---|---|
-| Outdated-version cut | `amount × outdated_samples / (2 × all_samples)` of each capacity credit and each traffic award |
+| Vacant published units | Remaining unused capacity attributable to empty units, starting at 416214 |
+| Connector adoption | 50% or 75% of new awards, prorated by nonmatching samples while enforcement is active |
+| Legacy outdated-version cut | `amount × outdated_samples / (2 × all_samples)` of each capacity credit and each traffic award |
 | Refund recovery | `min(debt_h, base_h + usage_h)`, where debt is a reversal priced at the fraction originally credited plus carried debt |
 | Rounding | At most a few µ$ per epoch |
 | Policy burn | Half the leftover from epoch 416198 onward |
@@ -549,7 +587,7 @@ an epoch's samples, 25% of that epoch's credit and traffic would burn instead.
 After 60 outage-free epochs it is vested. Its **$84.20** of pending credit is released in that epoch, within the
 capacity budget's room, and from then on it is paid every epoch. If it has an outage at hour 50, it forfeits
 the roughly $58 pending at that point. Its streak restarts, but nothing it was already paid is touched, and
-no other miner loses anything. Meanwhile its unpaid credit entered the leftover calculation in each earning epoch.
+earned base and traffic pay stay intact while less may be available for rollover. Meanwhile its unpaid credit entered the leftover calculation in each earning epoch.
 
 ## Verification counts per person
 
@@ -612,7 +650,7 @@ are `v2_from_epoch`, `paid_roster_policy`, `paid_roster_epoch` (the published pl
 earlier carried-forward term), `paid_positions`, `paid_units`, `load_tested_units` (the units actually credited after re-test caps) and
 `target_units`. The money fields are
 `capacity_credit_micro_usd`, `capacity_vested_micro_usd`, `capacity_released_micro_usd`,
-`capacity_pending_micro_usd`, `capacity_forfeited_micro_usd`, `leftover_to_roster_micro_usd`, `leftover_burn_micro_usd` (policy burn when positive),
+`capacity_pending_micro_usd`, `capacity_forfeited_micro_usd`, `leftover_to_roster_micro_usd`, `leftover_burn_micro_usd` (policy burn when positive), `vacancy_burn_micro_usd` (when positive),
 `leftover_recipients`, `leftover_position_cap`, `leftover_unallocated_micro_usd`, `usage_micro_usd`, `version_withheld_micro_usd`, `identity_withheld_micro_usd`,
 `recovered_micro_usd`, `burn_micro_usd`, `vesting_epochs` and `customer_cap`. `capacity_micro_usd` includes
 vested, released and leftover pay. Signed epochs are never rewritten.

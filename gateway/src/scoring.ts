@@ -1,3 +1,4 @@
+import { rollout, POLICY_START } from './rollout';
 import { countVersionSamples, MINIMUM_REWARD_VERSION, OUTDATED_FACTOR, versionAdjustment, type VersionPolicy, type VersionCounts } from './version-weights';
 import { rewardSettlement, type RewardMode } from './miner-rewards';
 import { capacityIdentitySamples, type IdentitySamples } from './reward-identity';
@@ -20,7 +21,7 @@ export function signingKey(seedHex: string) {
 
 export interface EpochResult {
   protocol: 'kitani-subnet/v1/epoch'; netuid: number; epoch: number;
-  version_policy?: { from_epoch: number; minimum: string; outdated_factor: number; burn_hotkey: string; burn_registry_block: number | null; withheld_weight: number; samples: Record<string, VersionCounts> };
+  version_policy?: { rollout?: ReturnType<typeof rollout>;  from_epoch: number; minimum: string; outdated_factor: number; burn_hotkey: string; burn_registry_block: number | null; withheld_weight: number; samples: Record<string, VersionCounts> };
   scoring?: 'legacy' | 'work_v2' | 'capacity_v3';
   rewards?: Awaited<ReturnType<typeof rewardSettlement>>['summary'];
   reward_preview?: Awaited<ReturnType<typeof rewardSettlement>> | {unavailable:string};
@@ -233,7 +234,14 @@ export class Epochs {
       const [winner] = await tx`SELECT payload,signature FROM subnet_epochs WHERE epoch=${epoch}`;
       if (winner) return {payload: String(winner.payload), signature: String(winner.signature)};
       const policy = this.versionPolicy && epoch >= this.versionPolicy.from ? this.versionPolicy : undefined;
-      const samples = policy ? countVersionSamples(checks as any) : new Map<string, VersionCounts>();
+      const start = epoch * this.epochBlocks * 12000;
+      let adoption: ReturnType<typeof rollout> | undefined;
+      if (policy && this.netuid===132 && start>=POLICY_START && epoch >= (this.rewards?.v2From??Infinity)) {
+        const [previous] = await tx`SELECT payload FROM subnet_epochs WHERE epoch=${epoch-1}`;
+        const prior = previous ? JSON.parse(previous.payload).version_policy?.rollout : undefined;
+        adoption = rollout(checks as any,stats,persons,start,undefined,undefined,prior?.active);
+      }
+      const samples = policy ? countVersionSamples(checks as any, adoption) : new Map<string, VersionCounts>();
       if (this.rewards) {
         const apply = epoch >= this.rewards.from;
         if (apply || this.rewards.shadow) {
@@ -281,7 +289,8 @@ export class Epochs {
           catch (cause) { throw new Error('version_burn_destination_unverified', { cause }); }
         }
         result.weights = adjustment.weights;
-        result.version_policy = { from_epoch: policy.from, minimum: MINIMUM_REWARD_VERSION, outdated_factor: OUTDATED_FACTOR,
+        result.version_policy = { from_epoch: policy.from, minimum: adoption?.cut ? adoption.version : MINIMUM_REWARD_VERSION,
+          outdated_factor: adoption?.cut ? 1-adoption.cut/100 : OUTDATED_FACTOR, ...(adoption ? {rollout:adoption} : {}),
           burn_hotkey: this.ownerHotkey, burn_registry_block: block, withheld_weight: adjustment.withheld, samples: Object.fromEntries(samples) };
       }
       const payload = JSON.stringify(result);

@@ -496,7 +496,8 @@ export function leaderboard(deps: AppDeps) {
       deps.epochs.currentServed(), deps.epochs.lastSigned().catch(() => null),
       deps.minerUids?.().catch(() => undefined),
     ]);
-    const closed = last ? JSON.parse(last.payload) as { epoch: number; weights: { hotkey: string; weight: number }[];
+    const closed = last ? JSON.parse(last.payload) as { epoch: number;
+      version_policy?: {minimum:string;outdated_factor:number;rollout?:unknown}; weights: { hotkey: string; weight: number }[];
       stats: Record<string, { uptime: number; usd: number; gated: boolean }> } : null;
     const online = new Map(deps.hub.miners().map(m => [m.hotkey, m]));
     const connections = deps.hub.deepSeekConnections();
@@ -512,7 +513,8 @@ export function leaderboard(deps: AppDeps) {
         ...(deps.rostersV2 ? { v2: deps.rostersV2.brief(hotkey) } : {}) };
     }).sort((a, b) => b.last_weight - a.last_weight || b.epoch_requests - a.epoch_requests || a.hotkey.localeCompare(b.hotkey));
     return { connections, deepseek_launch: deps.rostersV2?.deepSeekLaunch(), updated: Date.now(), recommended_miner_version: RECOMMENDED_MINER_VERSION,
-      version_policy: deps.epochs.versionPolicy ? { from_epoch: deps.epochs.versionPolicy.from, minimum: MINIMUM_REWARD_VERSION, outdated_factor: OUTDATED_FACTOR } : null,
+      version_policy: deps.epochs.versionPolicy ? { from_epoch: deps.epochs.versionPolicy.from, minimum: closed?.version_policy?.minimum ?? MINIMUM_REWARD_VERSION,
+        outdated_factor: closed?.version_policy?.outdated_factor ?? OUTDATED_FACTOR, rollout:closed?.version_policy?.rollout } : null,
       epoch: { current: live.epoch, started: live.started, ends: live.ends, last_closed: closed?.epoch ?? null }, miners };
   })();
   boards.set(deps, { at: Date.now(), value });

@@ -3,6 +3,7 @@
  * incumbency, vesting and the per-epoch allocation. The database wrappers live in roster-v2.ts
  * and miner-rewards.ts. All money is integer microdollars until the final weight conversion.
  */
+import { POLICY_START } from './rollout';
 import { DS1214, DS_SPEC } from './deepseek1214';
 import { DS_LAUNCH, inLaunch } from './deepseek-launch';
 import type { VersionCounts } from './version-weights';
@@ -52,7 +53,7 @@ export const epochAt = (at: string | number, epochBlocks: number) => {
 
 export type Demand = {model: string; tier: Tier; p99: number; peak: number};
 export type Shrink = {primary: number; reserve: number; noticedEpoch: number; effectiveEpoch: number};
-export type TierTarget = {model: string; tier: Tier; primary: number; reserve: number; slots: number; gpuUnits: number; p99: number; peak: number; launchStartedAt?: number; shrink?: Shrink};
+export type TierTarget = {model: string; tier: Tier; primary: number; reserve: number; slots: number; gpuUnits: number; p99: number; peak: number; launchStartedAt?: number; shrink?: Shrink; reserveNotice?: {reserve:number;effectiveEpoch:number}};
 
 /** Time-weighted p99 and peak concurrent requests over [from, to). */
 export function concurrencyStats(intervals: readonly (readonly [number, number])[], from: number, to: number) {
@@ -105,6 +106,13 @@ export function sizeTargets(demand: readonly Demand[], previous: readonly TierTa
     if (!p) return {...base, ...want};
     const due = !!p.shrink && p.shrink.effectiveEpoch <= epoch;
     const next = {primary: 0, reserve: 0};
+    // During a primary shrink notice, held primaries already cover part of the peak.
+    // Avoid creating extra reserves just because p99 dropped. Never cut an existing
+    // position early, and re-evaluate peak coverage when primaries actually leave.
+    if (epoch*epochMs >= POLICY_START && !due && p.primary> want.primary &&
+        d.peak < 0.30*(p.primary+p.reserve)*spec.slots && want.reserve>p.reserve) {
+      want.reserve=Math.max(p.reserve,want.primary+want.reserve-p.primary);
+    }
     for (const f of ['primary', 'reserve'] as const)
       next[f] = want[f] >= p[f] ? want[f] : due ? Math.max(want[f], p.shrink![f]) : p[f];
     let shrink: Shrink | undefined;
@@ -116,7 +124,24 @@ export function sizeTargets(demand: readonly Demand[], previous: readonly TierTa
       shrink.primary = Math.min(shrink.primary, next.primary);
       shrink.reserve = Math.min(shrink.reserve, next.reserve);
     }
-    return {...base, ...next, ...(shrink ? {shrink} : {})};
+    // A second drop during an existing notice can otherwise wait almost two
+    // weeks. Give that deeper reserve reduction its own full notice period.
+    let reserveNotice: TierTarget['reserveNotice'];
+    if (epoch*epochMs >= POLICY_START && d.peak < 0.30*(p.primary+p.reserve)*spec.slots) {
+      const prior=p.reserveNotice;
+      if (prior && prior.effectiveEpoch<=epoch) {
+        next.reserve=Math.min(next.reserve,Math.max(want.reserve,prior.reserve));
+        if (shrink) {
+          shrink.reserve=Math.min(shrink.reserve,next.reserve);
+          if (shrink.primary===next.primary && shrink.reserve===next.reserve) shrink=undefined;
+        }
+      } else if (prior && prior.reserve>=want.reserve && prior.reserve<next.reserve) {
+        reserveNotice=prior;
+      }
+      if (!reserveNotice && shrink && shrink.reserve>want.reserve && next.reserve>want.reserve)
+        reserveNotice={reserve:want.reserve,effectiveEpoch:epoch+notice};
+    }
+    return {...base, ...next, ...(shrink ? {shrink} : {}), ...(reserveNotice ? {reserveNotice} : {})};
   }));
 }
 
@@ -126,6 +151,7 @@ export const targetUnits = (targets: readonly TierTarget[]) => targets.reduce((n
 
 export type V2Candidate = {
   hotkey: string; owner: string; model: string; gpus: string[];
+  requiredVersion?: string;
   /** One Sumsub identity. Defaults to the coldkey when no identity link is known. */
   person?: string;
   /** Current production Sumsub verification and a signed operator agreement. */
@@ -151,6 +177,7 @@ export const requestMinimum = (c: V2Candidate) =>
 
 export function qualification(c: V2Candidate, barMs: number = V2.ttftBarMs, retainLowDemandZdr = false): string | undefined {
   if (!c.hotkey || !c.owner || !c.gpus.length || new Set(c.gpus).size !== c.gpus.length) return 'Register distinct verified GPUs.';
+  if (c.requiredVersion) return 'Update the miner connector to '+c.requiredVersion+' for paid positions.';
   if (c.unhealthy) return c.dispatchWarning ?? 'Recent dispatch failure limit exceeded.';
   if (c.model === DS1214 && c.awaitingPeer) return 'Waiting for the first independent DeepSeek load test to pass.';
   if (!retainLowDemandZdr && !(c.requests >= requestMinimum(c))) return `Accumulating eligible requests (${c.requests}/${requestMinimum(c)}).`;
@@ -480,7 +507,7 @@ export function splitRollover(amount: bigint, scores: ReadonlyMap<string, number
  */
 export function allocateV2(a: {
   epoch: number;
-  pool: bigint; owner: string; scale: number; scores: ReadonlyMap<string, number>; inputs: readonly V2Input[];
+  vacancyScale?: number; pool: bigint; owner: string; scale: number; scores: ReadonlyMap<string, number>; inputs: readonly V2Input[];
   samples?: ReadonlyMap<string, VersionCounts>; identity?: ReadonlyMap<string, {eligible: number; total: number}>;
   launch?: {members: ReadonlySet<string>; pending: ReadonlyMap<string,bigint>; vestEpochs:number};
   pending?: ReadonlyMap<string, bigint>; streak: (hotkey: string) => number; vestEpochs: number;
@@ -512,7 +539,7 @@ export function allocateV2(a: {
   const required = (h:string) => a.launch?.members.has(h) ? a.launch.vestEpochs : a.vestEpochs;
   const versionCut = (amount: bigint, hotkey: string) => {
     const c = a.samples?.get(hotkey);
-    return c?.outdated ? amount * BigInt(c.outdated) / (2n * BigInt(c.outdated + c.current + c.unknown)) : 0n;
+    return c?.outdated ? amount * BigInt(c.outdated) * BigInt(c.rolloutCut??50) / (100n * BigInt(c.outdated + c.current + c.unknown)) : 0n;
   };
   let withheld = 0n, identityCut = 0n;
   // 1. Capacity credit for this epoch.
@@ -552,6 +579,7 @@ export function allocateV2(a: {
   const wanted = [...releases.values()].reduce((n, v) => n + v, 0n), room = capacityBudget > spent ? capacityBudget - spent : 0n;
   const released = wanted <= room ? releases : splitByScore(room, releases);
   for (const [hotkey, amount] of released) { const x = acct(hotkey); const r = amount > x.pending ? x.pending : amount; x.released = r; x.pending -= r; x.launchPending -= r < x.launchPending ? r : x.launchPending; }
+  const releasedTotal = [...accounts.values()].reduce((n,x)=>n+x.released,0n);
   // 3. Traffic: 70% of capped funded cash, scaled down to the traffic budget, never up.
   const due = new Map<string, bigint>();
   let dueTotal = 0n;
@@ -564,8 +592,15 @@ export function allocateV2(a: {
   // 4. Leftover to roster capacity: vested, current-version members first; all scored members if none is vested.
   let allocated = withheld;
   for (const x of accounts.values()) allocated += x.vested + x.released + x.usage;
-  const leftover = pool > allocated ? pool - allocated : 0n;
-  const current = (h: string) => { const c = a.samples?.get(h); return !c || (!c.outdated); };
+  // Only empty published units qualify. Never burn the same money as a release
+  // or a version penalty, or take a vacancy out of the traffic budget.
+  const empty = a.vacancyScale ?? 0;
+  if (!Number.isSafeInteger(empty) || empty < 0 || empty + scoreTotal > a.scale) throw Error('Invalid vacant capacity');
+  const vacant = capacityBudget * BigInt(empty) / BigInt(a.scale);
+  const vacancyBurn = vacant < room-releasedTotal ? vacant : room-releasedTotal;
+  const leftover = pool - allocated - vacancyBurn;
+  if (leftover<0n) throw Error('v2_overallocated');
+  const current = (h: string) => { const c = a.samples?.get(h); return !c || !c.outdated || !!c.rolloutCut; };
   const pick = (vestedOnly: boolean) => new Map([...a.scores].filter(([h, s]) => s > 0 && current(h) && (!vestedOnly || a.streak(h) >= required(h))));
   let recipients = pick(true);
   if (!recipients.size) recipients = pick(false);
@@ -576,6 +611,9 @@ export function allocateV2(a: {
   let burned = pool;
   const weights: {hotkey: string; weight: number}[] = [];
   for (const x of accounts.values()) {
+    const cut = versionCut(x.leftover,x.hotkey);
+    x.leftover -= cut;
+    withheld += cut;
     x.base = x.vested + x.released + x.leftover;
     const total = x.base + x.usage;
     x.recovered = x.debt < total ? x.debt : total;
@@ -591,7 +629,7 @@ export function allocateV2(a: {
   const sum = (f: (x: V2Account) => bigint) => list.reduce((n, x) => n + f(x), 0n);
   const distributed = sum(x => x.leftover);
   return {weights, accounts: list, burned, withheld, identityCut, leftover: distributed, leftoverRecipients: awards.size,
-    policyBurn, unallocatedRollover: distributable - distributed,
+    policyBurn, vacancyBurn, unallocatedRollover: distributable - [...awards.values()].reduce((n,v)=>n+v,0n),
     credit: sum(x => x.credit), vested: sum(x => x.vested), released: sum(x => x.released), pending: sum(x => x.pending),
     forfeited: sum(x => x.forfeited), usage: sum(x => x.usage), recovered: sum(x => x.recovered)};
 }
