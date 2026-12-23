@@ -7,7 +7,7 @@ import { MINIMUM_REWARD_VERSION, OUTDATED_FACTOR } from './version-weights';
 import { RECOMMENDED_MINER_VERSION } from './identity';
 import type {ZdrPolicy} from './zdr';
 import type { Server, ServerWebSocket } from 'bun';
-import { validateChat, type ChatRequest } from './lib/chat';
+import { StopLimitError, validateChat, type ChatRequest } from './lib/chat';
 import { estimatePrompt, estimateTokens, OutputCounter, promptBand } from './lib/tokens';
 import { minerChoice, type MinerChoice } from './lib/chunk';
 import { encodeEvent, DONE } from './lib/sse';
@@ -173,7 +173,13 @@ export async function chat(deps: AppDeps, request: Request, zdr=false, free=fals
   const jobId = request.headers.get('x-kitani-job-id') ?? '';
   if (!JOB_ID.test(jobId)) throw new ApiError(422, 'x-kitani-job-id is required.');
   let body: ChatRequest;
-  try { body = validateChat(await request.json()); } catch (e) { if (e instanceof ApiError) throw e; throw new ApiError(422, 'Invalid JSON body.'); }
+  try {
+    body = validateChat(await request.json());
+  } catch (e) {
+    if (e instanceof StopLimitError) deps.metrics?.inc('kitani_subnet_stop_limit_rejections_total');
+    if (e instanceof ApiError) throw e;
+    throw new ApiError(422, 'Invalid JSON body.');
+  }
   if (free && !['qwen/qwen4-35b-a3b','qwen/qwen4-35b-a3b-uncensored','qwen/qwen4-35b-a3b-abliterated','qwen/qwen3.8-27b-uncensored'].includes(body.model))
     throw new ApiError(403, 'This model requires paid traffic.');
   const priority = free ? {free:deps.freeEligible ?? (() => undefined)} : 'paid';

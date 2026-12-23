@@ -65,11 +65,18 @@ export function validateChat(v: unknown): ChatRequest {
 }
 
 
+// Match vLLM's default VLLM_MAX_STOP_STRINGS across the fleet. Truncating
+// the list would change the caller's stopping conditions.
+export class StopLimitError extends ApiError {
+  constructor() { super(400, 'stop accepts at most 4 sequences.'); }
+}
+
 // Validate customer-controlled fields before picking a miner. Keep optional nulls
 // and valid extension fields intact. Never echo prompts, schema or tool payloads.
 function validateGeneration(v:JsonObject) {
   if (v.stop != null) {
     const stops=Array.isArray(v.stop)?v.stop:[v.stop];
+    if (stops.length > 4) throw new StopLimitError();
     // A lone UTF-16 surrogate can survive JSON.parse but fail downstream UTF-8 encoding.
     if (stops.some(s=>typeof s!=='string'||!s.length||/[\uD800-\uDFFF]/u.test(s)))
       throw new ApiError(400,'stop must contain nonempty Unicode strings.');

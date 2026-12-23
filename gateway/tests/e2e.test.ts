@@ -1377,6 +1377,30 @@ test('all miners returning 500 still count individually',async()=>{
 });
 
 
+test('stop limit rejects before routing across paid, free and ZDR and preserves valid sequences', async () => {
+  const {m} = await join_(honest);
+  const before = m.events.length;
+  const four = ['end', '🚀', '\n', '  '];
+  for (const route of ['', 'zdr/', 'free/', 'free/zdr/']) {
+    const response = await fetch(base + '/internal/v1/' + route + 'chat/completions', {
+      method: 'POST', headers: {authorization: 'Bearer ' + INTERNAL, 'content-type': 'application/json',
+        'x-kitani-job-id': 'job_' + ++jobSeq},
+      body: JSON.stringify({...msg, stream: true, stop: [...four, 'private-sequence']}),
+    });
+    expect(response.status).toBe(400);
+    const body = await response.text();
+    expect(body).toContain('at most 4');
+    expect(body).not.toContain('private-sequence');
+    expect(JSON.parse(body).error.retryable).toBe(false);
+  }
+  expect(m.events.length).toBe(before);
+  expect(hub.qualificationQuality(m.hotkey, MODEL)).toMatchObject({attempts:0, failed:0});
+  for (const stop of [four, 'one']) {
+    expect((await chat({...msg, stop})).status).toBe(200);
+    expect(m.events.filter(f=>f.type==='serve').at(-1).body.stop).toEqual(stop);
+  }
+});
+
 test('malformed generation requests never consume a dispatch or change qualification',async()=>{
   const {m}=await join_(honest);
   const before=m.events.length;

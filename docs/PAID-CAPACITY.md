@@ -295,7 +295,10 @@ A candidate must pass all of these checks. None of them is a ranking.
      in `dispatch_qualification[model].upstream_400`. Connector labels are diagnostic only.
      Missing or unrecognized labels appear as `unknown`. No prompts, values or upstream
      error text appear in this breakdown. Null and empty-list stop options are omitted.
-     Invalid Unicode, non-finite numbers and empty stop strings fail before dispatch.
+     Invalid Unicode, non-finite numbers, empty stop strings and lists with more than four
+     stop sequences fail before dispatch. The gateway returns HTTP 400 without truncating
+     the list. Oversized lists increment only an aggregate diagnostic counter
+     (`kitani_subnet_stop_limit_rejections_total`) and never enter miner qualification.
      If all three attempts for one request report the same recognized serialization
      error before any chunks, the gateway excludes those attempts from qualification
      only when all three hotkeys, registered owners and IPs are distinct. Short-term
