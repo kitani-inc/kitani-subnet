@@ -127,8 +127,9 @@
       <label class="mt-4 flex items-start gap-3 text-sm"><input type="checkbox" class="checkbox" id="operator-accept"> I have read and accept these terms for this coldkey.</label>
       <button id="operator-submit-terms" class="btn btn-primary mt-4" disabled type="button">Accept agreement</button>
     </div>
+    <p class="mt-3 text-sm text-ink-2" id="tier-help">Auto considers ZDR first when eligible. Open only skips ZDR for future paid rosters and ends any ZDR challenge on refresh. Changes save immediately. Verification, routing settings and published rosters stay unchanged. Neither option guarantees a seat.</p>
     <div class="table-wrap mt-5" tabindex="0" role="region" aria-label="Hotkeys registered to this coldkey">
-      <table class="data"><thead><tr><th scope="col">UID</th><th scope="col">Hotkey</th><th scope="col" class="text-right">ZDR enabled</th></tr></thead><tbody id="operator-rows"></tbody></table>
+      <table class="data"><thead><tr><th scope="col">UID</th><th scope="col">Hotkey</th><th scope="col" class="text-right">ZDR routing</th><th scope="col">Paid tier</th></tr></thead><tbody id="operator-rows"></tbody></table>
     </div>
     <p id="operator-status" class="mt-3 text-sm text-ink-2 empty:hidden" role="status"></p>
   </section>
@@ -553,8 +554,12 @@
         <td class="key-cell"><a class="link font-mono text-xs" href="#account?hotkey=${encodeURIComponent(m.hotkey)}">${esc(m.hotkey)}</a></td>
         <td><div class="flex items-center justify-end gap-2"><span class="text-xs text-muted">${m.blocked ? 'Restricted' : m.enabled ? 'On' : m.manual_exception ? 'One-time approval' : 'Off'}</span>
         <button type="button" role="switch" aria-label="ZDR for UID ${esc(m.uid)}" aria-checked="${m.enabled === true}" class="zdr-switch"
-          data-hotkey="${esc(m.hotkey)}" ${disabled ? 'disabled' : ''}><span></span></button></div></td></tr>`;
-    }).join('') || '<tr><td colspan="3">No hotkeys are currently registered to this coldkey on SN132.</td></tr>';
+          data-hotkey="${esc(m.hotkey)}" ${disabled ? 'disabled' : ''}><span></span></button></div></td>
+        <td>${verified ? `<select aria-label="Paid tier for UID ${esc(m.uid)}" aria-describedby="tier-help" class="btn btn-secondary"
+          data-tier-key="${esc(m.hotkey)}" ${saving ? 'disabled' : ''}>
+          <option value="auto">Auto</option><option value="open" ${m.tier_preference === 'open' ? 'selected' : ''}>Open only</option>
+        </select>` : 'Auto'}</td></tr>`;
+    }).join('') || '<tr><td colspan="4">No hotkeys are currently registered to this coldkey on SN132.</td></tr>';
   }
   async function loadOperator() {
     const revision = ++operatorRevision;
@@ -651,6 +656,23 @@
     finally { $('operator-logout').disabled = false; }
   };
   $('operator-retry').onclick = loadOperator;
+  $('operator-rows').onchange = async event => {
+    const field = event.target.closest('select[data-tier-key]');
+    if (!field || field.disabled || saving || !operator) return;
+    const hotkey = field.dataset.tierKey, preference = field.value;
+    saving = true;
+    $('operator-logout').disabled = true;
+    $('operator-rows').querySelectorAll('button,select').forEach(b => b.disabled = true);
+    $('operator-status').textContent = 'Saving…';
+    try {
+      await privateRequest('/api/operator/hotkeys/' + encodeURIComponent(hotkey) + '/tier', 'PUT', { preference });
+      $('operator-status').textContent = field.getAttribute('aria-label') + ' saved as ' + field.selectedOptions[0].text + '.';
+    } catch (e) { $('operator-status').textContent = e.message; }
+    finally {
+      saving = false; await loadOperator(); $('operator-logout').disabled = false;
+      Array.from($('operator-rows').querySelectorAll('select')).find(s => s.dataset.tierKey === hotkey)?.focus();
+    }
+  };
   $('operator-rows').onclick = async event => {
     const button = event.target.closest('button[data-hotkey]');
     if (!button || button.disabled || saving || !operator) return;
@@ -658,7 +680,7 @@
     const hotkey = button.dataset.hotkey, label = button.getAttribute('aria-label');
     saving = true;
     $('operator-logout').disabled = true;
-    $('operator-rows').querySelectorAll('button').forEach(b => b.disabled = true);
+    $('operator-rows').querySelectorAll('button,select').forEach(b => b.disabled = true);
     $('operator-status').textContent = 'Saving…';
     try {
       await privateRequest('/api/operator/hotkeys/' + encodeURIComponent(hotkey) + '/zdr', 'PUT', { enabled });

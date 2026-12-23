@@ -415,6 +415,8 @@ export function createApp(deps: Deps) {
           return json({ok:true});
         }
       }
+      const tier = p.match(/^\/api\/operator\/hotkeys\/([1-9A-HJ-NP-Za-km-z]{47,48})\/tier$/);
+      if (m === 'PUT' && tier) return json(await operator.setTierPreference(actor.coldkey,tier[1],(await r.json().catch(() => null))?.preference));
       const toggle = p.match(/^\/api\/operator\/hotkeys\/([1-9A-HJ-NP-Za-km-z]{47,48})\/zdr$/);
       if (m === 'PUT' && toggle) return json(await operator.setEnabled(actor.coldkey,toggle[1],(await r.json().catch(() => null))?.enabled));
       throw new HttpError(404,'Not found.');

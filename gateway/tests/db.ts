@@ -21,7 +21,9 @@ export async function initializeTestDatabase(sql: ReturnType<typeof database>) {
   await sql.unsafe(await Bun.file(join(import.meta.dir,'../schema/112-challenge-pause.sql')).text());
   const launch=await Bun.file(join(import.meta.dir,'../schema/113-deepseek-launch.sql')).text();
   await sql.unsafe(launch.replace(/^(?:GRANT|REVOKE).*;$/gm,''));
-  await sql.unsafe('TRUNCATE subnet_model_launches, models, jobs, api_keys, subnet_served, subnet_checks, subnet_verifier_reviews, subnet_epochs, subnet_verifications, subnet_zdr_providers, subnet_zdr_coldkeys, subnet_zdr_legacy_migration, subnet_miner_bans, subnet_customer_wallets, subnet_hardware_hosts, subnet_gpu_claims, subnet_hardware_results, subnet_capacity_identity_policy, provider_identity_bans, provider_sumsub_enrollments, provider_sumsub_identity_claims, subnet_paid_rosters, subnet_roster_challenges, subnet_capacity_vesting, subnet_verified_persons, subnet_load_tests');
+  const preferences=await Bun.file(join(import.meta.dir,'../schema/114-roster-preferences.sql')).text();
+  await sql.unsafe(preferences.replace(/^(?:BEGIN|COMMIT|GRANT .*);$/gm,''));
+  await sql.unsafe('TRUNCATE subnet_roster_preferences, subnet_model_launches, models, jobs, api_keys, subnet_served, subnet_checks, subnet_verifier_reviews, subnet_epochs, subnet_verifications, subnet_zdr_providers, subnet_zdr_coldkeys, subnet_zdr_legacy_migration, subnet_miner_bans, subnet_customer_wallets, subnet_hardware_hosts, subnet_gpu_claims, subnet_hardware_results, subnet_capacity_identity_policy, provider_identity_bans, provider_sumsub_enrollments, provider_sumsub_identity_claims, subnet_paid_rosters, subnet_roster_challenges, subnet_capacity_vesting, subnet_verified_persons, subnet_load_tests');
 }
 
 export async function enableZdr(sql: ReturnType<typeof database>, hotkey: string, coldkey: string) {

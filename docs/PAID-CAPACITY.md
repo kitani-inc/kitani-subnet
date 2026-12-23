@@ -218,6 +218,8 @@ Every model has two separately sized groups of positions.
 | ZDR | A current **production Sumsub** verification of the operator's coldkey (`verification_method='sumsub'`, `verification_source='sumsub:production'`, approved enrollment, not blocked) **and** a signed operator agreement | Zero-data-retention requests first, then open requests |
 | Open | None. No KYC. | Open requests |
 
+Verified owners can sign in with the registered coldkey at [Manage hotkeys](https://provider.kitani.ai/#account?manage=1) and set **Paid tier** per hotkey. **Auto** considers ZDR first if eligible, then Open. **Open only** removes that hotkey from ZDR selection and ends its ZDR challenge on the next refresh. Switching back requires a new challenge where applicable. Save before roster preparation. Published assignments, KYC and the separate ZDR routing switch stay unchanged. A hotkey or GPU can hold only one paid position. Changing tiers guarantees neither a seat nor a unit count.
+
 Both tiers also need every check in [Eligibility](#eligibility-pass-or-fail). A ZDR-eligible miner can hold an
 open position when the ZDR positions are full. One hotkey and one physical GPU hold at most one position
 across all models and tiers. There is no per-operator limit on the number of positions.

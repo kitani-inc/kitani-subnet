@@ -96,13 +96,14 @@ export function createOperator(deps: Deps) {
   async function dashboard(coldkey: string) {
     if (!deps.ownedMiners) throw registryUnavailable();
     const miners = await deps.ownedMiners(coldkey).catch(() => { throw registryUnavailable(); });
-    const [verification, agreement, signed, enrollment, rows, exceptions] = await Promise.all([
+    const [verification, agreement, signed, enrollment, rows, exceptions, preferences] = await Promise.all([
       deps.sql`SELECT status,verification_method,verification_source FROM subnet_zdr_coldkeys WHERE coldkey=${coldkey}`,
       deps.sql`SELECT 1 FROM provider_operator_agreements WHERE coldkey=${coldkey} AND version=${managementVersion}`,
       signedOperatorAgreement(deps.sql, coldkey),
       liveVerification(deps.sql, coldkey),
       miners.length ? deps.sql`SELECT hotkey,coldkey,enabled,operator_blocked FROM subnet_zdr_providers WHERE hotkey = ANY(string_to_array(${miners.map(m => m.hotkey).join(',')}, ','))` : [],
       deps.sql`SELECT hotkey FROM provider_pending_zdr WHERE coldkey=${coldkey}`,
+      deps.sql`SELECT hotkey FROM subnet_roster_preferences WHERE coldkey=${coldkey} AND preference='open'`,
     ]);
     const lookup = new Map(rows.map((row: any) => [row.hotkey, row]));
     const row = verification[0];
@@ -112,7 +113,7 @@ export function createOperator(deps: Deps) {
       zdr_agreement_signed: signed, agreement_version: managementVersion, agreement_accepted: !!agreement.length,
       miners: miners.map(m => {
         const row: any = lookup.get(m.hotkey);
-        return {...m, ...(exceptions.some((x:{hotkey:string})=>x.hotkey===m.hotkey) ? {manual_exception:true} : {}), enabled: status === 'verified' && row?.enabled === true && row?.coldkey === coldkey && !row.operator_blocked,
+        return {...m, tier_preference: preferences.some((p:{hotkey:string})=>p.hotkey===m.hotkey) ? 'open' : 'auto', ...(exceptions.some((x:{hotkey:string})=>x.hotkey===m.hotkey) ? {manual_exception:true} : {}), enabled: status === 'verified' && row?.enabled === true && row?.coldkey === coldkey && !row.operator_blocked,
           blocked: row?.operator_blocked === true};
       })};
   }
@@ -123,6 +124,18 @@ export function createOperator(deps: Deps) {
     if (verification?.status !== 'verified') throw new HttpError(403,'Your coldkey must be verified first.');
     await tx`INSERT INTO provider_operator_agreements(coldkey,version,agreement_text,agreement_sha256,login_message,login_signature)
       VALUES(${actor.coldkey},${managementVersion},${text},${sha256hex(text)},${actor.message},${actor.signature}) ON CONFLICT DO NOTHING`;
+  }
+  async function setTierPreference(coldkey: string, hotkey: string, preference: unknown) {
+    if (preference !== 'auto' && preference !== 'open') throw new HttpError(400,'Choose Auto or Open only.');
+    await deps.sql.begin(async tx => {
+      const [verification] = await tx`SELECT status FROM subnet_zdr_coldkeys WHERE coldkey=${coldkey} FOR UPDATE`;
+      if (verification?.status !== 'verified') throw new HttpError(403,'Your coldkey must be verified.');
+      await requireOwner(coldkey, hotkey);
+      await tx`INSERT INTO subnet_roster_preferences(coldkey,hotkey,preference) VALUES(${coldkey},${hotkey},${preference})
+        ON CONFLICT (hotkey,coldkey) DO UPDATE SET preference=excluded.preference,updated_at=now()`;
+      await tx`INSERT INTO provider_audit(actor,action,detail) VALUES(${coldkey},'roster_preference',${hotkey+' '+preference})`;
+    });
+    return {ok:true, preference};
   }
   async function setEnabled(coldkey: string, hotkey: string, enabled: unknown) {
     if (!validHotkey(hotkey) || typeof enabled !== 'boolean') throw new HttpError(400,'Choose a registered hotkey and a boolean switch value.');
@@ -161,5 +174,5 @@ export function createOperator(deps: Deps) {
     });
     return cookie('',0);
   }
-  return {session, checkWrite, challenge, login, dashboard, accept, ownerOf, requireOwner, setEnabled, logout};
+  return {session, checkWrite, challenge, login, dashboard, accept, ownerOf, requireOwner, setTierPreference, setEnabled, logout};
 }

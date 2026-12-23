@@ -156,6 +156,7 @@ export type V2Candidate = {
   person?: string;
   /** Current production Sumsub verification and a signed operator agreement. */
   zdr: boolean;
+  openOnly?: boolean; // Roster choice only. Does not change verified routing privileges.
   /** Peak customer concurrency over 7 days (display, and confirmation of an older load test). */
   observedSlots: number; requests: number; success: number; p95Seconds: number; recentCompletionP95?: number;
   /** Highest concurrency the gateway's own load test proved on the current hardware, and the GPU-class unit ceiling. */
@@ -192,7 +193,7 @@ export function qualification(c: V2Candidate, barMs: number = V2.ttftBarMs, reta
 
 /** Retention only: new entrants must qualify through paid traffic. */
 export function retainsLowDemandSeat(c: V2Candidate, target: TierTarget | undefined, previous: V2Roster | undefined, prior?: V2Roster) {
-  if (!target || target.model !== c.model || (target.tier === 'zdr' && !c.zdr)) return false;
+  if (!target || target.model !== c.model || !eligibleFor(c, target.tier)) return false;
   const seat = previous?.members.find(m => m.tier === target.tier && m.model === c.model && m.hotkey === c.hotkey &&
     m.owner === c.owner && m.gpus.length === c.gpus.length && m.gpus.every(gpu => c.gpus.includes(gpu)));
   if (!seat) return false;
@@ -240,7 +241,7 @@ export const introductory = (t: TierTarget) => t.model === DS1214 && t.tier === 
 // One four-unit position per launch host, even if it proved more concurrency.
 export const memberCap = (t: TierTarget) => introductory(t) ? t.gpuUnits : Math.max(t.gpuUnits, (t.primary + t.reserve - 1) * t.gpuUnits);
 export const groupKey = (model: string, tier: Tier) => `${model}|${tier}`;
-const eligibleFor = (c: V2Candidate, tier: Tier) => tier === 'open' || (c.model !== DS1214 && c.zdr);
+export const eligibleFor = (c: V2Candidate, tier: Tier) => tier === 'open' || (c.model !== DS1214 && c.zdr && !c.openOnly);
 
 
 /** `slots` is the credited concurrency (units x reference concurrency / gpuUnits); `proven` and `ceiling` are the load-test evidence it came from. */

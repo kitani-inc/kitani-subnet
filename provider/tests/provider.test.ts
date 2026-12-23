@@ -19,6 +19,7 @@ let app: ReturnType<typeof createApp>, deps: Deps, pair: any, hotkey: string, co
 const owners = new Map<string,string>();
 const leaderboard = { epoch: { current: 10, last_closed: 9 }, miners: [] as any[] };
 beforeAll(async () => {
+  await sql.unsafe(readFileSync(join(root, '../gateway/schema/114-roster-preferences.sql'), 'utf8').replace(/^(?:BEGIN|COMMIT|GRANT .*);$/gm,''));
   await cryptoWaitReady();
   coldPair = sr25519PairFromSeed(randomBytes(32)); coldkey = encodeAddress(coldPair.publicKey, 42);
   sibling = encodeAddress(randomBytes(32),42);
@@ -242,6 +243,8 @@ test('the admin list is paged', async () => {
 
 const toggle = (cookie: string, h: string, enabled: unknown, headers = origin) =>
   call('/api/operator/hotkeys/'+h+'/zdr',{method:'PUT',headers:{cookie,...headers,'content-type':'application/json'},body:JSON.stringify({enabled})});
+const tier = (cookie:string, preference:unknown, headers=origin) =>
+  call('/api/operator/hotkeys/'+hotkey+'/tier',{method:'PUT',headers:{cookie,...headers,'content-type':'application/json'},body:JSON.stringify({preference})});
 const terms = (cookie: string) => post('/api/operator/agreement',{version:'coldkey-v1',accepted:true},{cookie,...origin});
 const dashboard = (cookie: string) => call('/api/operator',{headers:{cookie}});
 async function verify(cold: string) {
@@ -276,6 +279,7 @@ test('self-service requires verified wallet, fresh ownership and explicit terms;
   const b = await operatorCookie(otherPair);
   const strangerHot = encodeAddress(randomBytes(32),42);
   owners.set(strangerHot,other);
+  expect((await tier(a,'open')).status).toBe(403);
   expect((await toggle(a,hotkey,true)).status).toBe(403);
   await verify(coldkey); await verify(other);
   await liveApproval(coldkey); await liveApproval(other);
@@ -294,7 +298,16 @@ test('self-service requires verified wallet, fresh ownership and explicit terms;
   expect((await toggle(b,hotkey,false)).status).toBe(403);
   expect((await toggle(a,strangerHot,true)).status).toBe(403);
   const view = await (await dashboard(a)).json();
-  expect(view.miners).toEqual([{hotkey,uid:0,enabled:true,blocked:false},{hotkey:sibling,uid:1,enabled:false,blocked:false}]);
+  expect(view.miners).toEqual([{hotkey,uid:0,enabled:true,blocked:false,tier_preference:'auto'},{hotkey:sibling,uid:1,enabled:false,blocked:false,tier_preference:'auto'}]);
+  expect((await tier(b,'open')).status).toBe(403);
+  expect((await tier(a,'open',{...origin,origin:'https://other.test'})).status).toBe(403);
+  expect((await tier(a,'both')).status).toBe(400);
+  expect((await tier(a,'open')).status).toBe(200);
+  const saved = await (await dashboard(a)).json();
+  expect(saved.verification_status).toBe('verified');
+  expect(saved.miners).toEqual([{...view.miners[0],tier_preference:'open'},view.miners[1]]);
+  expect((await tier(a,'auto')).status).toBe(200);
+  expect((await (await dashboard(a)).json()).miners).toEqual(view.miners);
   registered=null;
   expect((await toggle(a,sibling,true)).status).toBe(503);
   registered=true;

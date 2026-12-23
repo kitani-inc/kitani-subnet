@@ -689,6 +689,14 @@ test('v2 roster service: tiers from real evidence, US latency bar, publication 2
   expect(persons.get(A)).toBe(persons.get(C));
   expect(JSON.stringify(view)).not.toContain(A);                       // no coldkeys or GPU ids in the public view
   expect(JSON.stringify(view)).not.toContain('GPU-');
+  const candidate = async () => (await rosterCandidatesV2(sql,live,now,new Map(),{livenessSeconds:300})).find(c=>c.hotkey===keyA);
+  await sql`INSERT INTO subnet_roster_preferences VALUES (${B},${keyA},'open',now())`;
+  expect((await candidate())?.openOnly).toBe(false);
+  await sql`INSERT INTO subnet_roster_preferences VALUES (${A},${keyA},'open',now())`;
+  expect(await candidate()).toMatchObject({zdr:true,openOnly:true,kyc:'verified'});
+  await r.refresh();
+  expect((r.view() as any).preview.members).toEqual(view.preview.members);
+  await sql`DELETE FROM subnet_roster_preferences WHERE hotkey=${keyA}`;
   await sql`DELETE FROM subnet_paid_rosters WHERE plan->>'policy'='demand-roster-v2'`;
 });
 

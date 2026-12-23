@@ -60,6 +60,15 @@ test('tiers: each tier is sized from its own demand; ZDR positions need Sumsub, 
   const mixed = sizeTargets([], undefined, epoch, ms).map(t => t.model === QWEN ? {...t, primary: 1, reserve: 0} : {...t, primary: 0, reserve: 0});
   const two = cand({zdr: true}), p = planRosterV2(epoch, mixed, [verified, two]);
   expect(p.members.map(m => m.tier).sort()).toEqual(['open', 'zdr']);
+  const opted = {...verified, openOnly:true, uptime7d:1};
+  const prior = planRosterV2(epoch,mixed,[verified]);
+  const next = planRosterV2(epoch+20,mixed,[opted],{previous:prior});
+  expect(next.members.map(m=>m.tier)).toEqual(['open']);
+  expect(prior.members.map(m=>m.tier)).toEqual(['zdr']);
+  const challenger = {...two,uptime7d:1};
+  expect(beatingNow(prior,[verified,challenger]).size).toBe(1);
+  expect(beatingNow(prior,[verified,{...challenger,openOnly:true}]).size).toBe(0);
+  expect(planRosterV2(epoch,mixed,[opted,{...two,gpus:opted.gpus}]).members).toHaveLength(1);
 });
 
 test('selection: pass/fail latency bar, then 7-day uptime, SSH history, verified GPU work; no per-operator cap', () => {

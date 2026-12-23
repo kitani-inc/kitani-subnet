@@ -10,7 +10,7 @@ import type { SQL } from 'bun';
 import { isBlockedMiner } from './miner-bans';
 import {
   rolloverBudget, ROLLOVER_BURN_FROM, splitRollover, V2, V2_POLICY, MODEL_SPECS, TIERS, beatingNow, cleanStreak, compareCandidates, epochsFor, rankKey, groupKey, planRosterV2, retainsLowDemandSeat, publicRosterV2,
-  qualification, requestMinimum, advanceChallenges, sizeTargets, validateV2,
+  eligibleFor, qualification, requestMinimum, advanceChallenges, sizeTargets, validateV2,
   type Demand, type Tier, type TierTarget, type V2Candidate, type V2Roster, unitsFor,
 } from './emissions-v2';
 import { CLASS_UNITS, LOAD, ceilingUnits, hardwareKey, provenAt, type Proven } from './load-test';
@@ -262,6 +262,10 @@ export async function rosterCandidatesV2(sql: SQL, live: readonly Live[], now: n
   o: {awaitingProbe?: Set<string>; completedOnly?:boolean; demand?: Demand[]; livenessSeconds: number; persons?: ReadonlyMap<string, string>; wallets?: string[]; ceilings?: Readonly<Record<string, number>>}): Promise<V2Candidate[]> {
   const miners = live.filter(m => !isBlockedMiner(m.hotkey, m.owner));
   if (!miners.length && !o.demand) return [];
+  // Bind preferences to the registered owner so a transfer cannot inherit them.
+  const preferences = await sql`SELECT hotkey,coldkey FROM subnet_roster_preferences
+    WHERE preference='open' AND hotkey=ANY(string_to_array(${miners.map(m=>m.hotkey).join(',')}, ','))`;
+  const openKeys = new Set(preferences.map((r:{coldkey:string;hotkey:string}) => r.coldkey+'|'+r.hotkey));
   const wallets = o.wallets ?? await minerWallets(sql, live, now);
   const rounds = await exists(sql, 'subnet_capacity_rounds');
   const hasEnrollments = await exists(sql, 'provider_sumsub_enrollments');
@@ -342,7 +346,8 @@ export async function rosterCandidatesV2(sql: SQL, live: readonly Live[], now: n
     const carriedSince = carry && miner.models.some(keeps) ? new Date(Math.max(now - WEEK_MS, carry.since)) : undefined;
 
     const zdr = !!identity;
-    progress.set(miner.hotkey, zdr ? 'Eligible for ZDR and open positions.' : 'Eligible for open positions. ZDR positions need Sumsub verification and the signed operator agreement.');
+    const openOnly = openKeys.has(miner.owner+'|'+miner.hotkey);
+    progress.set(miner.hotkey, openOnly ? 'Open only selected for future paid rosters.' : zdr ? 'Eligible for ZDR and open positions.' : 'Eligible for open positions. ZDR positions need Sumsub verification and the signed operator agreement.');
     for (const model of new Set(miner.models)) {
       if (model === DS1214) {
         if (!validHardware(row.gpus)) continue;
@@ -358,7 +363,7 @@ export async function rosterCandidatesV2(sql: SQL, live: readonly Live[], now: n
         const attempt = attempts.get(miner.hotkey+'|'+model);
         const recent = !current && attempt?.hardware===hwKey ? attempt : undefined;
         const provenSlots = !current ? 0 : now - current.testedAt <= LOAD.freshMs ? current.proven : Math.min(current.proven, peak);
-        return {hotkey: miner.hotkey, owner: miner.owner, person: o.persons?.get(miner.owner), model, gpus, zdr: model !== DS1214 && zdr,
+        return {hotkey: miner.hotkey, owner: miner.owner, person: o.persons?.get(miner.owner), model, gpus, openOnly, zdr: model !== DS1214 && zdr,
           freshLoadPass: !!current && !current.legacyMismatch && current.proven > 0 &&
             current.testedAt <= now && now - current.testedAt <= LOAD.freshMs,
           provenSlots, ceilingUnits: current ? Math.min(current.ceiling, ceiling) : ceiling, trialOnly:!!recent?.partial,
@@ -639,7 +644,7 @@ export class PaidRostersV2 {
 
   private ranked(model: string, tier: Tier) {
     const slots = model === DS1214 ? DS_LAUNCH.slots : MODEL_SPECS.find(s => s.model === model)!.slots;
-    return this.candidates.filter(c => c.model === model && (tier === 'open' || c.zdr) && !qualification(c, this.o.barMs, this.retainsSeat(c, tier)))
+    return this.candidates.filter(c => c.model === model && eligibleFor(c, tier) && !qualification(c, this.o.barMs, this.retainsSeat(c, tier)))
       .sort((a, b) => compareCandidates(a, b, slots));
   }
 
@@ -649,7 +654,7 @@ export class PaidRostersV2 {
       const member = plan?.members.find(m => m.hotkey === hotkey && m.model === c.model);
       const retained = member ? this.retainsSeat(c, member.tier) : TIERS.some(tier => this.retainsSeat(c, tier));
       const fail = qualification(c, this.o.barMs, retained);
-      const tiers = TIERS.filter(t => t === 'open' || c.zdr).map(tier => {
+      const tiers = TIERS.filter(t => eligibleFor(c, t)).map(tier => {
         const rank = this.ranked(c.model, tier).findIndex(x => x.hotkey === hotkey);
         const key = `${groupKey(c.model, tier)}|${hotkey}`, since = this.challenges.get(key), pausedAt = this.pauses.get(key);
         return {tier, rank: rank < 0 ? null : rank + 1, of: this.ranked(c.model, tier).length,
@@ -675,7 +680,7 @@ export class PaidRostersV2 {
     if (!own.length) return null;
     const member = this.preview?.members.find(m => m.hotkey === hotkey);
     const c = (member && own.find(x => x.model === member.model)) ?? own.find(x => !qualification(x, this.o.barMs, TIERS.some(tier => this.retainsSeat(x, tier)))) ?? own[0];
-    const tier: Tier = member?.tier ?? (c.zdr ? 'zdr' : 'open');
+    const tier: Tier = member?.tier ?? (eligibleFor(c, 'zdr') ? 'zdr' : 'open');
     const early = c.model === DS1214 && (member
       ? this.preview?.targets.some(t=>t.model===DS1214 && t.launchStartedAt !== undefined)
       : c.awaitingPeer || c.launchActive);
