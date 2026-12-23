@@ -203,6 +203,35 @@ export async function alignLoadReplay(first: unknown[], observed: Position[], ba
   return comparisonEvidence(positions,observed,offset).verdict==='pass' ? {positions,resumedAfter:offset} : null;
 }
 
+/** A different GPU class may only supply affirmative evidence. Both full-batch
+ * witnesses must pass against the candidate and agree in both directions. */
+export async function crossClassReplay(observed: Position[], replay: (index: 0|1) => Promise<unknown[] | null>) {
+  const unknown = 'unconfirmed_peer_mismatch' as const;
+  const valid = (ps: Position[]) => ps.length >= 8 && ps.every(greedyFive);
+  if (!valid(observed.slice(0,12))) return unknown;
+  const first = await replay(0);
+  if (!first) return unknown;
+  const a = positionsFromChunks(first).slice(0,12);
+  if (!valid(a) || comparisonEvidence(a,observed).verdict !== 'pass') return unknown;
+  const second = await replay(1);
+  if (!second) return unknown;
+  const b = positionsFromChunks(second).slice(0,12);
+  if (!valid(b) || comparisonEvidence(b,observed).verdict !== 'pass' ||
+      comparisonEvidence(a,b).verdict !== 'pass' || comparisonEvidence(b,a).verdict !== 'pass') return unknown;
+  return first;
+}
+
+export function independentPair<T extends {hotkey:string; owner?:string; ip?:string}>(
+  peers: T[], identity: (owner:string)=>string): [T,T] | undefined {
+  for (const a of peers) {
+    if (!a.owner || !a.ip || a.ip==='unknown') continue;
+    const person = identity(a.owner);
+    const b = peers.find(x=>x.hotkey!==a.hotkey && x.owner && x.owner!==a.owner &&
+      identity(x.owner)!==person && x.ip && x.ip!=='unknown' && x.ip!==a.ip);
+    if (b) return [a,b];
+  }
+}
+
 /** Confirm a negative open-peer verdict independently. A split panel supplies no conclusive result. */
 export async function corroboratePeer(first: unknown[], observed: Position[], next: () => Promise<unknown[] | null>) {
   const thresholds = seededThresholds(DEFAULT_THRESHOLDS);

@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, beforeEach, expect, test } from 'bun:test';
 import {
-  CLASS_UNITS, LOAD, LoadTester, launchGap, comparableWitness, corroboratePeer, supportsNegativeVerdict, replayLoadBatch, alignLoadReplay, ceilingUnits, evaluateLevel, hardwareKey, ladder, parseTable, provenAt, provenLevel, provenUnits,
+  CLASS_UNITS, LOAD, LoadTester, launchGap, independentPair, crossClassReplay, comparableWitness, corroboratePeer, supportsNegativeVerdict, replayLoadBatch, alignLoadReplay, ceilingUnits, evaluateLevel, hardwareKey, ladder, parseTable, provenAt, provenLevel, provenUnits,
   type LoadTestHub, type LoadTestMiner, type Referee, type ReplayBatch, type StreamResult,
 } from '../src/load-test';
 import { memberCap, planRosterV2, rosterScoresV2, sizeTargets, unitsFor, validateV2, type TierTarget, type V2Candidate } from '../src/emissions-v2';
@@ -539,4 +539,25 @@ test('launch fingerprint checks actual load streams only on the bound solo host 
     if(mode==='valid') expect(r).toMatchObject({proven:4,units:4,conclusive:true,output_check:'pass'});
     else expect(r.conclusive && r.output_check==='pass').toBe(false);
   }
+});
+
+test('cross-class replay requires two independent owners, identities and addresses', () => {
+  const a={hotkey:'a',owner:'x',ip:'1'}, b={hotkey:'b',owner:'y',ip:'2'};
+  const id=(s:string)=>s==='alias'?'x':s;
+  for (const patch of [{owner:'x'},{owner:'alias'},{ip:'1'},{ip:'unknown'},{owner:''},{hotkey:'a'}])
+    expect(independentPair([a,{...b,...patch}],id)).toBeUndefined();
+  expect(independentPair([a,{...b,owner:'alias'},b],id)).toEqual([a,b]);
+});
+
+test('cross-class batch fallback needs both passes and mutual agreement, never supplies a negative', async () => {
+  const positions = (delta=0) => Array.from({length:12},(_,i)=>({token:String(i),
+    top:Array.from({length:5},(_,j)=>({token:String(i+j),logprob:-.5-j*.5+delta}))}));
+  const chunks = (ps:ReturnType<typeof positions>)=>ps.map(p=>({choices:[{logprobs:{content:[{token:p.token,top_logprobs:p.top}]}}]}));
+  const good=chunks(positions()), unknown='unconfirmed_peer_mismatch';
+  expect(await crossClassReplay(positions(),async()=>good)).toEqual(good);
+  for(const bad of [null,good.slice(0,7),chunks(positions(-1)),chunks(positions().map(p=>({...p,token:'wrong'})))]) {
+    for(const k of [0,1]) expect(await crossClassReplay(positions(),async i=>i===k?bad:good)).toBe(unknown);
+  }
+  expect(await crossClassReplay(positions(),async i=>chunks(positions(i===0?.35:-.35)))).toBe(unknown);
+  expect(await crossClassReplay(positions().map(p=>({...p,top:p.top.slice(0,1)})),async()=>good)).toBe(unknown);
 });

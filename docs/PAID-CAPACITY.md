@@ -101,7 +101,16 @@ Qwen load tests use randomized inventory-ledger tasks so that two runs can be co
 
 When the referee and miner have compatible token probabilities but their text diverges before eight comparable positions, the gateway can check one other stream from the same concurrency level. It selects that stream before seeing any verdict. A failed or disputed comparison cannot use a replacement. A pass still requires a full comparison. The public lookup identifies historical mismatches awaiting a corroborated re-test.
 
-The gateway uses the Kitani reference endpoint when configured, then an attested miner, then an independent open-tier peer. If an open peer disagrees, another independent reviewer must corroborate the result before the test can record **proven = 0**. Both reviewers need recent passing SSH hardware checks. At least one must match the candidate’s GPU class, and the reviewers must agree with each other for at least eight positions. An unavailable or divided panel produces an inconclusive attempt and leaves the previous conclusive result in place. A new miner earns proven units once it obtains a conclusive pass.
+The gateway uses the Kitani reference endpoint when configured, then an attested miner, then an independent open-tier peer. If an open peer disagrees, another independent reviewer must corroborate the result before the test can record **proven = 0**. Both reviewers need recent passing SSH hardware checks. For a negative verdict both must match the candidate’s GPU class, and the reviewers must agree with each other for at least eight positions. An unavailable or divided panel produces an inconclusive attempt and leaves the previous conclusive result in place. A new miner earns proven units once it obtains a conclusive pass.
+
+For Qwen4 35B batches of two to four streams, if the initial idle comparison
+does not pass and no matching GPU class is available, two independent peers
+can replay the original synthetic batch at the tested concurrency. Each must
+have passed at that width or higher on its current hardware in the past day.
+Both must match the miner and each other on at least eight comparable positions
+under the existing thresholds. Missing or conflicting cross-class evidence
+stays inconclusive. It cannot establish a failure or bypass the speed tests.
+
 
 **Proven concurrency** is the highest level that passed the checks.
 A failure that happens later, under the group's combined load, lowers an earlier pass.

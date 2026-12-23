@@ -4,7 +4,7 @@ import { SpotAudit } from './spot-audit';
 import {startLaunchWindows} from './launch';
 import { DS1214, validClass, startDeepSeekChecks } from './deepseek1214';
 import {moderateFreeBatch} from './free-moderation';
-import { CLASS_UNITS, DECODE_FLOORS, LOAD, LoadTester, comparableWitness, corroboratePeer, supportsPositiveVerdict, alignLoadReplay, replayLoadBatch, hardwareKey, parseTable, type Referee } from './load-test';
+import { CLASS_UNITS, DECODE_FLOORS, LOAD, LoadTester, independentPair, crossClassReplay, comparableWitness, corroboratePeer, supportsPositiveVerdict, alignLoadReplay, replayLoadBatch, hardwareKey, parseTable, type Referee } from './load-test';
 import { PaidRosters } from './paid-roster';
 import { SN132_TRIAL_EPOCH } from './qualification-controller';
 import { PaidRostersV2, classKey, personMap } from './roster-v2';
@@ -413,7 +413,7 @@ if (loadTable?.ok && process.env.KITANI_LOAD_TESTS !== 'off') {
       m.models.some(s => s.id === model && s.verified && !s.holding && s.max - s.active >= 2));
     if (!free.length) return null;
     const keys = [candidate, ...free.map(m => m.hotkey)];
-    const rows = await sql`SELECT h.hotkey, r.gpus FROM subnet_hardware_hosts h
+    const rows = await sql`SELECT h.hotkey, h.registered_at, r.gpus FROM subnet_hardware_hosts h
       JOIN LATERAL (SELECT ok,checked_at,gpus FROM subnet_hardware_results WHERE hotkey=h.hotkey AND mode='active'
         ORDER BY checked_at DESC LIMIT 1) r ON r.ok AND r.checked_at>=greatest(h.registered_at,now()-interval '24 hours')
       WHERE h.hotkey IN (SELECT jsonb_array_elements_text(${JSON.stringify(keys)}::text::jsonb))`;
@@ -448,6 +448,40 @@ if (loadTable?.ok && process.env.KITANI_LOAD_TESTS !== 'off') {
         // negative needs a second independent, like-for-like loaded witness.
         const peers = matching.filter(m=>!m.busy && !m.models.some(s=>s.active || s.holding) &&
           m.models.some(s=>s.id===model && s.max>=width));
+        // A lone GPU class cannot obtain a matched batch. Never replace an
+        // available same-class verdict or use a cross-class replay to penalize.
+        if (!matching.length && candidateClass && /^qwen\/qwen4-35b-a3b(?:-uncensored|-abliterated)?$/.test(model) &&
+            !ips.has('unknown') && width <= 4) {
+          const idle = free.filter(m=>classes.get(m.hotkey) && !m.busy &&
+            !m.models.some(s=>s.active || s.holding) && m.models.some(s=>s.id===model && s.max>=width));
+          if (idle.length < 2) return 'unconfirmed_peer_mismatch';
+          const proofs = await sql`SELECT DISTINCT ON (hotkey) hotkey,hardware,proven,output_check
+            FROM subnet_load_tests WHERE model=${model} AND conclusive
+              AND tested_at BETWEEN now()-interval '24 hours' AND now()
+              AND hotkey IN (SELECT jsonb_array_elements_text(${JSON.stringify(idle.map(m=>m.hotkey))}::jsonb))
+            ORDER BY hotkey,tested_at DESC,id DESC`;
+          const proven = idle.filter(m=>{
+            const hw = rows.find((x:{hotkey:string})=>x.hotkey===m.hotkey);
+            const proof = proofs.find((x:{hotkey:string})=>x.hotkey===m.hotkey);
+            return proof?.output_check==='pass' && proof.proven>=width && hw?.gpus?.every((g:any)=>g.uuid) &&
+              proof.hardware===hardwareKey(hw.registered_at,hw.gpus.map((g:any)=>g.uuid));
+          });
+          for (let i=proven.length-1;i>0;i--) {
+            const j=randomInt(i+1);
+            [proven[i],proven[j]]=[proven[j],proven[i]];
+          }
+          const pair = independentPair(proven,identity);
+          if (!pair) return 'unconfirmed_peer_mismatch';
+          const result = await crossClassReplay(observed,async index=>{
+            const p=pair[index];
+            if (hub.sessionOwner(p.hotkey)!==p.owner || hub.auditPeer(p.hotkey)!==p.ip) return null;
+            const chunks = await replay(p.hotkey);
+            return hub.sessionOwner(p.hotkey)===p.owner && hub.auditPeer(p.hotkey)===p.ip ? chunks : null;
+          });
+          console.info(JSON.stringify({event:'load_test_cross_class',model,candidate,candidateClass,width,
+            witnesses:pair.map(p=>classes.get(p.hotkey)),matched:Array.isArray(result)}));
+          return result;
+        }
         const first = peers.find(m=>m.hotkey===pick.hotkey) ?? peers[0];
         if (!first) return 'unconfirmed_peer_mismatch';
         const firstChunks = await replay(first.hotkey);
