@@ -467,3 +467,35 @@ test('416198 burns half of unused budget before caps, preserving capacity, usage
     expect(r.accounts.reduce((s,x)=>s+x.base+x.usage,r.burned)).toBe(pool);
   }
 });
+
+for (const tier of ['open','zdr'] as const) test(`${tier} reserve promotion waives sparse evidence for one renewal only`, () => {
+  const zdr = tier === 'zdr';
+  const targets = only(QWEN,tier,1,1).map(t => ({...t,p99:1}));
+  const a = cand({zdr,uptime7d:.98}), b = cand({zdr,uptime7d:.97});
+  const prior = planRosterV2(epoch,targets,[a,b]);
+  const promoted = {...b,uptime7d:1,requests:4,ttftP95Ms:null,freshLoadPass:true};
+  const previous = planRosterV2(epoch+20,targets,[a,promoted],{previous:prior});
+  expect(prior.members[1]).toMatchObject({hotkey:b.hotkey,role:'reserve'});
+  expect(previous.members[0]).toMatchObject({hotkey:b.hotkey,role:'primary'});
+  const renewal = planRosterV2(epoch+40,targets,[a,promoted],{previous,prior});
+  expect(renewal.members[0]).toMatchObject({hotkey:b.hotkey,role:'primary'});
+  expect(planRosterV2(epoch+60,targets,[a,promoted],{previous:renewal,prior:previous}).members).toHaveLength(1);
+  expect(planRosterV2(epoch+40,targets,[a,promoted],{previous}).members).toHaveLength(1);
+  for (const change of [{owner:'other'},{person:'other'},{gpus:['other']},{model:GLM},{tier:zdr?'open' as const:'zdr' as const}]) {
+    const changed = {...prior,members:[{...prior.members[1],...change}]};
+    expect(planRosterV2(epoch+40,targets,[a,promoted],{previous,prior:changed}).members).toHaveLength(1);
+  }
+  for (const patch of [{freshLoadPass:false},{uptime7d:.94},{trialOnly:true},{success:.9},{unhealthy:true},
+    {gpus:['other']},{provenSlots:1},{p95Seconds:181},{ttftP95Ms:6001},{requests:100}]) {
+    expect(planRosterV2(epoch+40,targets,[a,{...promoted,...patch}],{previous,prior}).members).toHaveLength(1);
+  }
+  const vacancy = new Set<string>();
+  const challenger = cand({zdr, uptime7d:1});
+  const key = groupKey(QWEN,tier)+'|'+challenger.hotkey;
+  const contenders = [a,promoted,challenger];
+  beatingNow(previous,contenders,undefined,vacancy);
+  expect(vacancy.has(key)).toBe(true);
+  vacancy.clear();
+  expect(beatingNow(previous,contenders,undefined,vacancy,prior).has(key)).toBe(true);
+  expect(vacancy.has(key)).toBe(false);
+});

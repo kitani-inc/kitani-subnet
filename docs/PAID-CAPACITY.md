@@ -265,13 +265,18 @@ A candidate must pass all of these checks. None of them is a ranking.
 
 A seated ZDR miner can retain its assignment when its model's ZDR p99
 concurrency is zero and customer traffic is too sparse to meet the sample
-minimum. Even with nonzero p99, a returning ZDR reserve below 100 requests
+minimum. In either Open or ZDR, a returning reserve below the request minimum
 can compete with at least 95% seven-day uptime and a passing load test within
 72 hours covering its assigned slots. Ranking and challenges still apply.
 The same hotkey, owner and verified GPU set must still qualify.
 The gateway still requires current identity, agreement, hardware, liveness and
 a passing load test. Available completion and latency evidence still applies.
-New ZDR applicants and open positions use the normal paid-request minimum.
+When a reserve becomes a primary, the same sparse-traffic waiver applies to
+one renewal decision because it happens before the first primary term starts.
+The two consecutive published terms must show reserve then primary for the
+same hotkey, operator, owner, GPU set, model and tier. A preview alone does
+not qualify. A second consecutive primary term ends this grace. The separate
+zero-demand ZDR rule still applies. New applicants must meet the normal minimum.
 
 ## Moving to the same GPU class
 

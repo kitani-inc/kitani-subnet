@@ -164,15 +164,19 @@ export function qualification(c: V2Candidate, barMs: number = V2.ttftBarMs, reta
 }
 
 /** Retention only: new entrants must qualify through paid traffic. */
-export function retainsLowDemandSeat(c: V2Candidate, target: TierTarget | undefined, previous: V2Roster | undefined) {
+export function retainsLowDemandSeat(c: V2Candidate, target: TierTarget | undefined, previous: V2Roster | undefined, prior?: V2Roster) {
   if (!target || target.model !== c.model || (target.tier === 'zdr' && !c.zdr)) return false;
   const seat = previous?.members.find(m => m.tier === target.tier && m.model === c.model && m.hotkey === c.hotkey &&
     m.owner === c.owner && m.gpus.length === c.gpus.length && m.gpus.every(gpu => c.gpus.includes(gpu)));
   if (!seat) return false;
   if (target.tier === 'zdr' && target.p99 === 0) return true;
-  // Primaries can absorb routine demand even when p99 is nonzero. Only waive
-  // missing samples for a standby that can still deliver its assigned slots.
-  return seat.role === 'reserve' && c.requests < requestMinimum(c) && c.uptime7d >= .95 &&
+  // Renewal is decided before a promoted primary gets its first day of primary traffic.
+  // Only the immediately preceding published reserve assignment supplies this grace.
+  const promoted = seat.role === 'primary' && seat.person === personOf(c) &&
+    prior?.members.some(m => m.role === 'reserve' && m.hotkey === seat.hotkey &&
+      m.model === seat.model && m.tier === seat.tier && m.owner === seat.owner && m.person === seat.person &&
+      m.gpus.length === seat.gpus.length && m.gpus.every(gpu => seat.gpus.includes(gpu)));
+  return (seat.role === 'reserve' || !!promoted) && c.requests < requestMinimum(c) && c.uptime7d >= .95 &&
     c.freshLoadPass === true && !c.trialOnly && c.provenSlots >= seat.slots;
 }
 
@@ -224,9 +228,9 @@ export type V2Roster = {policy: typeof V2_POLICY; epoch: number; preparedAt: str
  * One hotkey and one GPU hold at most one position. No per-operator cap.
  */
 export function planRosterV2(epoch: number, targets: readonly TierTarget[], candidates: readonly V2Candidate[],
-  opts: {previous?: V2Roster; ready?: ReadonlySet<string>; barMs?: number; now?: number} = {}): V2Roster {
+  opts: {previous?: V2Roster; prior?: V2Roster; ready?: ReadonlySet<string>; barMs?: number; now?: number} = {}): V2Roster {
   if (!Number.isSafeInteger(epoch) || epoch <= 0) throw Error('invalid_roster_epoch');
-  const valid = (c: V2Candidate, t: TierTarget) => !qualification(c, opts.barMs, retainsLowDemandSeat(c,t,opts.previous));
+  const valid = (c: V2Candidate, t: TierTarget) => !qualification(c, opts.barMs, retainsLowDemandSeat(c,t,opts.previous,opts.prior));
   const usedKeys = new Set<string>(), usedGpus = new Set<string>(), members: V2Member[] = [];
   const free = (c: V2Candidate) => !usedKeys.has(c.hotkey) && !c.gpus.some(g => usedGpus.has(g));
   // ZDR first (it needs verified operators), then the scarcest model.
@@ -295,13 +299,13 @@ export function planRosterV2(epoch: number, targets: readonly TierTarget[], cand
 }
 
 /** Challengers currently strictly ahead of the weakest valid incumbent of their model and tier. */
-export function beatingNow(previous: V2Roster | undefined, candidates: readonly V2Candidate[], barMs?: number, vacancy?: Set<string>) {
+export function beatingNow(previous: V2Roster | undefined, candidates: readonly V2Candidate[], barMs?: number, vacancy?: Set<string>, prior?: V2Roster) {
   const out = new Set<string>();
   if (!previous) return out;
   const valid = candidates.filter(c => !qualification(c, barMs));
   for (const t of previous.targets) {
     const was = new Set(previous.members.filter(m => m.model === t.model && m.tier === t.tier).map(m => m.hotkey));
-    const incumbents = candidates.filter(c => c.model === t.model && was.has(c.hotkey) && eligibleFor(c,t.tier) && !qualification(c,barMs,retainsLowDemandSeat(c,t,previous))).sort((a, b) => compareCandidates(a, b, t.slots));
+    const incumbents = candidates.filter(c => c.model === t.model && was.has(c.hotkey) && eligibleFor(c,t.tier) && !qualification(c,barMs,retainsLowDemandSeat(c,t,previous,prior))).sort((a, b) => compareCandidates(a, b, t.slots));
     const vacant = introductory(t) ? incumbents.length < t.primary + t.reserve : incumbents.reduce((n, c) => n + Math.min(unitsOf(c), memberCap(t)), 0) < (t.primary + t.reserve) * t.gpuUnits;
     const weakest = incumbents[incumbents.length - 1];
     // Open is a fallback for verified operators. A same-model upgrade still
