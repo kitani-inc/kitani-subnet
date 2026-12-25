@@ -1,0 +1,68 @@
+import type { SQL } from 'bun';
+import type { SpotTrace } from './spot-audit';
+
+export const driftModel = 'qwen/qwen3.8-27b-uncensored';
+type Incident = {epoch:number; miner:string; at_ms:number; evidence:string};
+type Source = (start:number,end:number)=>Incident[];
+// Settlement uses a transaction client distinct from the roster reader. Both use the same gateway audit.
+let source:Source|undefined;
+export function registerSpotEvidence(read?:Source) { source=read; }
+
+// Two calibrated RTX 5090 profiles failed with 16 identical tokens and mean
+// distance 0.684498. This is a limit for reviewing vesting, never a pass bar.
+// A 16-position comparison establishes a common prefix through position 15.
+export function isolatedSpread(evidence:string, miner:string) {
+  try {
+    const trace:SpotTrace & {version:number}=JSON.parse(evidence);
+    if (trace.version!==2 || trace.sampled!==true || trace.thresholds.overlap!==0.82 ||
+        trace.thresholds.distance!==0.5 || trace.thresholds.top1!==0.75) return false;
+    const c=trace.checks;
+    if (c.map(x=>x.source).join(',')!=='peer,retry,peer,retry,reference,mutual' || c[4].score!==null) return false;
+    if (!c[0].verifier || !c[2].verifier || new Set([miner,c[0].verifier,c[2].verifier]).size!==3 ||
+        c[0].verifier!==c[1].verifier || c[2].verifier!==c[3].verifier) return false;
+    const mutual=c[5].score;
+    return mutual?.verdict==='pass' && mutual.compared===16 && mutual.distance===0 &&
+      mutual.overlap===1 && mutual.outside===0 && c.slice(0,4).every(({score:s})=>
+        s?.verdict==='fail' && s.compared===16 && s.outside===0 && s.sampledTailBoundary===false &&
+        typeof s.distance==='number' && s.distance>0.5 && s.distance<=0.6845 &&
+        typeof s.overlap==='number' && s.overlap>=0.82 && s.overlap<=1 &&
+        s.distance===c[0].score?.distance && s.overlap===c[0].score?.overlap);
+  } catch { return false; }
+}
+
+// Read-only join of private gateway audit and signed history. Never edit a
+// check or award credits for the failed epoch. Missing evidence keeps the gate.
+export async function reviewSpreadHistory(sql:SQL,start:number,end:number,
+  signed:Map<number,Record<string,{uptime:number;gated:boolean}>>) {
+  const read=source;
+  if (!read) return;
+  const incidents=read(start,end).filter(r=>{
+    const stat=signed.get(r.epoch)?.[r.miner];
+    return stat?.gated && stat.uptime===1 && isolatedSpread(r.evidence,r.miner);
+  }).map(({epoch,miner,at_ms})=>({epoch,miner,at_ms}));
+  if (!incidents.length) return;
+  const results=await sql`
+    SELECT c.hotkey,c.epoch FROM jsonb_to_recordset(${JSON.stringify(incidents)}::text::jsonb)
+      AS a(epoch bigint,miner text,at_ms bigint)
+    JOIN subnet_checks c ON c.epoch=a.epoch AND c.hotkey=a.miner
+    WHERE c.kind='spot' AND NOT c.ok AND c.model=${driftModel}
+      AND c.detail='verifiers_confirmed_mismatch'
+      AND abs(extract(epoch FROM c.created_at)*1000-a.at_ms)<=2000
+      AND NOT EXISTS (SELECT 1 FROM subnet_checks bad WHERE bad.hotkey=c.hotkey AND NOT bad.ok
+        AND bad.id<>c.id AND (bad.epoch=c.epoch OR
+        bad.created_at BETWEEN c.created_at-interval '7 days' AND c.created_at+interval '1 hour'))
+      AND EXISTS (SELECT 1 FROM subnet_hardware_results h WHERE h.hotkey=c.hotkey AND h.ok
+        AND h.mode='active' AND h.checked_at BETWEEN c.created_at-interval '6 hours' AND c.created_at
+        AND jsonb_array_length(h.gpus)=1 AND h.gpus->0->>'class'='rtx5090')
+      AND EXISTS (SELECT 1 FROM subnet_checks prev WHERE prev.hotkey=c.hotkey AND prev.ok
+        AND prev.kind='spot' AND prev.model=c.model
+        AND prev.created_at BETWEEN c.created_at-interval '7 days' AND c.created_at)
+      AND EXISTS (SELECT 1 FROM subnet_checks good WHERE good.hotkey=c.hotkey AND good.ok
+        AND good.kind='verify' AND good.model=c.model AND coalesce(good.detail,'') NOT LIKE 'admission:%'
+        AND good.created_at>c.created_at AND good.created_at<=c.created_at+interval '6 hours'
+        GROUP BY good.hotkey HAVING count(*)>=3 AND max(good.created_at)-min(good.created_at)>=interval '1 hour')`;
+  for(const row of results) {
+    const stat=signed.get(Number(row.epoch))?.[row.hotkey];
+    if (stat) stat.gated=false;
+  }
+}

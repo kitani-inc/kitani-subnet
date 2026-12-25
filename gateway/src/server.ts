@@ -1,3 +1,4 @@
+import { driftModel, registerSpotEvidence } from './spot-vesting';
 import { RejectionAudit, type Rejection, type Outcome as RejectionOutcome } from './rejection-audit';
 import { scheduleLiveness } from './liveness-schedule';
 import { SpotAudit } from './spot-audit';
@@ -287,6 +288,8 @@ let spotAudit: SpotAudit | undefined;
 if (config.production) {
   try {
     spotAudit = new SpotAudit('/var/lib/kitani-capacity/spot-audit.sqlite');
+    const evidence=spotAudit;
+    registerSpotEvidence((start,end)=>evidence.spreadIncidents(driftModel,start,end));
     setInterval(() => {
       try { spotAudit?.sweep(); } catch { console.warn('spot_audit_cleanup_failed'); }
     }, 3_600_000).unref();

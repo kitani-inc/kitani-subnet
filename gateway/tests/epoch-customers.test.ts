@@ -116,3 +116,50 @@ test('restart reviews preserve only clean, reviewed streaks and leave signed upt
   for(const k of keys) expect(cleanStreak(k,reviewed!,[])).toBe(k==='clean'?1:0);
   expect((await sql`SELECT payload FROM subnet_epochs WHERE epoch=${epoch}`)[0].payload).toBe(payload);
 });
+
+test('isolated sampled spread restores only vesting after independent evidence and repeated recovery', async()=>{
+  const {readVestingHistory}=await import('../src/roster-v2');
+  const {registerSpotEvidence,isolatedSpread,driftModel}=await import('../src/spot-vesting');
+  const {SpotAudit}=await import('../src/spot-audit');
+  const epoch=420000, at=Date.now()-3*3600000, audit=new SpotAudit(':memory:',()=>at);
+  const score={verdict:'fail' as const,compared:16,overlap:.8333,distance:.6303,outside:0,sampledTailBoundary:false};
+  const trace={model:driftModel,miner:'miner',sampled:true,thresholds:{top1:.75,overlap:.82,distance:.5},
+    checks:[...['x','y'].flatMap(verifier=>[{source:'peer' as const,verifier,score},{source:'retry' as const,verifier,score}]),
+      {source:'reference' as const,score:null},
+      {source:'mutual' as const,score:{...score,verdict:'pass' as const,overlap:1,distance:0}}]};
+  audit.record(epoch,trace,'miner_caught');
+  const rows=()=>audit.spreadIncidents(driftModel,epoch,epoch+1);
+  const evidence=JSON.parse(rows()[0].evidence);
+  expect(isolatedSpread(rows()[0].evidence,'miner')).toBe(true);
+  for(const patch of [{distance:.69},{overlap:.8},{outside:1},{compared:15},{distance:null},{verdict:'short'}]){
+    const copy=structuredClone(evidence);
+    for(const c of copy.checks.slice(0,4))Object.assign(c.score,patch);
+    expect(isolatedSpread(JSON.stringify(copy),'miner')).toBe(false);
+  }
+  for(const edit of [(x:any)=>x.sampled=false,(x:any)=>x.checks.push({source:'third_peer',score}),
+    (x:any)=>x.checks[4].score=score,(x:any)=>x.checks[5].score.distance=.01,(x:any)=>x.checks[0].verifier='y']){
+    const copy=structuredClone(evidence);edit(copy);
+    expect(isolatedSpread(JSON.stringify(copy),'miner')).toBe(false);
+  }
+  const payload=JSON.stringify({stats:{miner:{uptime:1,gated:true}}});
+  await sql`INSERT INTO subnet_epochs(epoch,payload,signature) VALUES(${epoch},${payload},'x')`;
+  const check=async(kind:string,detail:string,minutes:number,ok=true)=>sql`INSERT INTO subnet_checks
+    (epoch,hotkey,kind,ok,detail,model,created_at) VALUES(${epoch},'miner',${kind},${ok},${detail},${driftModel},${new Date(at+minutes*60000)})`;
+  await check('spot','pass',-30);
+  await check('spot','verifiers_confirmed_mismatch',0,false);
+  const gated=async()=>sql.begin(async tx=>(await readVestingHistory(tx,epoch+1,1))[0]?.miner.gated);
+  registerSpotEvidence(rows);
+  try{
+    await check('verify','admission:pass',1);
+    await check('verify','pass',5);await check('verify','pass',30);
+    expect(await gated()).toBe(true);
+    await check('verify','pass',70);
+    expect(await gated()).toBe(true);
+    await sql`INSERT INTO subnet_hardware_results(hotkey,mode,ok,gpus,trigger,checked_at)
+      VALUES('miner','active',true,'[{"class":"rtx5090"}]','test',${new Date(at-60000)})`;
+    expect(await gated()).toBe(false);
+    await check('spot','verifiers_confirmed_mismatch',4,false);
+    expect(await gated()).toBe(true);
+    expect((await sql`SELECT payload FROM subnet_epochs WHERE epoch=${epoch}`)[0].payload).toBe(payload);
+  }finally{registerSpotEvidence();audit.close();}
+});

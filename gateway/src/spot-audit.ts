@@ -57,5 +57,10 @@ export class SpotAudit {
     const id=Number(lastInsertRowid);
     if(id>limit) this.db.query('DELETE FROM spot_audit WHERE id<=?').run(id-limit);
   }
+  spreadIncidents(model:string,start:number,end:number) {
+    return this.db.query<{epoch:number;miner:string;at_ms:number;evidence:string},[string,number,number]>(
+      "SELECT epoch,miner,at_ms,evidence FROM spot_audit WHERE outcome='miner_caught' AND model=? AND epoch>=? AND epoch<?"
+    ).all(model,start,end);
+  }
   close() { this.db.close(); }
 }

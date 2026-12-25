@@ -477,6 +477,16 @@ incidents, an operator can bridge a vesting gap only for an ungated miner with a
 nine successful probes, repeated admissions and no failed checks that epoch. This affects streak
 continuity only. Signed scores, rankings and settled payments stay unchanged.
 
+For Qwen3.8 on RTX 5090, the gateway can preserve vesting continuity for an isolated
+distance-only mismatch within the variation reproduced on its calibrated references.
+The private audit must show full-length sampled comparisons, matching peer scores on
+both retries, no out-of-set tokens, and no separate reference or third-peer verdict.
+The signed epoch must have full uptime. A prior successful spot check, recent active
+hardware verification and three subsequent model rechecks spanning at least an hour
+are required. Missing evidence, repeated failures or another failure in the same
+epoch prevent the correction. This does not clear the original gate, change verifier
+eligibility, rewrite a published roster or issue a payment for the failed epoch.
+
 `streak_h` is the number of consecutive outage-free epochs ending at `E`, counted from the signed epochs.
 `V = ceil(72 h / epoch) = 60` epochs.
 

@@ -1,3 +1,4 @@
+import { reviewSpreadHistory } from './spot-vesting';
 import { POLICY_START, STABLE } from './rollout';
 import { DS1214, validHardware } from './deepseek1214';
 import { DS_LAUNCH, inLaunch, launchInfo, launchStart } from './deepseek-launch';
@@ -87,6 +88,8 @@ export async function readVestingHistory(sql: SQL, epoch: number, lookback: numb
     const stat = signed.get(Number(r.epoch))?.[r.hotkey];
     if (stat?.gated) stat.gated = false;
   }
+  try { await reviewSpreadHistory(sql,start,epoch,signed); }
+  catch { console.warn('spot_vesting_review_unavailable'); }
   return Array.from({length: lookback}, (_, i) => signed.get(epoch - 1 - i) ?? null);
 }
 
