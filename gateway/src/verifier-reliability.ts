@@ -86,11 +86,11 @@ export class VerifierReliability {
   }
   // Limit by owner, so adding keys doesn't increase rotation share. In thin
   // pools keep eligible fallbacks rather than dropping verification coverage.
-  busyOwners(model:string, owner:(key:string)=>string) {
+  rotationCounts(model:string, owner:(key:string)=>string) {
     const panels=this.panels.get(model)??[];
     const counts=new Map<string,number>();
     for (const {keys} of panels.filter(p=>p.at>this.now()-7*DAY).slice(-99)) for (const o of new Set(keys.map(owner))) counts.set(o,(counts.get(o)??0)+1);
-    return new Set([...counts].filter(([,n])=>n>=40).map(([o])=>o));
+    return counts;
   }
   async exclusive(model:string,key:string,fn:()=>Promise<void>) {
     const id=model+'|'+key;

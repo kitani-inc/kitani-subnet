@@ -7,7 +7,7 @@ import { agreement, MIN_SPOT_POSITIONS, DEFAULT_THRESHOLDS, greedy, minerRequest
 
 /**
  * Spot checks: a random share of real requests is re-run by another miner (a "verifier") and the
- * token distributions compared. Verifiers are long-running miners with a clean record, chosen by the
+ * token distributions compared. Verifiers are long-running miners with qualifying histories, chosen by the
  * gateway at random; they never pick their work, never check themselves or a miner on their IP, and
  * never learn whose reply they are checking. Verifiers start idle and competing work cancels
  * their replay. A mismatch is retried on the same verifier when idle:
@@ -31,7 +31,7 @@ import { agreement, MIN_SPOT_POSITIONS, DEFAULT_THRESHOLDS, greedy, minerRequest
  * spot checks, so a verifier cannot tell which of its checks are being graded.
  */
 export interface SpotStore {
-  /** Long-running (≥ minimum age) with no failed spot/verifier/verify check in the lookback window. */
+  /** Long-running (≥ minimum age) with no unresolved integrity failures. */
   eligible(hotkey: string): Promise<boolean>;
   record(hotkey: string, kind: 'spot' | 'verifier', ok: boolean, model: string, detail?: string): Promise<void>;
   credit(hotkey: string, model: string): Promise<void>;
@@ -91,9 +91,17 @@ export class SpotChecker {
     };
     const out: string[] = [];
     const policy=this.o.reliability;
-    const busy=policy?.busyOwners(model,k=>this.o.hub.ownerOf(k));
+    const counts=policy?.rotationCounts(model,k=>this.o.hub.ownerOf(k));
     const ordered=shuffle([...groups.entries()]);
-    if (busy?.size) ordered.sort(([a],[b])=>Number(busy.has(a))-Number(busy.has(b)));
+    // Keep the random draw below the cap and for ties. If the pool is
+    // thin, exhaust the least-used eligible owners first, including for seat #2.
+    if (counts?.size) {
+      const priority = (owner:string) => {
+        const n = counts.get(owner) ?? 0;
+        return n < 40 ? 0 : n;
+      };
+      ordered.sort(([a],[b])=>priority(a)-priority(b));
+    }
     const usedIps=new Set<string>();
     for (const [,keys] of ordered) {
       for (const peer of shuffle(keys)) {

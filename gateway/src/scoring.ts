@@ -169,13 +169,33 @@ export class Epochs {
     return { end, rows: rows.map((r: {hour: number; model: string; requests: number}) => ({ at: Number(r.hour) * hour, model: String(r.model), requests: Number(r.requests) })) };
   }
 
-  // SpotStore: spot-check verifiers must be long-running with a clean record.
+  // Only spot voting eligibility changes. Preserve every original check and gate.
   async eligible(hotkey: string, minAgeMs = 7 * 86_400_000, lookbackMs = 30 * 86_400_000) {
-    const [row] = await this.sql`SELECT MIN(created_at) AS first_seen,
-        COUNT(*) FILTER (WHERE NOT ok AND kind <> 'liveness' AND COALESCE(detail,'') NOT LIKE 'admission:%' AND created_at > ${new Date(this.now() - lookbackMs)}
-          AND NOT EXISTS (SELECT 1 FROM subnet_verifier_reviews r WHERE r.check_id=c.id AND c.kind='verifier' AND c.detail='disagreed_with_majority'))::int AS failures
-      FROM subnet_checks c WHERE hotkey=${hotkey}`;
-    return !!row?.first_seen && new Date(row.first_seen).getTime() <= this.now() - minAgeMs && Number(row.failures) === 0;
+    const now = this.now();
+    const [row] = await this.sql`
+      WITH history AS (
+        SELECT min(created_at) AS first_seen,
+          count(*) FILTER (WHERE NOT ok AND kind <> 'liveness' AND COALESCE(detail,'') NOT LIKE 'admission:%'
+            AND created_at > ${new Date(now - lookbackMs)}
+            AND NOT EXISTS (SELECT 1 FROM subnet_verifier_reviews r WHERE r.check_id=c.id
+              AND c.kind='verifier' AND c.detail='disagreed_with_majority')) AS failures,
+          max(created_at) FILTER (WHERE NOT ok AND kind='hardware'
+            AND detail IN ('hardware:ssh_failed','hardware:proof_failed:insufficient_free_vram')
+            AND created_at > ${new Date(now - lookbackMs)}) AS incident
+        FROM subnet_checks c WHERE hotkey=${hotkey}
+      )
+      SELECT first_seen, CASE
+        WHEN failures=0 THEN true
+        WHEN failures=1 AND incident <= ${new Date(now - 72 * 3_600_000)} THEN (
+          SELECT max(created_at) FILTER (WHERE kind='hardware' AND detail='hardware:pass')
+               - min(created_at) FILTER (WHERE kind='hardware' AND detail='hardware:pass') >= interval '1 hour'
+            AND bool_or(kind='verify' AND COALESCE(detail,'') NOT LIKE 'admission:%')
+          FROM subnet_checks WHERE hotkey=${hotkey} AND ok AND kind IN ('hardware','verify')
+            AND created_at > history.incident AND created_at <= ${new Date(now)}
+        )
+        ELSE false END AS eligible
+      FROM history`;
+    return !!row?.first_seen && new Date(row.first_seen).getTime() <= now - minAgeMs && row.eligible === true;
   }
   async record(hotkey: string, kind: 'spot' | 'verifier', ok: boolean, model: string, detail?: string) {
     await this.recordCheck(hotkey, kind, ok, model, detail);

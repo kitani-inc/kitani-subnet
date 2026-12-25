@@ -64,7 +64,7 @@ A share of real requests (default 3%) is re-run greedily by a **verifier** miner
 `agreement()` (`gateway/src/verify.ts`): the miner's token must be in the verifier's top-5 at each
 compared position, up to the first divergence.
 
-- Verifiers: ≥ 7 days of history, no failed non-liveness check in 30 days, never the same miner or IP;
+- Verifiers: ≥ 7 days of history, 30 days clear of integrity failures, never the same miner or IP;
   private requests only go to private-tier verifiers. The verifier does not learn whose output it checks.
 - Disagreement escalates: second verifier, then the Kitani reference endpoint. Without a reference,
   Qwen4 35B A3B disagreements remain unconfirmed. For other models, including Qwen3.8,
@@ -88,8 +88,16 @@ compared position, up to the first divergence.
 
 For each model the gateway prefers owners who appeared on fewer than 40 of the last
 99 customer verification panels in the past seven days. With limited independent
-coverage an eligible owner may exceed 40%. Both voters must use separate owners and
+coverage an eligible owner may exceed 40%. Among owners at or above
+the target the fewest recent appearances come first, with random ties. Both voters must use separate owners and
 network addresses. Private traffic stays within its existing tier.
+
+One isolated SSH connection failure or insufficient-free-VRAM hardware proof
+in the 30-day window can stop blocking verification after 72 hours. It must be
+the only counted failure, with two later successful hardware checks at least an
+hour apart and a later successful model recheck. Admission alone is insufficient.
+Repeated or mixed failures keep the original exclusion. This changes voter
+eligibility only and preserves all signed checks, rewards and vesting rules.
 
 A peer split is symmetric. It selects neither peer as the guilty party. At least
 70% disagreement over 20 or more conclusive pair comparisons triggers additional

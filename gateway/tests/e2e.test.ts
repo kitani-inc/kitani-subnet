@@ -1482,3 +1482,25 @@ for(const mode of ['independent','owner','host','unknown','mixed','served']) tes
     }
   }finally{pick.mockRestore();}
 });
+
+test('only an isolated 72h SSH or free VRAM failure with proven recovery can resume voting', async () => {
+  const at = (hours:number) => new Date(clock-hours*3_600_000);
+  const ssh='hardware:ssh_failed', vram='hardware:proof_failed:insufficient_free_vram';
+  for (const [id,detail,expected] of [
+    ['ssh',ssh,true],['vram',vram,true],['recent',ssh,false],['young',ssh,false],
+    ['mixed',ssh+',gpu_claimed_by_another_hotkey',false],['other','hardware:ssh_timeout',false],
+    ['spot',ssh,false],['repeat',vram,false],['admission',ssh,false],
+    ['early',ssh,false],['close',ssh,false],['unverified',ssh,false],
+  ] as const) {
+    const h='recover-'+id;
+    await sql`INSERT INTO subnet_checks(hotkey,epoch,kind,ok,detail,created_at) VALUES
+      (${h},1,'liveness',true,'pass',${at(id==='young'?120:192)}),
+      (${h},1,'hardware',false,${detail},${at(id==='recent'?71.99:72)}),
+      (${h},1,'hardware',true,'hardware:pass',${at(id==='early'?74:id==='close'?1.5:2)}),
+      (${h},1,'hardware',true,'hardware:pass',${at(1)}),
+      (${h},1,'verify',true,${id==='admission'?'admission:pass':'pass'},${at(id==='unverified'?73:3)})`;
+    if (id==='spot'||id==='repeat') await sql`INSERT INTO subnet_checks(hotkey,epoch,kind,ok,detail,created_at)
+      VALUES (${h},1,${id==='spot'?'spot':'hardware'},false,${id==='spot'?'verifiers_confirmed_mismatch':ssh},${at(96)})`;
+    expect([id,await epochs.eligible(h)]).toEqual([id,expected]);
+  }
+});

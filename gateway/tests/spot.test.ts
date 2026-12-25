@@ -545,9 +545,28 @@ test('rotation does not count retries, expired comparisons, or short traces as n
       {source:'known',verifier:'V2',score:controlScore(false)}]});
   }
   expect(a.reliability.status('m','V2')).toMatchObject({pairs:40,controls:40,review:false});
-  expect(a.reliability.busyOwners('m',()=> 'same').size).toBe(1);
+  expect(a.reliability.rotationCounts('m',()=> 'same').size).toBe(1);
   now+=7*86400000;
   expect(a.reliability.status('m','V2')).toMatchObject({pairs:0,controls:0,audit:false});
-  expect(a.reliability.busyOwners('m',()=> 'same').size).toBe(0);
+  expect(a.reliability.rotationCounts('m',()=> 'same').size).toBe(0);
+  a.close();
+});
+
+test('saturated owner rotation chooses the least-used eligible pair and keeps IP separation',async()=>{
+  const a=new ReliabilityAudit(':memory:');
+  for(let i=0;i<99;i++) {
+    const keys=i<44?['V1','V2']:i<79?['V1','V3']:['V2','V3'];
+    a.reliability.observe('m',{checks:keys.map(verifier=>({source:'peer',verifier,score:null}))});
+  }
+  const hub=fakeHub({V1:'real',V2:'real',V3:'real'},['V1','V2','V3']);
+  hub.auditPeer=(k:string)=>k;
+  const s=fakeStore();
+  const checker=new SpotChecker({hub,store:s.store,rate:1,knownAnswerRate:0,random:()=>.999,
+    fingerprints:new Map(),reliability:a.reliability});
+  expect(await checker.check('m',req,'M','open',gen('cheap'))).toBe('miner_caught');
+  expect(s.credits).toEqual(['V3','V2']);
+  hub.auditPeer=(k:string)=>k==='V2'?'V3':k;
+  expect(await checker.check('m',req,'M','open',gen('cheap'))).toBe('miner_caught');
+  expect(s.credits.slice(-2)).toEqual(['V3','V1']);
   a.close();
 });
