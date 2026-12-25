@@ -312,7 +312,7 @@ const reviewReference = reviewUrl && reviewKey ? async (body: Record<string,unkn
   }
   return out;
 } : undefined;
-const spot = new SpotChecker({ reviewReference, audit: (trace,outcome) => spotAudit?.record(epochs.current(),trace,outcome), hub, store: epochs, fingerprints, rate: config.spotRate, knownAnswerRate: config.knownAnswerRate,
+const spot = new SpotChecker({ reliability:spotAudit?.reliability, reviewReference, audit: (trace,outcome) => spotAudit?.record(epochs.current(),trace,outcome), hub, store: epochs, fingerprints, rate: config.spotRate, knownAnswerRate: config.knownAnswerRate,
   reference, log: e => console.log(JSON.stringify(e)), onCaught: (miner, model) => hub.penalize(miner, model, 'spot_check_failed'),
   onOutcome: (outcome, model, tier) => metrics.inc('kitani_subnet_spot_checks_total', { outcome, model, tier }) });
 const minerUids = registryDisabled ? undefined : async () => {

@@ -440,3 +440,114 @@ test('Qwen3.8 independent review records conflicting evidence without changing e
     } else expect(review).toBeUndefined();
   }
 });
+
+import { SpotAudit as ReliabilityAudit } from '../src/spot-audit';
+import { mkdtempSync,rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+const controlScore=(pass:boolean)=>({pass,compared:16,overlap:pass?1:0,distance:pass?0:2});
+function control(a:ReliabilityAudit, pass:boolean, n:number, key='V1') {
+  a.record(1,{model:'m',miner:'M',sampled:false,thresholds:fp.thresholds,checks:[
+    {source:'control',verifier:key,probeTag:n.toString(16).padStart(16,'0'),score:controlScore(pass)}]},'control');
+}
+function split(a:ReliabilityAudit,fail=true) {
+  a.reliability.observe('m',{checks:[
+    {source:'peer',verifier:'V1',score:null},{source:'peer',verifier:'V2',score:null},
+    {source:'mutual',score:{...controlScore(true),verdict:fail?'fail':'pass'}}]});
+}
+test('pair disagreement schedules control only, skips shorts and never attributes a vote to either side',()=>{
+  const a=new ReliabilityAudit(':memory:');
+  for(let i=0;i<19;i++) split(a,i<14);
+  expect(a.reliability.status('m','V1').audit).toBe(false);
+  split(a,false);
+  for(let i=0;i<40;i++) split(a);
+  for(const key of ['V1','V2']) expect(a.reliability.status('m',key)).toMatchObject({audit:true,suspended:false,review:false});
+  expect(a.reliability.status('other','V1').audit).toBe(false);
+  a.close();
+});
+test('temporary hold persists, expires only after cooldown and three distinct controls, never resets on restart',()=>{
+  const dir=mkdtempSync(join(tmpdir(),'reliability-')), file=join(dir,'test.sqlite');
+  let now=Date.now();
+  const open=()=>new ReliabilityAudit(file,()=>now);
+  let a=open();
+  try {
+    for(let i=0;i<20;i++) control(a,i>=14,i);
+    expect(a.reliability.status('m','V1')).toMatchObject({review:true,suspended:false});
+    for(let i=20;i<30;i++) control(a,false,i);
+    expect(a.reliability.status('m','V1')).toMatchObject({suspended:true,audit:false});
+    a.close(); now+=86400001; a=open();
+    expect(a.reliability.status('m','V1')).toMatchObject({suspended:true,audit:true});
+    control(a,true,1);control(a,true,1);control(a,true,2);
+    expect(a.reliability.status('m','V1').suspended).toBe(true);
+    control(a,false,3);
+    expect(a.reliability.status('m','V1').audit).toBe(false);
+    now+=86400001;
+    for(let i=0;i<3;i++) control(a,true,i);
+    a.close();a=open();
+    expect(a.reliability.status('m','V1')).toMatchObject({suspended:false,review:false,controls:0});
+  }finally{a.close();rmSync(dir,{recursive:true,force:true});}
+});
+test('a flagged verifier cannot clear a fraudulent response or supply the deciding vote',async()=>{
+  for (const third of [true,false]) {
+    const a=new ReliabilityAudit(':memory:');
+    for(let i=0;i<20;i++) control(a,false,i);
+    const hub=fakeHub({V1:'cheap',V2:'real',V3:'real'},third?['V1','V2','V3']:['V1','V2']);
+    hub.auditPeer=(k:string)=>k;
+    const s=fakeStore();
+    const checker=new SpotChecker({hub,store:s.store,rate:1,knownAnswerRate:0,random:()=>.999,
+      fingerprints:new Map(),reliability:a.reliability});
+    expect(await checker.check('m',req,'M','open',gen('cheap'))).toBe(third?'miner_caught':'unconfirmed');
+    expect(hub.calls).not.toContain('V1');
+    expect(s.credits).toEqual(third?['V2','V3']:[]);
+    a.close();
+  }
+});
+test('owner rotation prefers independent alternatives but retains thin pool coverage',async()=>{
+  const a=new ReliabilityAudit(':memory:');
+  for(let i=0;i<40;i++) split(a,false);
+  for(const keys of [['V1','V2','V3','V4'],['V1','V2']]) {
+    const hub=fakeHub({V1:'real',V2:'real',V3:'real',V4:'real'},keys);
+    hub.auditPeer=(k:string)=>k;
+    const s=fakeStore();
+    const checker=new SpotChecker({hub,store:s.store,rate:1,knownAnswerRate:0,random:()=>.999,
+      fingerprints:new Map(),reliability:a.reliability});
+    expect(await checker.check('m',req,'M','open',gen('cheap'))).toBe('miner_caught');
+    expect(s.credits).toEqual(keys.slice(-2));
+  }
+  a.close();
+});
+
+test('supplemental controls are separate from customer work, never credit or penalize, and honor the tier',async()=>{
+  const a=new ReliabilityAudit(':memory:');
+  for(let i=0;i<20;i++) split(a);
+  const hub=fakeHub({V1:'real'},['V1']);
+  hub.peers=(_:string,__:string,tier:string,idle:boolean)=>tier==='private' && idle?['V1']:[];
+  const s=fakeStore();
+  const checker=new SpotChecker({hub,store:s.store,rate:1,knownAnswerRate:0,random:()=>0,
+    fingerprints:new Map([['m',fp]]),reliability:a.reliability,
+    audit:(trace,outcome)=>a.record(1,trace,outcome)});
+  await (checker as any).extraControl('m','M','private');
+  expect(a.reliability.status('m','V1').controls).toBe(1);
+  expect(s.credits).toEqual([]);
+  expect(s.records).toEqual([]);
+  a.close();
+});
+
+test('rotation does not count retries, expired comparisons, or short traces as new evidence',()=>{
+  let now=Date.now();
+  const a=new ReliabilityAudit(':memory:',()=>now);
+  for(let i=0;i<40;i++){
+    split(a);
+    a.reliability.observe('m',{checks:[
+      {source:'peer',verifier:'V1',score:null},{source:'peer',verifier:'V2',score:null},
+      {source:'mutual',score:{...controlScore(true),verdict:'short'}},
+      {source:'known',verifier:'V2',score:controlScore(true)},
+      {source:'known',verifier:'V2',score:controlScore(false)}]});
+  }
+  expect(a.reliability.status('m','V2')).toMatchObject({pairs:40,controls:40,review:false});
+  expect(a.reliability.busyOwners('m',()=> 'same').size).toBe(1);
+  now+=7*86400000;
+  expect(a.reliability.status('m','V2')).toMatchObject({pairs:0,controls:0,audit:false});
+  expect(a.reliability.busyOwners('m',()=> 'same').size).toBe(0);
+  a.close();
+});

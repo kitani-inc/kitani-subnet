@@ -1,3 +1,4 @@
+import { VerifierReliability } from './verifier-reliability';
 import { Database } from 'bun:sqlite';
 import type { Outcome } from './spot';
 import type { Thresholds } from './verify';
@@ -8,9 +9,9 @@ export type SpotScore = {
 };
 export type SpotTrace = {
   model: string; miner: string; sampled: boolean; thresholds: Thresholds;
-  checks: {source: 'peer'|'retry'|'mutual'|'reference'|'known'|'third_peer'|'independent_reference'|'review_vs_peer'; verifier?: string; score: SpotScore|null}[];
+  checks: {source: 'peer'|'retry'|'mutual'|'reference'|'known'|'control'|'third_peer'|'independent_reference'|'review_vs_peer'; verifier?: string; probeTag?:string; score: SpotScore|null}[];
 };
-export type SpotResult = Outcome|'error';
+export type SpotResult = Outcome|'error'|'control';
 const retention = 14 * 86_400_000;
 const limit = 50_000;
 
@@ -18,13 +19,15 @@ const limit = 50_000;
 function project(trace: SpotTrace) {
   const {top1,overlap,distance} = trace.thresholds;
   return JSON.stringify({version:2, sampled:trace.sampled, thresholds:{top1,overlap,distance},
-    checks:trace.checks.map(({source, verifier, score})=>({source, verifier,
+    checks:trace.checks.map(({source, verifier, score, probeTag})=>({source, verifier,
+      probeTag:source==='control' && /^[a-f0-9]{16}$/.test(probeTag??'') ? probeTag : undefined,
       score:score && {verdict:score.verdict, pass:score.pass, compared:score.compared, overlap:score.overlap,
         distance:score.distance, outside:score.outside, sampledTailBoundary:score.sampledTailBoundary}}))});
 }
 
 /** Private, bounded storage on the gateway's persistent capacity volume. */
 export class SpotAudit {
+  readonly reliability: VerifierReliability;
   private db: Database;
   private nextSweep = 0;
   constructor(path:string, private now = Date.now) {
@@ -39,6 +42,7 @@ export class SpotAudit {
       CREATE INDEX IF NOT EXISTS spot_audit_miner ON spot_audit(miner,at_ms);
       CREATE INDEX IF NOT EXISTS spot_audit_time ON spot_audit(at_ms);`);
     this.sweep();
+    this.reliability = new VerifierReliability(this.db,now);
   }
   sweep() {
     const now=this.now();
@@ -49,6 +53,7 @@ export class SpotAudit {
     if(this.now()>=this.nextSweep) this.sweep();
     const {lastInsertRowid}=this.db.query('INSERT INTO spot_audit(at_ms,epoch,model,miner,outcome,evidence) VALUES(?,?,?,?,?,?)')
       .run(this.now(),epoch,trace.model,trace.miner,outcome,project(trace));
+    this.reliability.observe(trace.model,trace);
     const id=Number(lastInsertRowid);
     if(id>limit) this.db.query('DELETE FROM spot_audit WHERE id<=?').run(id-limit);
   }

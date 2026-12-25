@@ -84,6 +84,30 @@ compared position, up to the first divergence.
   A reviewed legacy single-probe failure may be excluded from future vesting history
   by an explicit operator review. Signed epochs and past awards remain immutable.
 
+## Verifier reliability
+
+For each model the gateway prefers owners who appeared on fewer than 40 of the last
+99 customer verification panels in the past seven days. With limited independent
+coverage an eligible owner may exceed 40%. Both voters must use separate owners and
+network addresses. Private traffic stays within its existing tier.
+
+A peer split is symmetric. It selects neither peer as the guilty party. At least
+70% disagreement over 20 or more conclusive pair comparisons triggers additional
+randomized fingerprint audits. The gateway also requests a separate non-voting
+review of peer-only penalties involving a monitored voter where available.
+These additional controls do not grant credit, alter customer output, change
+a miner's qualification or count missing results as failures.
+
+For attributable evidence, the gateway counts the first scored result per
+hidden fingerprint check. At 70% failures over at least 20 such checks it
+replaces that voter before adjudication. A peer penalty still requires two
+other eligible voters. A trusted deciding reference keeps its normal authority.
+At 80% over at least 30 checks the verifier loses voting privileges for the model
+for at least 24 hours, then must pass three distinct randomized probes. A failed
+recovery probe restarts the hold. Holds survive gateway restarts. Existing
+confirmed verification failures and other eligibility rules remain in effect.
+Historical rosters, vesting and credits are unchanged.
+
 ## 5. Scoring and epochs
 
 Epoch = `360 × 12 s` wall clock. **gate = 0** if, in the epoch, the hotkey failed attestation, model
