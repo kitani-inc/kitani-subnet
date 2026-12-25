@@ -1,8 +1,9 @@
+import { borderlineFirst } from './sampled-first';
 import type { SQL } from 'bun';
 import type { SpotTrace } from './spot-audit';
 
 export const driftModel = 'qwen/qwen3.8-27b-uncensored';
-type Incident = {epoch:number; miner:string; at_ms:number; evidence:string};
+type Incident = {model:string; epoch:number; miner:string; at_ms:number; evidence:string};
 type Source = (start:number,end:number)=>Incident[];
 // Settlement uses a transaction client distinct from the roster reader. Both use the same gateway audit.
 let source:Source|undefined;
@@ -14,7 +15,7 @@ export function registerSpotEvidence(read?:Source) { source=read; }
 export function isolatedSpread(evidence:string, miner:string) {
   try {
     const trace:SpotTrace & {version:number}=JSON.parse(evidence);
-    if (trace.version!==2 || trace.sampled!==true || trace.thresholds.overlap!==0.82 ||
+    if ((trace.version!==2 && trace.version!==3) || trace.sampled!==true || trace.thresholds.overlap!==0.82 ||
         trace.thresholds.distance!==0.5 || trace.thresholds.top1!==0.75) return false;
     const c=trace.checks;
     if (c.map(x=>x.source).join(',')!=='peer,retry,peer,retry,reference,mutual' || c[4].score!==null) return false;
@@ -36,16 +37,27 @@ export async function reviewSpreadHistory(sql:SQL,start:number,end:number,
   signed:Map<number,Record<string,{uptime:number;gated:boolean}>>) {
   const read=source;
   if (!read) return;
-  const incidents=read(start,end).filter(r=>{
+  // V2 did not record the expanded check. Require later real spot and
+  // hardware passes as well as the normal clean history and model rechecks.
+  // Never apply this historical rule to a failed live expanded check.
+  const incidents=read(start,end).flatMap(r=>{
     const stat=signed.get(r.epoch)?.[r.miner];
-    return stat?.gated && stat.uptime===1 && isolatedSpread(r.evidence,r.miner);
-  }).map(({epoch,miner,at_ms})=>({epoch,miner,at_ms}));
+    if (!stat?.gated || stat.uptime!==1) return [];
+    const {model,epoch,miner,at_ms}=r;
+    try {
+      const trace=JSON.parse(r.evidence);
+      const legacy=trace.version===2 && borderlineFirst(trace,miner);
+      if (legacy || (model===driftModel && isolatedSpread(r.evidence,miner)))
+        return [{model,epoch,miner,at_ms,legacy}];
+    } catch { /* ignore incomplete evidence */ }
+    return [];
+  });
   if (!incidents.length) return;
   const results=await sql`
     SELECT c.hotkey,c.epoch FROM jsonb_to_recordset(${JSON.stringify(incidents)}::text::jsonb)
-      AS a(epoch bigint,miner text,at_ms bigint)
+      AS a(epoch bigint,miner text,at_ms bigint,model text,legacy boolean)
     JOIN subnet_checks c ON c.epoch=a.epoch AND c.hotkey=a.miner
-    WHERE c.kind='spot' AND NOT c.ok AND c.model=${driftModel}
+    WHERE c.kind='spot' AND NOT c.ok AND c.model=a.model
       AND c.detail='verifiers_confirmed_mismatch'
       AND abs(extract(epoch FROM c.created_at)*1000-a.at_ms)<=2000
       AND NOT EXISTS (SELECT 1 FROM subnet_checks bad WHERE bad.hotkey=c.hotkey AND NOT bad.ok
@@ -53,7 +65,15 @@ export async function reviewSpreadHistory(sql:SQL,start:number,end:number,
         bad.created_at BETWEEN c.created_at-interval '7 days' AND c.created_at+interval '1 hour'))
       AND EXISTS (SELECT 1 FROM subnet_hardware_results h WHERE h.hotkey=c.hotkey AND h.ok
         AND h.mode='active' AND h.checked_at BETWEEN c.created_at-interval '6 hours' AND c.created_at
-        AND jsonb_array_length(h.gpus)=1 AND h.gpus->0->>'class'='rtx5090')
+        AND ((NOT a.legacy AND jsonb_array_length(h.gpus)=1 AND h.gpus->0->>'class'='rtx5090')
+          OR (a.legacy AND jsonb_array_length(h.gpus)>0)))
+      AND (NOT a.legacy OR (
+        EXISTS (SELECT 1 FROM subnet_checks follow WHERE follow.hotkey=c.hotkey AND follow.ok
+          AND follow.kind='spot' AND follow.model=c.model AND follow.created_at>c.created_at
+          AND follow.created_at<=c.created_at+interval '6 hours')
+        AND EXISTS (SELECT 1 FROM subnet_hardware_results hw WHERE hw.hotkey=c.hotkey AND hw.ok
+          AND hw.mode='active' AND hw.checked_at>c.created_at AND hw.checked_at<=c.created_at+interval '6 hours')
+      ))
       AND EXISTS (SELECT 1 FROM subnet_checks prev WHERE prev.hotkey=c.hotkey AND prev.ok
         AND prev.kind='spot' AND prev.model=c.model
         AND prev.created_at BETWEEN c.created_at-interval '7 days' AND c.created_at)

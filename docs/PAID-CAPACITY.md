@@ -487,6 +487,15 @@ are required. Missing evidence, repeated failures or another failure in the same
 epoch prevent the correction. This does not clear the original gate, change verifier
 eligibility, rewrite a published roster or issue a payment for the failed epoch.
 
+For checks recorded before expanded first-token verification, a narrow
+historical vesting review covers one isolated sampled-token mismatch on any
+model. It requires four low-distance comparisons sharing four of five
+alternatives, a full mutual replay, full uptime, clean surrounding history,
+prior and subsequent successful spot and hardware checks, and at least
+three passing model rechecks spanning an hour. Current failed expanded
+checks cannot qualify for this historical review. Signed gates, settled
+payments, roster eligibility and verifier restrictions remain unchanged.
+
 `streak_h` is the number of consecutive outage-free epochs ending at `E`, counted from the signed epochs.
 `V = ceil(72 h / epoch) = 60` epochs.
 

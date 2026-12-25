@@ -1,3 +1,4 @@
+import { borderlineFirst, corroboratesFirst } from './sampled-first';
 import { createHash } from 'node:crypto';
 import type { VerifierReliability } from './verifier-reliability';
 import type { SpotResult, SpotTrace } from './spot-audit';
@@ -347,6 +348,18 @@ export class SpotChecker {
       // No reference: two independent verifiers that agree with each other and not with the miner settle it.
       if ((v1 && restricted(v1)) || (v2 && restricted(v2))) return 'inconclusive';
       if (!model.startsWith('qwen/qwen4-35b-a3b') && j1 === 'fail' && j2 === 'fail' && mutual?.verdict === 'pass') {
+        // Recheck only a narrow sampled disagreement. Never tell a peer the
+        // selected token. Extra evidence can make a check inconclusive, not pass.
+        if (r1 && r2 && v1 && v2 && borderlineFirst(trace,miner) &&
+            typeof request.temperature==='number' && Number.isFinite(request.temperature) &&
+            request.temperature>0 && request.top_p!==0) {
+          const wider={...rerun,top_logprobs:10};
+          const [a,b]=await Promise.all([v1,v2].map(v=>this.run(v,miner,tier,wider,tokens)));
+          trace.tailConfirmed=!!(a?.[0] && b?.[0] &&
+            corroboratesFirst(candidate[0],r1[0],a[0],request.top_k) &&
+            corroboratesFirst(candidate[0],r2[0],b[0],request.top_k));
+          if (trace.tailConfirmed) return 'inconclusive';
+        }
         // The hub requires the origin to be connected when a third replay starts.
         // Bound only the dispatch wait. Never wait for its answer to gate the miner.
         let ready!: () => void;

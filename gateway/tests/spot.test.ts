@@ -336,7 +336,7 @@ test('Qwen3.8 sampling boundary is auditable across restarts without retaining c
     expect(JSON.stringify(rows)).not.toMatch(/private-fifth-choice|customer prompt|logprob|messages/);
     const result=JSON.parse(rows[0].evidence);
     expect(rows[0].outcome).toBe('inconclusive');
-    expect(result.version).toBe(2);
+    expect(result.version).toBe(3);
     expect(result.thresholds.overlap).toBe(.82);
     expect(result.checks.filter((x:any)=>x.score?.sampledTailBoundary)).toHaveLength(4);
     expect(result.checks[0].score).toMatchObject({compared:1,overlap:4/6,distance:0,outside:1});
@@ -569,4 +569,39 @@ test('saturated owner rotation chooses the least-used eligible pair and keeps IP
   expect(await checker.check('m',req,'M','open',gen('cheap'))).toBe('miner_caught');
   expect(s.credits.slice(-2)).toEqual(['V3','V1']);
   a.close();
+});
+
+test('sampled first token needs both wider replays and a stable distribution, with no automatic credit',async()=>{
+  for(const mode of ['confirmed','greedy','missing','contradiction','outside','restricted','reference','duplicate','leader','short','wrong-score']){
+    const id='z-ai/glm-5.3-flash-uncensored';
+    const s=fakeStore(), observed=gen('real',16);
+    const fifth=observed[0].top[4].logprob;
+    observed[0].top[4]={token:'alternate',logprob:fifth-.01};
+    observed[0].token='alternate';
+    let calls=0,wide=0;
+    const hub=fakeHub({},['A','B']);
+    hub.collectIdlePeer=async(h:string,_origin:string,_tier:string,body:any)=>{
+      calls++;
+      const out=gen('real',mode==='short'?8:16);
+      if(body.top_logprobs===10){
+        wide++;
+        expect(JSON.stringify(body)).not.toContain('alternate');
+        if(mode==='missing'&&h==='B')return [];
+        const top=out[0].top;
+        top.push({token:mode==='outside'||(mode==='contradiction'&&h==='B')?'other':'alternate',
+          logprob:fifth-(mode==='wrong-score'?1:.01)});
+        for(let i=0;i<4;i++)top.push({token:'extra'+i,logprob:fifth-2-i});
+        if(mode==='duplicate')top[9].token=top[8].token;
+        if(mode==='leader')top[0].token='different';
+      }
+      return asChunks(out);
+    };
+    const c=new SpotChecker({hub,store:s.store,rate:1,knownAnswerRate:0,
+      reference:mode==='reference'?async()=>asChunks(gen('real',16)):undefined,
+      fingerprints:new Map([[id,{...fp,model:id,thresholds:{top1:.7,overlap:.75,distance:.5}}]])});
+    const result=await c.check(id,{...req,temperature:mode==='greedy'?0:.7,top_k:mode==='restricted'?4:10},'M','open',observed);
+    expect(result,mode).toBe(mode==='confirmed'?'inconclusive':'miner_caught');
+    if(mode==='confirmed'){expect(calls).toBe(6);expect(s.records).toEqual([]);expect(s.credits).toEqual([]);}
+    if(['greedy','reference','short'].includes(mode))expect(wide).toBe(0);
+  }
 });

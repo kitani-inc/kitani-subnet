@@ -70,6 +70,15 @@ compared position, up to the first divergence.
   Qwen4 35B A3B disagreements remain unconfirmed. For other models, including Qwen3.8,
   two independent verifiers can confirm a mismatch when both fail the miner after retries
   and agree with each other. Ambiguous sampled-tail cases remain inconclusive.
+- If a sampled response diverges on the first token alone, four of five top
+  alternatives overlap on both original checks and retries, and the two voters
+  agree across a full replay, the gateway can request ten alternatives from
+  each voter. Both must independently support the sampled token within the
+  allowed ranks and reproduce the distributions within bounds. That result
+  is inconclusive and awards no verifier credit. Missing or contradictory
+  evidence preserves the existing decision. Greedy requests and deciding
+  reference failures keep their existing rules. Only the confirmation flag
+  is added to the audit, without the generated token or alternatives.
 - For Open Qwen3.8 penalties confirmed by two peers without a deciding reference,
   the gateway requests a separate review. An operator-configured reference can
   replay the request. Otherwise an eligible idle third peer with a different

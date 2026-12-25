@@ -163,3 +163,32 @@ test('isolated sampled spread restores only vesting after independent evidence a
     expect((await sql`SELECT payload FROM subnet_epochs WHERE epoch=${epoch}`)[0].payload).toBe(payload);
   }finally{registerSpotEvidence();audit.close();}
 });
+
+test('historical one-position correction requires clean follow-ups and cannot excuse a new failed wide replay',async()=>{
+  const {readVestingHistory}=await import('../src/roster-v2');
+  const {registerSpotEvidence}=await import('../src/spot-vesting');
+  const epoch=420000,at=Date.now()-3*3600000, model='glm';
+  const score={verdict:'fail',compared:1,overlap:4/6,distance:.28,outside:1};
+  const evidence={version:2,sampled:true,thresholds:{top1:.7,overlap:.75,distance:.5},
+    checks:[...['x','y'].flatMap(verifier=>[{source:'peer',verifier,score},{source:'retry',verifier,score}]),
+      {source:'reference',score:null},{source:'mutual',score:{verdict:'pass',compared:16,overlap:.81,distance:.31,outside:0}}]};
+  const payload=JSON.stringify({stats:{miner:{uptime:1,gated:true}}});
+  await sql`INSERT INTO subnet_epochs(epoch,payload,signature) VALUES(${epoch},${payload},'x')`;
+  const check=async(kind:string,minutes:number,ok=true)=>sql`INSERT INTO subnet_checks
+    (epoch,hotkey,kind,ok,detail,model,created_at) VALUES(${epoch},'miner',${kind},${ok},${ok?'pass':'verifiers_confirmed_mismatch'},${model},${new Date(at+minutes*60000)})`;
+  const hw=async(minutes:number)=>sql`INSERT INTO subnet_hardware_results(hotkey,mode,ok,gpus,trigger,checked_at)
+      VALUES('miner','active',true,'[{"class":"rtxpro6000"}]','test',${new Date(at+minutes*60000)})`;
+  await check('spot',-30);await check('spot',0,false);await hw(-10);
+  for(const m of [5,30,70])await check('verify',m);
+  const gated=async()=> (await readVestingHistory(sql,epoch+1,1))[0]?.miner.gated;
+  registerSpotEvidence(()=>[{epoch,miner:'miner',model,at_ms:at,evidence:JSON.stringify(evidence)}]);
+  try{
+    expect(await gated()).toBe(true);
+    await check('spot',45);expect(await gated()).toBe(true);
+    await hw(80);expect(await gated()).toBe(false);
+    evidence.version=3;expect(await gated()).toBe(true);
+    evidence.version=2;score.overlap=3/7;expect(await gated()).toBe(true);
+    score.overlap=4/6;score.distance=.4;expect(await gated()).toBe(true);
+    score.distance=.28;await check('spot',-90,false);expect(await gated()).toBe(true);
+  }finally{registerSpotEvidence();}
+});
