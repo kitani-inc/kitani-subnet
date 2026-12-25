@@ -432,6 +432,12 @@ Selection is not first-come-first-served, and there is no race at publication ti
   less than three consecutive hours. Paused time earns no progress. At three hours the clock resets.
   A paused clock cannot displace anyone. Vacancies are still filled in rank order.
   Each ready challenger replaces at most one incumbent per term.
+  After returning holders retain their existing units, each successful challenger
+  inherits the units previously credited to the holder it replaced, limited by
+  its own proven capacity, the member cap and remaining group budget. Multiple
+  winners inherit in challenge rank order. Only then can holders expand into
+  spare capacity. The new credits carry forward under normal renewal rules.
+  This applies to future selections in both tiers. Published rosters stay fixed.
 - An Open holder can start or continue a ZDR challenge for the same model if
   fully ZDR-eligible. The usual 24-hour lead is required to replace a valid holder.
   Winning the ZDR position releases the Open position in that same plan.

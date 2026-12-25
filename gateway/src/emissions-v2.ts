@@ -285,10 +285,15 @@ export function planRosterV2(epoch: number, targets: readonly TierTarget[], cand
       chosen.push(c); take(c);
       retained += Math.min(capacity(c), was.get(c.hotkey)!);
     }
+    // Track actual replacements only. A vacancy filler has no previous claim.
+    const inherited = new Map<V2Candidate, number>();
+    const displaced = new Set<string>();
     for (const challenger of byRank(pool.filter(c => !was.has(c.hotkey) && opts.ready?.has(groupKey(t.model, t.tier) + '|' + c.hotkey)))) {
       if (fixedSeats ? chosen.length < positions : filled(chosen) < targetU) break; // vacancies are filled below in rank order
       const weakest = byRank(chosen)[chosen.length - 1];
       if (!beats(challenger, weakest)) continue;
+      inherited.set(challenger, was.get(weakest.hotkey)!);
+      displaced.add(weakest.hotkey);
       chosen[chosen.indexOf(weakest)] = challenger;
       held.set(personOf(weakest), held.get(personOf(weakest))! - 1); take(challenger);
     }
@@ -297,13 +302,20 @@ export function planRosterV2(epoch: number, targets: readonly TierTarget[], cand
       if (!next) break;
       chosen.push(next); take(next);
     }
-    // Award remaining room in selection order. Ranking determines dispatch
-    // role, never how much a new member can take from an existing position.
+    // Protect returning credits, then transfer each defeated holder's previous
+    // award in challenge order. Only then can anyone expand into spare capacity.
     let remaining = targetU;
     const awards = new Map<V2Candidate, number>();
     for (const c of chosen) {
-      const u = Math.min(remaining, capacity(c), was.get(c.hotkey) ?? 0);
+      // A displaced holder may re-enter as a vacancy filler if a winner is smaller.
+      const prior = displaced.has(c.hotkey) ? 0 : was.get(c.hotkey) ?? 0;
+      const u = Math.min(remaining, capacity(c), prior);
       awards.set(c, u);
+      remaining -= u;
+    }
+    for (const [winner, previousUnits] of inherited) {
+      const u = Math.min(remaining, capacity(winner), previousUnits);
+      awards.set(winner, u);
       remaining -= u;
     }
     for (const c of chosen) {

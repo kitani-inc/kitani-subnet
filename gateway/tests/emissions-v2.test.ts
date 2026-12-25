@@ -391,6 +391,42 @@ for (const tier of ['open', 'zdr'] as const) test(`a healthy ${tier} reserve can
     .toEqual([primary.hotkey,challenger.hotkey]);
 });
 
+test('challenge inheritance: reserve the displaced units before survivors expand and keep them on renewal', () => {
+  // Replay the 11-unit Open group. Two 1.5-unit holders can now prove two.
+  const targets = only(QWEN, 'open', 4, 7);
+  const miners = [6,8,8,8,6,8].map((provenSlots,i) => cand({provenSlots, ceilingUnits:2, uptime7d:1-i/100}));
+  const previous = planRosterV2(epoch,targets,miners);
+  const holders = miners.map(c => ({...c,provenSlots:8}));
+  const winner = cand({uptime7d:.995,provenSlots:8,ceilingUnits:2});
+  const pool = [...holders,winner];
+  const ready = new Set([groupKey(QWEN,'open')+'|'+winner.hotkey]);
+  const next = planRosterV2(epoch+20,targets,pool,{previous,ready});
+  const renewal = planRosterV2(epoch+40,targets,pool,{previous:next});
+  for (const plan of [next, renewal]) {
+    expect(validateV2(plan).members.map(m => m.units)).toEqual([1.5,2,2,2,2,1.5]);
+    expect(plan.members[1]).toMatchObject({hotkey:winner.hotkey,role:'primary',slots:8});
+    expect(plan.filledUnits).toBe(11);
+  }
+  expect(next.members[1].incumbent).toBe(false);
+  expect(previous.members.map(m=>m.units)).toEqual([1.5,2,2,2,1.5,2]);
+  const limited = planRosterV2(epoch+20,targets,[...holders,{...winner,provenSlots:6}],{previous,ready});
+  expect(validateV2(limited).members.map(m=>m.units)).toEqual([2,1.5,2,2,2,1.5]);
+});
+
+test('challenge inheritance: simultaneous ZDR replacements take their own awards within the group budget', () => {
+  const targets = only(QWEN,'zdr',2,3);
+  const miner = (uptime7d:number,units:number) => cand({zdr:true,uptime7d,ceilingUnits:3,provenSlots:units*4});
+  const retained=miner(1,1), second=miner(.97,1.5), weakest=miner(.96,2.5);
+  const previous=planRosterV2(epoch,targets,[retained,second,weakest]);
+  const a=miner(.99,3), b=miner(.98,3);
+  const ready = new Set([a,b].map(c=>groupKey(QWEN,'zdr')+'|'+c.hotkey));
+  const pool = [b,weakest,{...retained,provenSlots:12},second,a];
+  const next=planRosterV2(epoch+20,targets,pool,{previous,ready});
+  expect(validateV2(next).members.map(m=>[m.hotkey,m.units])).toEqual([[retained.hotkey,1],[a.hotkey,2.5],[b.hotkey,1.5]]);
+  const smaller=planRosterV2(epoch+20,only(QWEN,'zdr',2,2),pool,{previous,ready});
+  expect(validateV2(smaller).members.map(m=>m.units)).toEqual([1,2.5,.5]);
+});
+
 test('GLM: a large vacancy filler gets only the gap, including on renewal', () => {
   const targets = only(GLM, 'open', 3, 2);
   const miner = (hotkey:string, uptime7d:number, units:number) => cand({hotkey, uptime7d, model:GLM, provenSlots:units*2, ceilingUnits:units});
