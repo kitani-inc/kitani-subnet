@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { VerifierReliability } from './verifier-reliability';
 import { Database } from 'bun:sqlite';
 import type { Outcome } from './spot';
@@ -8,7 +9,7 @@ export type SpotScore = {
   distance: number|null; outside?: number; sampledTailBoundary?: boolean;
 };
 export type SpotTrace = {
-  model: string; miner: string; sampled: boolean; tailConfirmed?:boolean; thresholds: Thresholds;
+  model: string; miner: string; sampled: boolean; tailConfirmed?:boolean; driftDeferred?:boolean; thresholds: Thresholds;
   checks: {source: 'peer'|'retry'|'mutual'|'reference'|'known'|'control'|'third_peer'|'independent_reference'|'review_vs_peer'; verifier?: string; probeTag?:string; score: SpotScore|null}[];
 };
 export type SpotResult = Outcome|'error'|'control';
@@ -18,7 +19,7 @@ const limit = 50_000;
 // Project each field explicitly. Never serialize a request, check object, error or token.
 function project(trace: SpotTrace) {
   const {top1,overlap,distance} = trace.thresholds;
-  return JSON.stringify({version:3, tailConfirmed:trace.tailConfirmed, sampled:trace.sampled, thresholds:{top1,overlap,distance},
+  return JSON.stringify({version:3, driftDeferred:trace.driftDeferred, tailConfirmed:trace.tailConfirmed, sampled:trace.sampled, thresholds:{top1,overlap,distance},
     checks:trace.checks.map(({source, verifier, score, probeTag})=>({source, verifier,
       probeTag:source==='control' && /^[a-f0-9]{16}$/.test(probeTag??'') ? probeTag : undefined,
       score:score && {verdict:score.verdict, pass:score.pass, compared:score.compared, overlap:score.overlap,
@@ -35,6 +36,7 @@ export class SpotAudit {
     this.db.exec(`PRAGMA journal_mode=WAL;
       PRAGMA synchronous=NORMAL;
       PRAGMA busy_timeout=50;
+      CREATE TABLE IF NOT EXISTS drift_cooldown (key TEXT PRIMARY KEY, until_ms INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS spot_audit (
         id INTEGER PRIMARY KEY, at_ms INTEGER NOT NULL, epoch INTEGER NOT NULL,
         model TEXT NOT NULL, miner TEXT NOT NULL, outcome TEXT NOT NULL, evidence TEXT NOT NULL
@@ -44,7 +46,19 @@ export class SpotAudit {
     this.sweep();
     this.reliability = new VerifierReliability(this.db,now);
   }
+  claimDrift(miner:string, owner:string, gpu:string) {
+    if (!miner || !owner || !gpu) return false;
+    const keys=[miner,owner,gpu].map(k=>createHash('sha256').update(k).digest('hex'));
+    return this.db.transaction(()=>{
+      const now=this.now();
+      this.db.query('DELETE FROM drift_cooldown WHERE until_ms<=?').run(now);
+      if (keys.some(k=>this.db.query('SELECT 1 FROM drift_cooldown WHERE key=?').get(k))) return false;
+      for (const k of new Set(keys)) this.db.query('INSERT INTO drift_cooldown VALUES (?,?)').run(k,now+86_400_000);
+      return true;
+    }).immediate();
+  }
   sweep() {
+    this.db.query('DELETE FROM drift_cooldown WHERE until_ms<=?').run(this.now());
     const now=this.now();
     this.db.query('DELETE FROM spot_audit WHERE at_ms < ?').run(now-retention);
     this.nextSweep=now+3_600_000;

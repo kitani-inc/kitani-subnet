@@ -605,3 +605,46 @@ test('sampled first token needs both wider replays and a stable distribution, wi
     if(['greedy','reference','short'].includes(mode))expect(wide).toBe(0);
   }
 });
+
+test('Qwen3.8 low probability drift requires four complete matching prefixes and an independent clearance',async()=>{
+  for(const mode of ['drift','wrong','changed','short','head','membership','duplicate','retry','denied','error','other','reference']){
+    const model=mode==='other'?'another':'qwen/qwen3.8-27b-uncensored';
+    const make=():Position[]=>Array.from({length:16},(_,i)=>({token:'a'+i,
+      top:[-.1,-3,-5,-9,-10].map((logprob,j)=>({token:'abcde'[j]+i,logprob}))}));
+    const observed=make(), s=fakeStore(), hub=fakeHub({},['A','B']);
+    for(const v of observed.slice(0,10))v.top[4].token='rare';
+    if(mode==='wrong') for(const v of observed)v.token='wrong';
+    if(mode==='changed') observed[15].token=observed[15].top[1].token;
+    if(mode==='short') observed.pop();
+    if(mode==='head') observed[3].top[0].logprob=-1;
+    if(mode==='membership') observed[4].top[4].logprob=-6;
+    if(mode==='duplicate') observed[3].top[4].token=observed[3].top[3].token;
+    let calls=0,checks=0;
+    hub.collectIdlePeer=async()=>{const out=make();if(++calls===4 && mode==='retry')out[3].top[0].logprob=-1;return asChunks(out)};
+    const c=new SpotChecker({hub,store:s.store,rate:1,knownAnswerRate:0,
+      reference:mode==='reference'?async()=>asChunks(make()):undefined,
+      deferDrift:async()=>{checks++;if(mode==='error')throw Error('offline');return mode!=='denied'},
+      fingerprints:new Map([[model,{...fp,model,thresholds:{top1:.85,overlap:.85,distance:.25}}]])});
+    const result=await c.check(model,req,'M','open',observed);
+    expect(result,mode).toBe(mode==='drift'?'inconclusive':'miner_caught');
+    expect(checks,mode).toBe(['drift','denied','error'].includes(mode)?1:0);
+    if(mode==='drift'){expect(calls).toBe(4);expect(s.credits).toEqual([]);expect(s.records).toEqual([])}
+  }
+});
+
+test('Qwen3.8 deferral survives restart, key rotation and GPU reassignment',async()=>{
+  const {mkdtempSync,rmSync}=await import('node:fs');
+  const dir=mkdtempSync('/tmp/kitani-drift-');
+  let now=1_800_000_000_000;
+  const open=()=>new ReliabilityAudit(dir+'/audit.sqlite',()=>now);
+  let audit=open();
+  try {
+    expect(audit.claimDrift('m','o','gpu')).toBe(true);
+    audit.close();audit=open();
+    expect(audit.claimDrift('m','other','different')).toBe(false);
+    expect(audit.claimDrift('new','o','different')).toBe(false);
+    expect(audit.claimDrift('new','other','gpu')).toBe(false);
+    now+=86_400_000;
+    expect(audit.claimDrift('m','o','gpu')).toBe(true);
+  } finally {audit.close();rmSync(dir,{recursive:true,force:true});}
+});

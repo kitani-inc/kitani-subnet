@@ -192,3 +192,24 @@ test('historical one-position correction requires clean follow-ups and cannot ex
     score.distance=.28;await check('spot',-90,false);expect(await gated()).toBe(true);
   }finally{registerSpotEvidence();}
 });
+
+test('drift review requires verified devices, routine model evidence and no recent penalty',async()=>{
+  const {driftHardware}=await import('../src/qwen38-drift');
+  const keys=['A','B','C'].map(x=>x.repeat(48)), h=keys[0];
+  const review=()=>driftHardware(sql,'model',h,keys.slice(1));
+  for(const key of keys){
+    await sql`INSERT INTO subnet_hardware_hosts(hotkey,host,port,login,inference_port,signed_at,signature)
+      VALUES (${key},'test',22,'user',8000,now(),'test')`;
+    await sql`INSERT INTO subnet_hardware_results(hotkey,mode,ok,gpus,trigger) VALUES
+      (${key},'active',true,${JSON.stringify([{uuid:key,class:'rtx5090'}])}::text::jsonb,'test')`;
+  }
+  expect(await review()).toBeUndefined();
+  await sql`INSERT INTO subnet_checks(epoch,hotkey,model,kind,ok) VALUES (1,${h},'model','verify',true)`;
+  expect(await review()).toBe(h.toLowerCase());
+  await sql`INSERT INTO subnet_checks(epoch,hotkey,model,kind,ok) VALUES (1,${h},'model','spot',false)`;
+  expect(await review()).toBeUndefined();
+  await sql`UPDATE subnet_checks SET created_at=now()-interval '25 hours' WHERE kind='spot'`;
+  expect(await review()).toBe(h.toLowerCase());
+  await sql`INSERT INTO subnet_hardware_results(hotkey,mode,ok,trigger) VALUES (${keys[1]},'active',false,'test')`;
+  expect(await review()).toBeUndefined();
+});

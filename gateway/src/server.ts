@@ -8,6 +8,7 @@ import {moderateFreeBatch} from './free-moderation';
 import { CLASS_UNITS, DECODE_FLOORS, LOAD, LoadTester, independentPair, crossClassReplay, comparableWitness, corroboratePeer, supportsPositiveVerdict, alignLoadReplay, replayLoadBatch, hardwareKey, parseTable, type Referee } from './load-test';
 import { PaidRosters } from './paid-roster';
 import { SN132_TRIAL_EPOCH } from './qualification-controller';
+import { driftHardware } from './qwen38-drift';
 import { PaidRostersV2, classKey, personMap } from './roster-v2';
 import { V2 } from './emissions-v2';
 import { startMinerBanRefresh } from './miner-bans';
@@ -316,6 +317,14 @@ const reviewReference = reviewUrl && reviewKey ? async (body: Record<string,unkn
   return out;
 } : undefined;
 const spot = new SpotChecker({ reliability:spotAudit?.reliability, reviewReference, audit: (trace,outcome) => spotAudit?.record(epochs.current(),trace,outcome), hub, store: epochs, fingerprints, rate: config.spotRate, knownAnswerRate: config.knownAnswerRate,
+  deferDrift: async (miner,voters)=>{
+    if (!spotAudit) return false;
+    const keys=[miner,...voters], owners=keys.map(k=>hub.sessionOwner(k)), ips=keys.map(k=>hub.auditPeer(k));
+    if (owners.some(x=>!x) || ips.some(x=>!x) || new Set(owners).size!==3 || new Set(ips).size!==3) return false;
+    const gpu=await driftHardware(sql,QWEN38,miner,voters);
+    return !!gpu && keys.every((k,i)=>hub.sessionOwner(k)===owners[i] && hub.auditPeer(k)===ips[i]) &&
+      spotAudit.claimDrift(miner,owners[0]!,gpu);
+  },
   reference, log: e => console.log(JSON.stringify(e)), onCaught: (miner, model) => hub.penalize(miner, model, 'spot_check_failed'),
   onOutcome: (outcome, model, tier) => metrics.inc('kitani_subnet_spot_checks_total', { outcome, model, tier }) });
 const minerUids = registryDisabled ? undefined : async () => {

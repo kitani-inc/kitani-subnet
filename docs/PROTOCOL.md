@@ -79,6 +79,16 @@ compared position, up to the first divergence.
   evidence preserves the existing decision. Greedy requests and deciding
   reference failures keep their existing rules. Only the confirmation flag
   is added to the audit, without the generated token or alternatives.
+- For Open Qwen3.8, a rare disagreement in low-probability alternatives
+  can be inconclusive when both peers agree, all four comparisons have
+  identical leading output across 16 positions, and the meaningful portions
+  of the distributions agree. The gateway checks the calibrated bounds on
+  each comparison separately. A deciding reference takes precedence.
+  This requires recent active RTX 5090 hardware evidence on three distinct
+  devices, a recent routine model check and no recent integrity failure.
+  A persistent 24-hour limit follows the miner, owner and GPU. Missing
+  evidence keeps the original decision. Deferral earns no verification
+  credit or successful check. Only a flag enters the audit trail.
 - For Open Qwen3.8 penalties confirmed by two peers without a deciding reference,
   the gateway requests a separate review. An operator-configured reference can
   replay the request. Otherwise an eligible idle third peer with a different

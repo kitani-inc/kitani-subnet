@@ -1,3 +1,4 @@
+import { tailOnly } from './qwen38-drift';
 import { borderlineFirst, corroboratesFirst } from './sampled-first';
 import { createHash } from 'node:crypto';
 import type { VerifierReliability } from './verifier-reliability';
@@ -40,6 +41,7 @@ export interface SpotStore {
 export const QWEN38 = 'qwen/qwen3.8-27b-uncensored';
 export interface SpotOptions {
   reliability?: VerifierReliability;
+  deferDrift?: (miner:string, voters:string[])=>Promise<boolean>;
   reviewReference?: (body: Record<string, unknown>) => Promise<unknown[]>;
   hub: Hub; store: SpotStore; fingerprints: Map<string, Fingerprint>;
   rate: number;              // share of requests spot-checked
@@ -285,6 +287,7 @@ export class SpotChecker {
       { token: p.token, top: [...p.top].sort((a,b) => b.logprob - a.logprob).slice(0,5) });
     const candidate = topFive(observed);
     const evaluate = (sample: Position[] | null) => this.compare(model, sample, candidate, sampled);
+    const tails=new Set<string>();
     const replay = async (verifier: string | undefined) => {
       if (!verifier) return null;
       const run = async () => {
@@ -296,6 +299,9 @@ export class SpotChecker {
       if (first?.verdict !== 'fail') return sample;
       const retry = await run(), second = evaluate(retry);
       trace.checks.push({source:'retry',verifier,score:second});
+      if (model===QWEN38 && tier==='open' && sample && retry && second?.verdict==='fail' &&
+          tailOnly(sample,candidate,trace.thresholds) && tailOnly(retry,candidate,trace.thresholds))
+        tails.add(verifier);
       this.o.log?.({spot: 'idle_verifier_retry', model, miner, verifier, first, second, verdict: second?.verdict ?? 'unavailable'});
       return retry;
     };
@@ -348,6 +354,17 @@ export class SpotChecker {
       // No reference: two independent verifiers that agree with each other and not with the miner settle it.
       if ((v1 && restricted(v1)) || (v2 && restricted(v2))) return 'inconclusive';
       if (!model.startsWith('qwen/qwen4-35b-a3b') && j1 === 'fail' && j2 === 'fail' && mutual?.verdict === 'pass') {
+        // Require affirmative evidence from all four comparisons. A missing
+        // replay, cooldown or database error leaves enforcement unchanged.
+        if (model===QWEN38 && tier==='open' && v1 && v2 && v1!==v2 && tails.size===2 &&
+            mutual.compared===16 && !mutual.outside && this.o.deferDrift) {
+          try {
+            if (await this.o.deferDrift(miner,[v1,v2])) {
+              trace.driftDeferred=true;
+              return 'inconclusive';
+            }
+          } catch { this.o.log?.({spot:'drift_review_unavailable',model}); }
+        }
         // Recheck only a narrow sampled disagreement. Never tell a peer the
         // selected token. Extra evidence can make a check inconclusive, not pass.
         if (r1 && r2 && v1 && v2 && borderlineFirst(trace,miner) &&
