@@ -1,3 +1,4 @@
+import { rosterReviewIds } from './spot-vesting';
 import type { SQL } from 'bun';
 import { isBlockedMiner } from './miner-bans';
 
@@ -106,6 +107,7 @@ export async function rosterCandidates(sql:SQL,live:readonly {hotkey:string;owne
   const past=await sql`SELECT DISTINCT substring(detail from 'readiness_v1=([1-9A-HJ-NP-Za-km-z]{48}),') owner,hotkey FROM subnet_checks WHERE kind='liveness' AND created_at>=${new Date(now-30*86400000)}`;
   const registered=await sql`SELECT coldkey FROM subnet_zdr_coldkeys`;
   const wallets=[...new Set([...live.flatMap(m=>[m.hotkey,m.owner]),...past.flatMap((m:any)=>[m.hotkey,m.owner].filter(Boolean)),...registered.map((m:any)=>m.coldkey)])];
+  const reviewed=await rosterReviewIds(sql,now);
   const rows=await sql`WITH candidates AS (
     SELECT jsonb_array_elements_text(${JSON.stringify(keys)}::text::jsonb) hotkey
   ), l AS (
@@ -115,6 +117,7 @@ export async function rosterCandidates(sql:SQL,live:readonly {hotkey:string;owne
   SELECT k.hotkey,h.gpus,r.registered_at,h.ok,h.checked_at,l.hotkey IS NOT NULL AS live,l.capacity_identity_eligible,
     EXISTS(SELECT 1 FROM subnet_checks c WHERE c.hotkey=k.hotkey AND NOT c.ok AND c.kind NOT IN('liveness','admission')
       AND coalesce(c.detail,'') NOT LIKE 'admission:%' AND c.created_at>=${new Date(now-86400000)}
+      AND c.id NOT IN (SELECT value::bigint FROM jsonb_array_elements_text(${reviewed}::text::jsonb))
       AND NOT EXISTS (SELECT 1 FROM subnet_verifier_reviews r WHERE r.check_id=c.id AND c.kind='verifier' AND c.detail='disagreed_with_majority')) AS recent_failure
   FROM candidates k LEFT JOIN l USING(hotkey) LEFT JOIN h USING(hotkey) LEFT JOIN subnet_hardware_hosts r USING(hotkey)`;
   const out:RosterCandidate[]=[];

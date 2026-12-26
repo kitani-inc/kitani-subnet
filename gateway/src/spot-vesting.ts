@@ -33,8 +33,8 @@ export function isolatedSpread(evidence:string, miner:string) {
 
 // Read-only join of private gateway audit and signed history. Never edit a
 // check or award credits for the failed epoch. Missing evidence keeps the gate.
-export async function reviewSpreadHistory(sql:SQL,start:number,end:number,
-  signed:Map<number,Record<string,{uptime:number;gated:boolean}>>) {
+async function reviewSpreadHistory(sql:SQL,start:number,end:number,
+  signed:Map<number,Record<string,{uptime:number;gated:boolean}>>, ids:string[]) {
   const read=source;
   if (!read) return;
   // V2 did not record the expanded check. Require later real spot and
@@ -54,7 +54,7 @@ export async function reviewSpreadHistory(sql:SQL,start:number,end:number,
   });
   if (!incidents.length) return;
   const results=await sql`
-    SELECT c.hotkey,c.epoch FROM jsonb_to_recordset(${JSON.stringify(incidents)}::text::jsonb)
+    SELECT c.id,c.hotkey,c.epoch FROM jsonb_to_recordset(${JSON.stringify(incidents)}::text::jsonb)
       AS a(epoch bigint,miner text,at_ms bigint,model text,legacy boolean)
     JOIN subnet_checks c ON c.epoch=a.epoch AND c.hotkey=a.miner
     WHERE c.kind='spot' AND NOT c.ok AND c.model=a.model
@@ -83,6 +83,51 @@ export async function reviewSpreadHistory(sql:SQL,start:number,end:number,
         GROUP BY good.hotkey HAVING count(*)>=3 AND max(good.created_at)-min(good.created_at)>=interval '1 hour')`;
   for(const row of results) {
     const stat=signed.get(Number(row.epoch))?.[row.hotkey];
-    if (stat) stat.gated=false;
+    if (stat) { stat.gated=false; ids.push(String(row.id)); }
   }
+}
+
+// The same review decides vesting continuity and the exact failed rows
+// excluded from roster selection. Never infer clearance from a streak alone.
+export async function applyVerificationReviews(sql:SQL,start:number,epoch:number,
+  signed:Map<number,Record<string,{uptime:number;gated:boolean}>>) {
+  const ids:string[]=[];
+  const manual = await sql`SELECT c.id,c.epoch,c.hotkey FROM subnet_verifier_reviews r JOIN subnet_checks c ON c.id=r.check_id
+    WHERE r.restore_vesting AND NOT c.ok AND (
+      (c.kind='verifier' AND c.detail IN ('disagreed_with_majority','known_answer_failed'))
+      OR (c.kind='hardware' AND c.detail='hardware:gpu_claimed_by_another_hotkey'
+        AND EXISTS (SELECT FROM subnet_checks pass WHERE pass.hotkey=c.hotkey AND pass.epoch=c.epoch
+          AND pass.kind='hardware' AND pass.ok AND pass.detail='hardware:pass' AND pass.created_at>c.created_at)))
+      AND c.epoch>=${start} AND c.epoch<${epoch}
+      AND NOT EXISTS (
+        SELECT 1 FROM subnet_checks bad WHERE bad.epoch=c.epoch AND bad.hotkey=c.hotkey AND bad.id<>c.id AND NOT bad.ok
+          AND bad.kind NOT IN ('liveness','admission') AND coalesce(bad.detail,'') NOT LIKE 'admission:%'
+          AND NOT EXISTS (SELECT 1 FROM subnet_verifier_reviews other WHERE other.check_id=bad.id AND other.restore_vesting
+            AND bad.kind='verifier' AND bad.detail IN ('disagreed_with_majority','known_answer_failed'))
+      )`;
+  for (const r of manual) {
+    const stat=signed.get(Number(r.epoch))?.[r.hotkey];
+    if(stat?.gated) ids.push(String(r.id));
+  }
+  for(const r of manual) {
+    const stat=signed.get(Number(r.epoch))?.[r.hotkey];
+    if(stat?.gated) stat.gated=false;
+  }
+  try { await reviewSpreadHistory(sql,start,epoch,signed,ids); }
+  catch { console.warn('spot_vesting_review_unavailable'); }
+  return ids;
+}
+
+// One batch per refresh. Limit the indexed scan to recent signed epochs.
+// A late publication may include older checks, which are already outside
+// the roster window. A missing epoch or audit cannot create an exemption.
+export async function rosterReviewIds(sql:SQL,now:number) {
+  const signed=new Map<number,Record<string,{uptime:number;gated:boolean}>>();
+  const rows=await sql`SELECT epoch,payload FROM (
+    SELECT epoch,payload,created_at FROM subnet_epochs ORDER BY epoch DESC LIMIT 96
+  ) recent WHERE created_at>=${new Date(now-86_400_000)} AND created_at<=${new Date(now)}`;
+  for(const row of rows) signed.set(Number(row.epoch),JSON.parse(row.payload).stats??{});
+  if(!signed.size) return '[]';
+  const ids=await applyVerificationReviews(sql,Math.min(...signed.keys()),Math.max(...signed.keys())+1,signed);
+  return JSON.stringify(ids);
 }

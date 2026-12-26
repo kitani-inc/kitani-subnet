@@ -1,4 +1,4 @@
-import { reviewSpreadHistory } from './spot-vesting';
+import { applyVerificationReviews, rosterReviewIds } from './spot-vesting';
 import { POLICY_START, STABLE } from './rollout';
 import { DS1214, validHardware } from './deepseek1214';
 import { DS_LAUNCH, inLaunch, launchInfo, launchStart } from './deepseek-launch';
@@ -72,24 +72,7 @@ export async function readVestingHistory(sql: SQL, epoch: number, lookback: numb
       if (stat && !stat.gated && stat.uptime>=.75 && stat.uptime<V2.outageUptime) stat.uptime=V2.outageUptime;
     }
   }
-  for (const r of await sql`SELECT c.epoch,c.hotkey FROM subnet_verifier_reviews r JOIN subnet_checks c ON c.id=r.check_id
-    WHERE r.restore_vesting AND NOT c.ok AND (
-      (c.kind='verifier' AND c.detail IN ('disagreed_with_majority','known_answer_failed'))
-      OR (c.kind='hardware' AND c.detail='hardware:gpu_claimed_by_another_hotkey'
-        AND EXISTS (SELECT FROM subnet_checks pass WHERE pass.hotkey=c.hotkey AND pass.epoch=c.epoch
-          AND pass.kind='hardware' AND pass.ok AND pass.detail='hardware:pass' AND pass.created_at>c.created_at)))
-      AND c.epoch>=${start} AND c.epoch<${epoch}
-      AND NOT EXISTS (
-        SELECT 1 FROM subnet_checks bad WHERE bad.epoch=c.epoch AND bad.hotkey=c.hotkey AND bad.id<>c.id AND NOT bad.ok
-          AND bad.kind NOT IN ('liveness','admission') AND coalesce(bad.detail,'') NOT LIKE 'admission:%'
-          AND NOT EXISTS (SELECT 1 FROM subnet_verifier_reviews other WHERE other.check_id=bad.id AND other.restore_vesting
-            AND bad.kind='verifier' AND bad.detail IN ('disagreed_with_majority','known_answer_failed'))
-      )`) {
-    const stat = signed.get(Number(r.epoch))?.[r.hotkey];
-    if (stat?.gated) stat.gated = false;
-  }
-  try { await reviewSpreadHistory(sql,start,epoch,signed); }
-  catch { console.warn('spot_vesting_review_unavailable'); }
+  await applyVerificationReviews(sql,start,epoch,signed);
   return Array.from({length: lookback}, (_, i) => signed.get(epoch - 1 - i) ?? null);
 }
 
@@ -282,6 +265,7 @@ export async function rosterCandidatesV2(sql: SQL, live: readonly Live[], now: n
       ORDER BY hotkey,model,tested_at DESC,id DESC`)
       attempts.set(r.hotkey+'|'+r.model, {hardware:r.hardware,tested_at:r.tested_at,reason:r.reason,partial:r.partial});
   }
+  const reviewed=await rosterReviewIds(sql,now);
   const expected = Math.max(1, Math.floor(WEEK_MS / (o.livenessSeconds * 1000)));
   const windows: EvidenceWindow[] = [];
   const build: ((e: any) => V2Candidate)[] = [];
@@ -304,6 +288,7 @@ export async function rosterCandidatesV2(sql: SQL, live: readonly Live[], now: n
           AND NOT (c.kind='hardware' AND c.detail IS NOT DISTINCT FROM 'hardware:ssh_failed'
             AND c.created_at < r.registered_at AND h.ok IS TRUE AND h.checked_at >= r.registered_at)
           AND NOT (c.kind='hardware' AND c.detail IS NOT DISTINCT FROM 'hardware:gpu_claimed_by_another_hotkey' AND h.ok AND h.checked_at > c.created_at)
+          AND c.id NOT IN (SELECT value::bigint FROM jsonb_array_elements_text(${reviewed}::text::jsonb))
           AND NOT EXISTS (SELECT 1 FROM subnet_verifier_reviews r WHERE r.check_id=c.id AND c.kind='verifier' AND c.detail='disagreed_with_majority')) recent_failure,
       (SELECT count(*) FILTER(WHERE l.ok)::int FROM subnet_checks l WHERE l.hotkey=${miner.hotkey} AND l.kind='liveness' AND l.created_at>=${new Date(now - WEEK_MS)}) up,
       (SELECT count(*) FILTER(WHERE x.ok)::float8/nullif(count(*),0) FROM subnet_hardware_results x WHERE x.hotkey=${miner.hotkey} AND x.mode='active' AND x.checked_at>=${new Date(now - WEEK_MS)}) ssh,

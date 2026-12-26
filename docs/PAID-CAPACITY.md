@@ -494,7 +494,15 @@ alternatives, a full mutual replay, full uptime, clean surrounding history,
 prior and subsequent successful spot and hardware checks, and at least
 three passing model rechecks spanning an hour. Current failed expanded
 checks cannot qualify for this historical review. Signed gates, settled
-payments, roster eligibility and verifier restrictions remain unchanged.
+payments and verifier restrictions remain unchanged.
+
+Both roster planners exclude the exact failed check from the rolling 24-hour
+verification restriction when the signed epoch and the vesting review above
+support a correction. This also applies to eligible, explicitly reviewed
+verifier and stale GPU claim failures. A restored streak alone never grants
+clearance. Other failures still count, including newer checks on the same
+hotkey. Restart adjustments do not excuse verification failures. This affects
+future selection only and does not guarantee a seat.
 
 `streak_h` is the number of consecutive outage-free epochs ending at `E`, counted from the signed epochs.
 `V = ceil(72 h / epoch) = 60` epochs.
