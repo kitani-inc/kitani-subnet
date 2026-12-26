@@ -519,6 +519,7 @@ export function splitRollover(amount: bigint, scores: ReadonlyMap<string, number
  * Burn = policy burn + version cut + refund recovery + rounding + rollover that cannot fit under the cap.
  */
 export function allocateV2(a: {
+  protection?: string[];
   epoch: number;
   vacancyScale?: number; pool: bigint; owner: string; scale: number; scores: ReadonlyMap<string, number>; inputs: readonly V2Input[];
   samples?: ReadonlyMap<string, VersionCounts>; identity?: ReadonlyMap<string, {eligible: number; total: number}>;
@@ -618,6 +619,7 @@ export function allocateV2(a: {
   let recipients = pick(true);
   if (!recipients.size) recipients = pick(false);
   const {policyBurn, distributable} = rolloverBudget(a.epoch, leftover);
+  const paidByKey=new Map<string,bigint>();
   const awards = splitRollover(distributable, recipients);
   for (const [hotkey, amount] of awards) acct(hotkey).leftover = amount;
   // 5. Refund recovery comes off each hotkey's total and burns.
@@ -633,16 +635,48 @@ export function allocateV2(a: {
     x.debt -= x.recovered;
     const paid = total - x.recovered;
     if (paid > 0n) weights.push({hotkey: x.hotkey, weight: Number(paid) / Number(pool)});
+    paidByKey.set(x.hotkey,paid);
     burned -= paid;
   }
-  if (burned < 0n) throw Error('v2_overallocated');
+  // Pay only from the policy burn, after normal allocations and debt recovery.
+  const eligible=(a.protection??[]).filter(h=>h!==owner && !a.scores.has(h) &&
+    !accounts.get(h)?.recovered && !accounts.get(h)?.debt && a.streak(h)>=a.vestEpochs);
+  const awardsByKey=protectionAwards(pool,policyBurn,eligible,paidByKey);
+  let protectedAmount=0n;
+  for(const [h,amount] of awardsByKey) {
+    const x=acct(h);
+    x.base+=amount;
+    const existing=weights.find(w=>w.hotkey===h);
+    const weight=Number((paidByKey.get(h)??0n)+amount)/Number(pool);
+    if(existing) existing.weight=weight;
+    else weights.push({hotkey:h,weight});
+    protectedAmount+=amount;
+  }
+  burned-=protectedAmount;
+  if (burned < 0n || protectedAmount>policyBurn) throw Error('v2_overallocated');
   if (burned) weights.push({hotkey: owner, weight: Number(burned) / Number(pool)});
   weights.sort((p, q) => p.hotkey.localeCompare(q.hotkey));
   const list = [...accounts.values()].sort((p, q) => p.hotkey.localeCompare(q.hotkey));
   const sum = (f: (x: V2Account) => bigint) => list.reduce((n, x) => n + f(x), 0n);
   const distributed = sum(x => x.leftover);
   return {weights, accounts: list, burned, withheld, identityCut, leftover: distributed, leftoverRecipients: awards.size,
-    policyBurn, vacancyBurn, unallocatedRollover: distributable - [...awards.values()].reduce((n,v)=>n+v,0n),
+    policyBurn:policyBurn-protectedAmount, protectedAmount, protectedKeys:[...awardsByKey.keys()], vacancyBurn, unallocatedRollover: distributable - [...awards.values()].reduce((n,v)=>n+v,0n),
     credit: sum(x => x.credit), vested: sum(x => x.vested), released: sum(x => x.released), pending: sum(x => x.pending),
     forfeited: sum(x => x.forfeited), usage: sum(x => x.usage), recovered: sum(x => x.recovered)};
+}
+
+// Microdollars rounded down. Never borrow from other burns or regular payments.
+// Equal maximum per recipient when the budget is tight, irrespective of rank.
+export function protectionAwards(pool:bigint, policyBurn:bigint, eligible:string[], paid:Map<string,bigint>) {
+  const floor=pool/20000n;
+  const budget=policyBurn<pool/2000n?policyBurn:pool/2000n;
+  const keys=[...new Set(eligible)].filter(h=>(paid.get(h)??0n)<floor);
+  const awards=new Map<string,bigint>();
+  if(!keys.length || budget<=0n) return awards;
+  const limit=budget/BigInt(keys.length);
+  for(const h of keys) {
+    const gap=floor-(paid.get(h)??0n);
+    if(limit>0n) awards.set(h,gap<limit?gap:limit);
+  }
+  return awards;
 }

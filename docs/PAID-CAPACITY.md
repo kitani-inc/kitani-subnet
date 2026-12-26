@@ -701,3 +701,28 @@ the earlier `demand-roster-v1` policy applies if `KITANI_PAID_ROSTER_FROM_EPOCH`
 covered, and pays one combined tier with identity required. Otherwise the transition allocation applies.
 From the v2 activation epoch on, v1 publishes no further terms, and v1 snapshots are never reinterpreted
 under v2.
+
+### Incoming seat protection on SN132
+
+A miner without an active assignment can receive a temporary weight floor of
+0.005% while waiting for a published primary or reserve seat. Only complete
+epochs after publication that settle before activation qualify, for at most
+24 hours. Preview seats, late catch-up settlements and active seats do not qualify.
+The miner must have completed normal vesting before the lock, maintain the
+same verified hardware and operator, pass current qualification without a
+traffic waiver, have full epoch uptime, and meet version and identity checks.
+Missing evidence, gates, debt or refund recovery prevent payment.
+
+One seat per operator and GPU can receive protection in a rolling seven-day
+window. The first award pins that seat for the term. The gateway checks the
+coldkey, linked identity, hotkey and device IDs against signed award history.
+Payments cover only the difference below the floor after normal rewards.
+They draw exclusively from that epoch's leftover policy burn, capped at
+0.05% of the total miner pool across all recipients. If funds are scarce,
+each recipient has the same reduced maximum. Unused funds stay burned.
+The signed rewards.seat_protection entry lists the target term, hotkeys
+and total microdollars included in capacity. No private identifiers are added.
+
+This reduces pruning risk. Chain registration rules, validator timing and
+weight rounding still apply. No immunity, retroactive payment or seat change
+is implied.

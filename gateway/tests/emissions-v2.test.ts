@@ -544,3 +544,65 @@ for (const tier of ['open','zdr'] as const) test(`${tier} reserve promotion waiv
   expect(beatingNow(previous,contenders,undefined,vacancy,prior).has(key)).toBe(true);
   expect(vacancy.has(key)).toBe(false);
 });
+
+import { incoming, lockedSeats } from '../src/seat-protection';
+
+test('seat protection fills a gap from policy burn only, without diluting payments',()=>{
+  const params={epoch,pool:100_000_000n,owner:'burn',scale:2,scores:new Map([['paid',1]]),
+    inputs:[{hotkey:'tiny',cash:1000n,debit:0n},{hotkey:'large',cash:20000n,debit:0n},
+      {hotkey:'debt',cash:0n,debit:1n}],streak:(h:string)=>h==='new'?1:60,vestEpochs:60};
+  const base=allocateV2(params);
+  const r=allocateV2({...params,protection:['zero','zero','tiny','large','paid','burn','debt','new']});
+  expect(r.protectedKeys).toEqual(['zero','tiny']);
+  expect(r.protectedAmount).toBe(9300n);
+  expect(r.policyBurn).toBe(base.policyBurn-9300n);
+  expect(r.burned).toBe(base.burned-9300n);
+  expect(r.vacancyBurn).toBe(base.vacancyBurn);
+  for(const h of ['paid','large']) expect(r.weights.find(w=>w.hotkey===h)).toEqual(base.weights.find(w=>w.hotkey===h));
+  for(const h of ['zero','tiny']) expect(r.weights.filter(w=>w.hotkey===h)).toEqual([{hotkey:h,weight:0.00005}]);
+  expect(r.weights.reduce((s,w)=>s+w.weight,0)).toBeCloseTo(1,12);
+  expect(allocateV2({...params,epoch:416197,protection:['zero']}).protectedAmount).toBe(0n);
+  const many=allocateV2({...params,protection:Array.from({length:25},(_,i)=>String(i))});
+  expect(many.protectedAmount).toBe(50000n);
+  expect(many.weights.filter(w=>w.weight===.00002)).toHaveLength(25);
+});
+
+test('incoming seat cooldown follows operator, verified identity and GPU across hotkeys',()=>{
+  const t=only(QWEN,'open',2,0), active=planRosterV2(epoch,t,[cand()]);
+  const next=planRosterV2(epoch+20,t,[cand(),cand()]);
+  const [a,b]=next.members;
+  const pick=(prior:typeof a[],ok=true)=>incoming(active,next,prior.map(seat=>({term:epoch,seat})),()=>ok);
+  expect(pick([])).toHaveLength(2);
+  expect(pick([],false)).toEqual([]);
+  for(const diff of [{owner:a.owner},{person:a.person},{hotkey:a.hotkey},{gpus:a.gpus}])
+    expect(pick([{...active.members[0],...diff}])).toEqual([b.hotkey]);
+  b.owner=a.owner;
+  expect(pick([])).toEqual([a.hotkey]);
+  expect(incoming(active,next,[{term:next.epoch,seat:b}],m=>m!==b)).toEqual([]);
+  expect(incoming(next,next,[],()=>true)).toEqual([]);
+});
+
+test('signed seat protection works only after lock, ends at activation and survives restart',async()=>{
+  const h='5'+'T'.repeat(47), t=only(QWEN,'open',2,0);
+  const active=planRosterV2(epoch,t,[cand()]), next=planRosterV2(epoch+20,t,[cand({hotkey:h})]);
+  const start=epoch*ms;
+  await sql.begin(async tx=>{
+    const check=(now=start+ms)=>lockedSeats(tx,active,epoch,ms,epoch,()=>true,now);
+    expect(await check()).toBeUndefined();
+    await tx`INSERT INTO subnet_paid_rosters VALUES (${epoch+20},${new Date(start-1)},${JSON.stringify(next)}::text::jsonb)`;
+    expect((await check())?.keys).toEqual([]);
+    await tx`INSERT INTO subnet_hardware_hosts(hotkey,host,port,login,inference_port,signed_at,signature,registered_at)
+      VALUES (${h},'test',22,'test',8000,now(),'test',${new Date(start-100)})`;
+    expect((await check())?.keys).toEqual([h]);
+    expect(await check(start+20*ms)).toBeUndefined();
+    const old={...next,epoch:epoch-20};
+    await tx`INSERT INTO subnet_paid_rosters VALUES (${old.epoch},${new Date(start-40*ms)},${JSON.stringify(old)}::text::jsonb)`;
+    await tx`INSERT INTO subnet_epochs(epoch,payload,signature) VALUES (${epoch-25},
+      ${JSON.stringify({rewards:{seat_protection:{term:old.epoch,hotkeys:[h]}}})},'test')`;
+    expect((await check())?.keys).toEqual([]);
+    await tx`UPDATE subnet_epochs SET epoch=${epoch-140} WHERE epoch=${epoch-25}`;
+    expect((await check())?.keys).toEqual([h]);
+    await tx`UPDATE subnet_hardware_hosts SET registered_at=${new Date(start+1)} WHERE hotkey=${h}`;
+    expect((await check())?.keys).toEqual([]);
+  });
+});

@@ -381,6 +381,7 @@ if(rewards?.v2From) {
     qualificationFrom:config.netuid===132 ? SN132_TRIAL_EPOCH : undefined});
   setInterval(()=>void rostersV2!.refreshQualification(),30_000).unref();
   rostersV2.quality=(h,m)=>hub.qualificationQuality(h,m);
+  rewards.seatCheck = seat => rostersV2!.readyForSeat(seat);
   rostersV2.persons=()=>personMap(sql);
   void rostersV2.refreshQuote().catch(()=>console.warn('roster_quote_unavailable'));
   console.info(JSON.stringify({event:'emissions_v2',from_epoch:rewards.v2From,activation:new Date(rewards.v2From*epochMs).toISOString(),publish_by:rostersV2.publishBy,p95_ttft_bar_ms:v2Bar}));

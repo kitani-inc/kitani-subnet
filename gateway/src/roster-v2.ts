@@ -11,7 +11,7 @@ import type { SQL } from 'bun';
 import { isBlockedMiner } from './miner-bans';
 import {
   rolloverBudget, ROLLOVER_BURN_FROM, splitRollover, V2, V2_POLICY, MODEL_SPECS, TIERS, beatingNow, cleanStreak, compareCandidates, epochsFor, rankKey, groupKey, planRosterV2, retainsLowDemandSeat, publicRosterV2,
-  eligibleFor, qualification, requestMinimum, advanceChallenges, sizeTargets, validateV2,
+  type V2Member, personOf, unitsOf, eligibleFor, qualification, requestMinimum, advanceChallenges, sizeTargets, validateV2,
   type Demand, type Tier, type TierTarget, type V2Candidate, type V2Roster, unitsFor,
 } from './emissions-v2';
 import { CLASS_UNITS, LOAD, ceilingUnits, hardwareKey, provenAt, type Proven } from './load-test';
@@ -643,6 +643,16 @@ export class PaidRostersV2 {
 
   private retainsSeat(c: V2Candidate, tier: Tier) {
     return retainsLowDemandSeat(c,this.evidenceTargets.find(t=>t.model===c.model && t.tier===tier),this.evidencePrevious,this.evidencePrior);
+  }
+
+  readyForSeat(m: V2Member) {
+    const age=this.now()-this.lastPreview;
+    if(!this.lastPreview || age<0 || age>600_000 || !this.live().some(x=>
+      x.hotkey===m.hotkey && x.owner===m.owner && x.models.includes(m.model))) return false;
+    const c=this.candidates.find(x=>x.hotkey===m.hotkey && x.model===m.model);
+    return !!c && c.owner===m.owner && personOf(c)===m.person && c.gpus.length===m.gpus.length &&
+      m.gpus.every(g=>c.gpus.includes(g)) && eligibleFor(c,m.tier) && !qualification(c,this.o.barMs) &&
+      unitsOf(c)>=m.units && this.quality?.(m.hotkey,m.model)?.deprioritized===false;
   }
 
   private ranked(model: string, tier: Tier) {

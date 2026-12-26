@@ -935,3 +935,38 @@ test('live DeepSeek roster preview opens after verified checks, accepts 50 funde
   expect(r.lookup(hotkey).evidence[0]).toMatchObject({qualified:false,progress:{requests:50,required_requests:100}});
   expect(r.lookup(hotkey).v2?.vesting.of).toBe(72);
 });
+
+test('live settlement pays a locked, fully vested entrant only with matching evidence',async()=>{
+  const ms=4320000, epoch=Math.floor(Date.now()/ms)-1, start=epoch*ms;
+  const model='qwen/qwen4-35b-a3b', hotkey='5'+'J'.repeat(47),owner='5'+'L'.repeat(47);
+  const registered=new Date(start-90*ms),gpus=['gpu'];
+  const targets=sizeTargets([],undefined,epoch,ms).map(t=>({...t,primary:t.model===model&&t.tier==='open'?1:0,reserve:0}));
+  const c={hotkey,owner,model,gpus,zdr:false,observedSlots:4,provenSlots:4,ceilingUnits:1,
+    requests:200,success:1,p95Seconds:20,uptime7d:.99,sshPassRate:1,gpuWorkRate:.8,ttftP95Ms:1000,ttftMedianMs:600,latencyBasis:'us' as const};
+  const stats={[hotkey]:{uptime:1,gated:false}};
+  const checks=[{hotkey,kind:'liveness',ok:true,detail:'miner_version=0.2.8;readiness_v1='+owner+',100'}];
+  await sql.begin(async tx=>{
+    await tx`DELETE FROM subnet_epochs`;
+    await tx`INSERT INTO subnet_epochs(epoch,payload,signature)
+      SELECT n,${JSON.stringify({stats})},'sig' FROM generate_series(${epoch-62}::int,${epoch-1}::int) n`;
+    for(const plan of [planRosterV2(epoch,targets,[]),planRosterV2(epoch+20,targets,[c])])
+      await tx`INSERT INTO subnet_paid_rosters VALUES(${plan.epoch},${new Date(start-1000)},${JSON.stringify(plan)}::text::jsonb)`;
+    await tx`INSERT INTO subnet_reward_quotes VALUES(${epoch},100000000,${new Date(start-1000)},100,20)`;
+    await tx`INSERT INTO subnet_hardware_hosts(hotkey,host,port,login,inference_port,signed_at,signature,registered_at)
+      VALUES (${hotkey},'test',22,'test',8000,now(),'test',${registered})`;
+    await tx`INSERT INTO subnet_load_tests(hotkey,model,tested_at,conclusive,proven,units,ceiling_units,advertised,hardware,output_check,levels,group_hotkeys)
+      VALUES(${hotkey},${model},${new Date(start-5000)},true,4,1,1,4,${hardwareKey(registered,gpus)},'pass','[]','[]')`;
+    const settle=(ok=true)=>tx.savepoint(db=>rewardSettlement(db,epoch,ms,'burn',stats,true,countVersionSamples(checks),
+      {from:epoch,checks,seatCheck:()=>ok},[],undefined,undefined,undefined,undefined,epoch));
+    expect((await settle(false)).weights).toEqual([{hotkey:'burn',weight:1}]);
+    const result=await settle();
+    expect(result.summary).toMatchObject({seat_protection:{term:epoch+20,hotkeys:[hotkey],micro_usd:5000}});
+    expect(result.weights).toContainEqual({hotkey,weight:0.00005});
+    stats[hotkey].uptime=.9;
+    expect((await settle()).weights).toEqual([{hotkey:'burn',weight:1}]);
+    stats[hotkey].uptime=1;
+    await tx`UPDATE subnet_load_tests SET hardware='changed' WHERE hotkey=${hotkey}`;
+    expect((await settle()).weights).toEqual([{hotkey:'burn',weight:1}]);
+    throw Error('rollback seat test');
+  }).catch(e=>{if(e.message!=='rollback seat test') throw e;});
+});

@@ -1,3 +1,4 @@
+import { lockedSeats, type SeatCheck } from './seat-protection';
 import { POLICY_START } from './rollout';
 import { DS1214 } from './deepseek1214';
 import { DS_LAUNCH } from './deepseek-launch';
@@ -11,7 +12,7 @@ import type { CapacityWindow } from './reward-capacity';
 import { readinessShares } from './reward-readiness';
 import { fullWindowRates, transitionCapacity, type RewardWindowRow } from './reward-transition';
 import { allocateV2, cleanStreak, epochsFor, rosterScoresV2, V2, V2_POLICY } from './emissions-v2';
-import { provenAt } from './load-test';
+import { hardwareKey, provenAt } from './load-test';
 import { readVestingHistory, rosterForEpoch } from './roster-v2';
 import { customerLimit } from './customer-cap';
 
@@ -29,7 +30,7 @@ interface RewardAccount {
   recovered: bigint;
   debt: bigint;
 }
-export type RewardMode = { from: number; shadow: boolean; transitionFrom?: number; fairFrom?: number; paidFrom?: number; identityRedistributeFrom?: number; capacityRolloverFrom?: number; v2From?: number };
+export type RewardMode = { seatCheck?: SeatCheck; from: number; shadow: boolean; transitionFrom?: number; fairFrom?: number; paidFrom?: number; identityRedistributeFrom?: number; capacityRolloverFrom?: number; v2From?: number };
 export function rewardMode(setting?: string, from?: string, transition?: string, fair?: string): RewardMode | undefined {
   if (fair && (!transition || !/^[1-9]\d{0,8}$/.test(fair) || Number(fair) < Number(transition)))
     throw Error('Joint capacity must start at or after the reward transition epoch');
@@ -267,7 +268,7 @@ export async function rewardSettlement(
   stats: EpochStats,
   apply: boolean,
   samples = new Map<string, VersionCounts>(),
-  transition?: { from: number; fairFrom?:number; checks: Parameters<typeof readinessShares>[0]; persons?: ReadonlyMap<string,string> },
+  transition?: Transition,
   selfLinkedJobs: readonly string[] = [],
   identity?: IdentitySamples,
   paidRosterFrom?: number,
@@ -455,7 +456,7 @@ export async function rewardSettlement(
   };
 }
 
-type Transition = { from: number; fairFrom?: number; checks: Parameters<typeof readinessShares>[0]; persons?: ReadonlyMap<string, string> };
+type Transition = { seatCheck?: SeatCheck; from: number; fairFrom?: number; checks: Parameters<typeof readinessShares>[0]; persons?: ReadonlyMap<string, string> };
 
 /**
  * v2 (docs/PAID-CAPACITY.md): 75% capacity to demand-sized roster positions with 72-hour uptime vesting,
@@ -521,10 +522,34 @@ async function settleV2(sql: SQL, epoch: number, epochMs: number, owner: string,
     pending.set(r.hotkey, BigInt(r.pending_micro_usd));
     if (BigInt(r.launch_pending_micro_usd)>0n) launchPending.set(r.hotkey,BigInt(r.launch_pending_micro_usd));
   }
-  const history = await readVestingHistory(sql, epoch, vestEpochs - 1);
+  const lookback=transition.seatCheck ? vestEpochs+epochsFor(86_400_000,epochMs) : vestEpochs-1;
+  const signedHistory=await readVestingHistory(sql,epoch,lookback);
+  const history=signedHistory.slice(0,vestEpochs-1);
   const streaks = new Map<string, number>();
   const streak = (h: string) => { let n = streaks.get(h); if (n === undefined) streaks.set(h, n = cleanStreak(h, stats, history)); return n; };
-  const result = allocateV2({ epoch, vacancyScale:start.getTime()>=POLICY_START ? (plan.totalUnits-plan.filledUnits)*1e6 : 0, pool: BigInt(quote.pool_micro_usd), owner, scale, scores, inputs, samples, identity, pending, streak, vestEpochs, launch});
+  let protection: Awaited<ReturnType<typeof lockedSeats>>;
+  if(apply && transition.seatCheck && proven && history.length===vestEpochs-1 && history.every(Boolean)) {
+    // Optional protection must never interrupt ordinary settlement.
+    await sql`SAVEPOINT incoming_seats`;
+    try {
+      protection=await lockedSeats(sql,plan,epoch,epochMs,v2From,(m,registered,locked)=>{
+        const h=m.hotkey, s=stats[h], v=samples.get(h), id=approved.get(h);
+        const test=proven.get(h+'|'+m.model);
+        const required=vestEpochs+epoch-Math.floor(locked/epochMs);
+        if(required>signedHistory.length || !signedHistory.slice(0,required).every(r=>
+          r?.[h] && !r[h].gated && r[h].uptime>=V2.outageUptime)) return false;
+        return h!==owner && s?.uptime===1 && !s.gated && owners.get(h)===m.owner &&
+          streak(h)>=vestEpochs && !!v?.current && !v.unknown && !v.outdated &&
+          !!test && test.units>=m.units && test.hardware===hardwareKey(registered,m.gpus) &&
+          (m.tier!=='zdr' || (!!id?.total && id.eligible===id.total)) && transition.seatCheck!(m);
+      });
+    } catch {
+      await sql`ROLLBACK TO SAVEPOINT incoming_seats`;
+      console.warn('seat_protection_unavailable');
+    }
+    await sql`RELEASE SAVEPOINT incoming_seats`;
+  }
+  const result = allocateV2({ protection:protection?.keys, epoch, vacancyScale:start.getTime()>=POLICY_START ? (plan.totalUnits-plan.filledUnits)*1e6 : 0, pool: BigInt(quote.pool_micro_usd), owner, scale, scores, inputs, samples, identity, pending, streak, vestEpochs, launch});
   if (apply) {
     const rows = result.accounts.filter(a => a.gross || a.usage || a.debt || raw.get(a.hotkey)).map(a => ({
       epoch, hotkey: a.hotkey, gross_cash: (raw.get(a.hotkey) ?? 0n).toString(),
@@ -561,6 +586,8 @@ async function settleV2(sql: SQL, epoch: number, epochMs: number, owner: string,
       capacity_pending_micro_usd: n(result.pending),
       capacity_forfeited_micro_usd: n(result.forfeited),
       ...(result.vacancyBurn>0n ? {vacancy_burn_micro_usd:n(result.vacancyBurn)} : {}),
+      ...(result.protectedAmount ? {seat_protection:{term:protection!.term,hotkeys:result.protectedKeys,
+        micro_usd:n(result.protectedAmount)}} : {}),
       ...(result.policyBurn > 0n ? {leftover_burn_micro_usd: n(result.policyBurn)} : {}),
       leftover_to_roster_micro_usd: n(result.leftover),
       leftover_recipients: result.leftoverRecipients,
