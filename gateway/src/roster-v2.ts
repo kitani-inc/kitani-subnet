@@ -313,8 +313,12 @@ export async function rosterCandidatesV2(sql: SQL, live: readonly Live[], now: n
     if (claims.n !== gpus.length) { progress.set(miner.hotkey, 'Refresh your GPU claims and run the SSH check again.'); continue; }
     const hwKey = hardwareKey(row.registered_at, gpus);
     const ceiling = ceilingUnits((row.gpus as any[]).map(g => g?.class ?? null), o.ceilings ?? CLASS_UNITS);
-    // ZDR tier: a current production Sumsub verification plus the signed operator agreement.
-    const [identity] = hasEnrollments ? await sql`SELECT 1 AS ok FROM subnet_zdr_coldkeys c WHERE c.coldkey=${miner.owner} AND c.status='verified'
+    // KYC alone does not enable a hotkey. Only plan future ZDR seats on routes
+    // with matching owner consent. Dispatch still rechecks live approvals.
+    const [identity] = hasEnrollments ? await sql`SELECT EXISTS(
+        SELECT 1 FROM subnet_zdr_providers p WHERE p.hotkey=${miner.hotkey} AND p.coldkey=c.coldkey
+          AND p.enabled AND NOT p.operator_blocked
+      ) AS routing_enabled FROM subnet_zdr_coldkeys c WHERE c.coldkey=${miner.owner} AND c.status='verified'
       AND c.verified_at<=${new Date(now)} AND NOT public.kitani_coldkey_blocked(c.coldkey)
       AND EXISTS(SELECT 1 FROM subnet_signed_operator_agreements a WHERE a.coldkey=c.coldkey AND a.signed_at<=${new Date(now)})
       AND c.verification_method='sumsub' AND c.verification_source='sumsub:production'
@@ -333,9 +337,10 @@ export async function rosterCandidatesV2(sql: SQL, live: readonly Live[], now: n
     };
     const carriedSince = carry && miner.models.some(keeps) ? new Date(Math.max(now - WEEK_MS, carry.since)) : undefined;
 
-    const zdr = !!identity;
+    const zdr = identity?.routing_enabled === true;
     const openOnly = openKeys.has(miner.owner+'|'+miner.hotkey);
-    progress.set(miner.hotkey, openOnly ? 'Open only selected for future paid rosters.' : zdr ? 'Eligible for ZDR and open positions.' : 'Eligible for open positions. ZDR positions need Sumsub verification and the signed operator agreement.');
+    progress.set(miner.hotkey, openOnly ? 'Open only selected for future paid rosters.' : zdr ? 'Eligible for ZDR and open positions.' :
+      identity ? 'Eligible for open positions. ZDR positions require active ZDR routing on this hotkey.' : 'Eligible for open positions. ZDR positions need Sumsub verification and the signed operator agreement.');
     for (const model of new Set(miner.models)) {
       if (model === DS1214) {
         if (!validHardware(row.gpus)) continue;

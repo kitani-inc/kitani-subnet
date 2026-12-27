@@ -254,22 +254,35 @@ export class PaidRosters {
 
 
 export type RoutedMember={hotkey:string;owner:string;model:string;role:'primary'|'reserve';slots:number;tier?:'zdr'|'open'};
-export function rosterPreference(free:[string,number][],plan:{members:readonly RoutedMember[]}|undefined,model:string,active:(h:string)=>number,owner:(h:string)=>string|undefined,zdr=false):[string,number][] {
-  if(!plan||!ROSTER_TARGETS.some(t=>t.model===model))return free;
+/** The caller supplies the current ZDR approval set on every pick, including retries.
+ * An empty set denies dispatch. A roster position never confers permission. */
+export function rosterPreference(free:[string,number][],plan:{members:readonly RoutedMember[]}|undefined,model:string,active:(h:string)=>number,owner:(h:string)=>string|undefined,approved?:ReadonlySet<string>):[string,number][] {
+  if (approved) free = free.filter(([h]) => approved.has(h));
+  if (!plan) return free;
   // A selected GPU is committed to one model for the epoch, including its reserve role.
   const elsewhere=new Set(plan.members.filter(m=>m.model!==model&&owner(m.hotkey)===m.owner).map(m=>m.hotkey));
   free=free.filter(([h])=>!elsewhere.has(h));
   const members=plan.members.filter(m=>m.model===model&&owner(m.hotkey)===m.owner);
   const selected=new Map(members.map(m=>[m.hotkey,m]));
-  // v2: ZDR requests use ZDR positions; open requests use open positions, then idle ZDR positions.
-  // v1 members carry no tier and form one group.
-  const order:[('zdr'|'open'|undefined),'primary'|'reserve'][]=members.some(m=>m.tier)
-    ? (zdr?[['zdr','primary'],['zdr','reserve']]:[['open','primary'],['open','reserve'],['zdr','primary'],['zdr','reserve']])
+  // Open and ZDR traffic consume the same slots, even if a miner advertises more.
+  const capped = (m:RoutedMember, n:number): [string,number][] => {
+    const remaining = Math.min(n, m.slots - active(m.hotkey));
+    return remaining > 0 ? [[m.hotkey, remaining]] : [];
+  };
+  const order:[RoutedMember['tier'],RoutedMember['role']][]=members.some(m=>m.tier)
+    ? (approved?[['zdr','primary'],['zdr','reserve']]:[['open','primary'],['open','reserve'],['zdr','primary'],['zdr','reserve']])
     : [[undefined,'primary'],[undefined,'reserve']];
   for(const [tier,role] of order) {
-    const preferred=free.flatMap(([h,n])=>{const m=selected.get(h);return m?.role===role&&m.tier===tier&&active(h)<m.slots?[[h,Math.min(n,m.slots-active(h))] as [string,number]]:[];});
+    const preferred=free.flatMap(([h,n])=>{
+      const m=selected.get(h);
+      return m && m.role===role && m.tier===tier ? capped(m,n) : [];
+    });
     if(preferred.length)return preferred;
   }
-  // Overflow preserves every tier, ZDR allowlist and exclusion already applied by Hub.pick.
-  return free.filter(([h])=>!selected.has(h));
+  // Approved Open members join ordinary overflow, without a second seat or slot budget.
+  return free.flatMap(([h,n]):[string,number][]=>{
+    const m=selected.get(h);
+    if (!m) return [[h,n]];
+    return approved && m.tier==='open' ? capped(m,n) : [];
+  });
 }

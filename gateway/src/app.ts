@@ -218,6 +218,7 @@ export async function chat(deps: AppDeps, request: Request, zdr=false, free=fals
       if(!deps.zdrPolicy)throw unavailable('ZDR routing is unavailable.');
       try {allowed=await deps.zdrPolicy.approvedHotkeys(hotkey => deps.hub.sessionOwner(hotkey), true);}
       catch {throw unavailable('ZDR approvals are unavailable.');}
+      if (!allowed?.size) throw unavailable('No approved ZDR subnet miner is free.');
     }
     const linked = deps.hub.linkedHotkeys(avoid);
     if (linked.size && !exclude) deps.metrics?.inc('kitani_subnet_self_linked_skips_total');

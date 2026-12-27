@@ -4,6 +4,7 @@ import {
   advanceChallenges, readyChallenges, requiredPositions, rosterScoresV2, sizeTargets, targetUnits, updateChallenges, validateV2,
   type Demand, type TierTarget, type V2Candidate,
 } from '../src/emissions-v2';
+import { DS_SPEC } from '../src/deepseek1214';
 import { rosterPreference } from '../src/paid-roster';
 import { readinessShares } from '../src/reward-readiness';
 import { References, referenceRetake } from '../src/references';
@@ -275,11 +276,38 @@ test('routing: ZDR requests use ZDR positions; open requests use open, then idle
   const p = planRosterV2(epoch, targets, [z, o]);
   const owner = (h: string) => p.members.find(m => m.hotkey === h)?.owner;
   const free: [string, number][] = [[z.hotkey, 8], [o.hotkey, 8], ['overflow', 8]];
-  expect(rosterPreference(free, p, QWEN, () => 0, owner, true)).toEqual([[z.hotkey, 4]]);
-  expect(rosterPreference(free, p, QWEN, () => 0, owner, false)).toEqual([[o.hotkey, 4]]);
-  expect(rosterPreference(free, p, QWEN, h => h === o.hotkey ? 4 : 0, owner, false)).toEqual([[z.hotkey, 4]]);
-  expect(rosterPreference(free, p, QWEN, () => 4, owner, false)).toEqual([['overflow', 8]]);
+  expect(rosterPreference(free, p, QWEN, () => 0, owner, new Set([z.hotkey,o.hotkey]))).toEqual([[z.hotkey, 4]]);
+  expect(rosterPreference(free, p, QWEN, () => 0, owner)).toEqual([[o.hotkey, 4]]);
+  expect(rosterPreference(free, p, QWEN, h => h === o.hotkey ? 4 : 0, owner)).toEqual([[z.hotkey, 4]]);
+  expect(rosterPreference(free, p, QWEN, () => 4, owner)).toEqual([['overflow', 8]]);
 });
+
+for (const {model} of [...MODEL_SPECS, DS_SPEC]) {
+  test(`ZDR overflow shares the Open slot budget and requires approval: ${model}`, () => {
+    const seat = (hotkey:string, tier:'zdr'|'open', role:'primary'|'reserve') =>
+      ({hotkey, owner:'operator', model, slots:4, tier, role});
+    const plan = {members:[
+      seat('primary','zdr','primary'), seat('reserve','zdr','reserve'),
+      seat('open','open','primary'), seat('spare','open','reserve'),
+      {...seat('elsewhere','open','primary'),model:'different-model'},
+    ]};
+    const free: [string,number][] = plan.members.map(m=>[m.hotkey, 32]);
+    free.push(['unseated', 5]);
+    const owner = () => 'operator';
+    const approved = new Set(['reserve','open','spare','elsewhere','unseated']);
+    const before = JSON.stringify(plan);
+    // Missing primary consent, then a busy reserve. The other model is never borrowed.
+    expect(rosterPreference(free,plan,model,()=>0,owner,approved)).toEqual([['reserve',4]]);
+    const busy = (h:string) => h==='open' ? 3 : 4;
+    expect(rosterPreference(free,plan,model,busy,owner,approved)).toEqual([['open',1],['unseated',5]]);
+    expect(rosterPreference(free,plan,model,()=>4,owner,approved)).toEqual([['unseated',5]]);
+    expect(rosterPreference(free,plan,model,busy,owner,new Set(['spare','elsewhere']))).toEqual([]);
+    expect(rosterPreference(free,plan,model,()=>0,owner,new Set())).toEqual([]);
+    expect(rosterPreference(free,undefined,model,()=>0,owner,new Set())).toEqual([]);
+    expect(rosterPreference([['spare',1]],plan,model,()=>0,owner,approved)).toEqual([['spare',1]]);
+    expect(JSON.stringify(plan)).toBe(before);
+  });
+}
 
 test('readiness counts one unit per person (Sumsub identity), not per coldkey', () => {
   const ck = (c: string) => '5' + c.repeat(47);

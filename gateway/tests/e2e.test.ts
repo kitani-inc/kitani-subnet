@@ -626,6 +626,52 @@ async function joinZdr(profile: typeof honest | typeof open, coldkey = owner) {
 }
 
 
+test('ZDR overflow can use a consented Open seat once, never an unapproved primary or a linked wallet', async () => {
+  const model = FREE_MODEL;
+  await sql`INSERT INTO models(id,context_length) VALUES(${model},32768)`;
+  const original = hub['o'].isRegistered, roster = hub['o'].paidRoster;
+  const detail = epochs.servedDetail;
+  try {
+    epochs.servedDetail = true; // Same v2 accounting mode as server.ts with schema 108.
+    hub['o'].isRegistered = () => ({owner});
+    const {m:primary} = await join_(open,[model]);
+    hub['o'].isRegistered = () => ({owner:nextOwner});
+    const {m:overflow} = await join_(open,[model]);
+    hub['o'].paidRoster = () => ({members:[
+      {model,owner,hotkey:primary.hotkey,role:'primary',tier:'zdr',slots:4},
+      {model,owner:nextOwner,hotkey:overflow.hotkey,role:'reserve',tier:'open',slots:4},
+    ]});
+    const owners = {[primary.hotkey]:owner,[overflow.hotkey]:nextOwner};
+    deps.zdrPolicy = new DatabaseZdrPolicy(sql,async()=>({owners, block:100, synced_at:Date.now()/1000}));
+    let replays = 0;
+    deps.spot = {maybe:()=>{replays++;}} as any;
+    const send = (avoid?:string) => fetch(base+'/internal/v1/zdr/chat/completions',{
+      method:'POST',body:JSON.stringify({...msg,model}),headers:{
+        authorization:'Bearer '+INTERNAL,'content-type':'application/json','x-kitani-job-id':'zdr_'+ ++jobSeq,
+        ...(avoid ? {'x-kitani-avoid-wallets':avoid} : {}),
+      },
+    });
+    expect((await send()).status).toBe(429);
+    await enableZdr(sql,overflow.hotkey,nextOwner);
+    expect((await send(nextOwner)).status).toBe(429);
+    const r = await send();
+    expect(r.status).toBe(200);
+    expect(r.headers.get('x-kitani-zdr')).toBe('true');
+    await r.json();
+    // A duplicate completion cannot earn a second credit or change the original attribution.
+    await epochs.recordServed(r.headers.get('x-kitani-job')!,primary.hotkey,model,{zdr:false});
+    await sql`UPDATE subnet_zdr_providers SET enabled=false WHERE hotkey=${overflow.hotkey}`;
+    expect((await send()).status).toBe(429);
+    expect(replays).toBe(0);
+    const served = await sql`SELECT hotkey,zdr,model FROM subnet_served`;
+    expect([...served]).toEqual([{hotkey:overflow.hotkey,zdr:true,model}]);
+  } finally {
+    epochs.servedDetail = detail;
+    hub['o'].isRegistered = original;
+    hub['o'].paidRoster = roster;
+  }
+});
+
 test('ZDR checks ownership, coldkey verification, blocks and per-hotkey consent on each dispatch', async () => {
   const { m } = await joinZdr(open);
   const { m: sibling } = await joinZdr(open);
@@ -716,6 +762,8 @@ test('support reports effective consent read-only; dispatch persists a newly obs
 
 test('ZDR fails closed when the policy is missing or unavailable',async()=>{
  await join_(open);expect((await zdrChat()).status).toBe(429);
+ deps.zdrPolicy={approvedHotkeys:async()=>undefined as any};
+ expect((await zdrChat()).status).toBe(429);
  deps.zdrPolicy={approvedHotkeys:async()=>{throw new Error('database unavailable')}};
  expect((await zdrChat()).status).toBe(429);
 });

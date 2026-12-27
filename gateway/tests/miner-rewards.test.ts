@@ -616,6 +616,7 @@ test('v2 roster service: tiers from real evidence, US latency bar, publication 2
     agreement_version,agreement_text,agreement_sha256,signed_at,signed_ip,hotkey_message,coldkey,coldkey_message,coldkey_signature)
     VALUES(gen_random_uuid(),${keyA},'approved','A','individual','','x','a@example.com','x','qwen','A','owner','v3',${text},encode(sha256(convert_to(${text},'UTF8')),'hex'),
     ${new Date(now - 86400000)},'127.0.0.1','m',${A},'m','sig')`;
+  await sql`INSERT INTO subnet_zdr_providers(hotkey,coldkey,enabled) VALUES(${keyA},${A},true)`;
   let job = 0;
   for (const [hotkey, owner, gpu, ttft] of [[keyA, A, 'a', 900], [keyB, B, 'b', 1200], [keyC, C, 'c', 9000]] as const) {
     const uuid = 'GPU-' + gpu.repeat(8) + '-0000-0000-0000-000000000000';
@@ -697,6 +698,13 @@ test('v2 roster service: tiers from real evidence, US latency bar, publication 2
   await r.refresh();
   expect((r.view() as any).preview.members).toEqual(view.preview.members);
   await sql`DELETE FROM subnet_roster_preferences WHERE hotkey=${keyA}`;
+  // Still verified for KYC, but no new ZDR position if the hotkey cannot take ZDR requests.
+  await sql`UPDATE subnet_zdr_providers SET operator_blocked=true WHERE hotkey=${keyA}`;
+  expect(await candidate()).toMatchObject({zdr:false,kyc:'verified'});
+  await sql`UPDATE subnet_zdr_providers SET operator_blocked=false,enabled=false WHERE hotkey=${keyA}`;
+  expect(await candidate()).toMatchObject({zdr:false,kyc:'verified'});
+  await sql`DELETE FROM subnet_zdr_providers WHERE hotkey=${keyA}`;
+  expect(await candidate()).toMatchObject({zdr:false,kyc:'verified'});
   await sql`DELETE FROM subnet_paid_rosters WHERE plan->>'policy'='demand-roster-v2'`;
 });
 

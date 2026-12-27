@@ -525,9 +525,15 @@ export class Hub {
         return key?this.remember(key,trial):trial;
       }
     }
-    const free = rosterPreference(healthy.length ? healthy : degraded,this.o.paidRoster?.(),model,
-      h=>[...(this.byHotkey.get(h)?.models.values()??[])].reduce((n,m)=>n+m.active,0),h=>this.sessionOwner(h),!!allowed);
-    if (!free.length && interruptible.length) return interruptible[0]!;
+    const plan = this.o.paidRoster?.();
+    const active = (h:string) => [...(this.byHotkey.get(h)?.models.values()??[])].reduce((n,m)=>n+m.active,0);
+    const owner = (h:string) => this.sessionOwner(h);
+    const free = rosterPreference(healthy.length ? healthy : degraded, plan, model, active, owner, allowed);
+    if (!free.length && interruptible.length) {
+      // Preemption replaces one free job. It cannot bypass a seat or borrow another model's slots.
+      const replacement = rosterPreference(interruptible.map(h=>[h,1]), plan, model, h=>active(h)-1, owner, allowed);
+      if (replacement.length) return replacement[0]![0];
+    }
     if (!free.length && audit && (!priority || priority === 'paid')) {
       // The two reserved sessions may include the last free route for this customer's tier or ZDR policy.
       audit.abort('customer_needs_route');

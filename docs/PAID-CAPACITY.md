@@ -215,8 +215,8 @@ Every model has two separately sized groups of positions.
 
 | Tier | Extra requirement | Serves |
 |---|---|---|
-| ZDR | A current **production Sumsub** verification of the operator's coldkey (`verification_method='sumsub'`, `verification_source='sumsub:production'`, approved enrollment, not blocked) **and** a signed operator agreement | Zero-data-retention requests first, then open requests |
-| Open | None. No KYC. | Open requests |
+| ZDR | A current **production Sumsub** verification of the operator's coldkey (`verification_method='sumsub'`, `verification_source='sumsub:production'`, approved enrollment, not blocked) **and** a signed operator agreement, with ZDR routing enabled and unblocked for this hotkey under its current owner | Zero-data-retention requests first, then open requests |
+| Open | None. No KYC. | Open requests. ZDR overflow only with separate, active ZDR approval. |
 
 Verified owners can sign in with the registered coldkey at [Manage hotkeys](https://provider.kitani.ai/#account?manage=1) and set **Paid tier** per hotkey. **Auto** considers ZDR first if eligible, then Open. **Open only** removes that hotkey from ZDR selection and ends its ZDR challenge on the next refresh. Switching back requires a new challenge where applicable. Save before roster preparation. Published assignments, KYC and the separate ZDR routing switch stay unchanged. A hotkey or GPU can hold only one paid position. Changing tiers guarantees neither a seat nor a unit count.
 
@@ -646,11 +646,15 @@ One person may still hold many positions on merit.
 
 ## Routing
 
-From activation, ZDR requests go to free ZDR-tier primary positions, then ZDR-tier reserves, then other
-approved ZDR miners. Open requests go to open primaries, then open reserves, then idle ZDR positions, then
-overflow. Assigned members get at most their position's `slots` concurrent requests through this preference.
-Customer tiers, ZDR approvals, self-traffic exclusion, affinity and TTFT-first routing still apply before
-this preference.
+ZDR requests prefer ZDR primaries, then ZDR reserves. If neither can serve the request, other approved
+miners can handle overflow, including Open holders on the same model. Each attempt and retry requires
+current ZDR routing consent for the registered hotkey and owner. If no eligible route is available, the
+gateway returns HTTP 429. It never sends the request to an unapproved miner.
+
+Open requests prefer Open primaries, then Open reserves, then idle ZDR positions, then overflow. Both
+types of traffic share the same assigned slot limit. Serving overflow earns no extra position or capacity
+units. The normal funded usage rules apply once per job. Self-traffic exclusions and context limits still
+apply. Published rosters stay fixed even if a miner turns off ZDR routing during a term.
 
 ## Public preview and endpoints
 
