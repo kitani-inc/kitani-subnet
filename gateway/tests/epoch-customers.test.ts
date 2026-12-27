@@ -276,3 +276,55 @@ test('operator GLM appeal binds a single prior audit, check and clean signed epo
     expect(await review()).toEqual([]);
   } finally { registerSpotEvidence(); }
 });
+
+test('known-answer appeal matches the graded verifier, leaves originals and cannot waive another failure',async()=>{
+  const {SpotAudit}=await import('../src/spot-audit');
+  const {registerSpotEvidence,applyVerificationReviews}=await import('../src/spot-vesting');
+  const {createHash}=await import('node:crypto');
+  const {GLM_FLASH:model}=await import('../src/glm-first');
+  const at=Date.UTC(2026,11,26), epoch=420100, miner='graded';
+  const audit=new SpotAudit(':memory:',()=>at);
+  const add=(kind:string,minutes:number,ok=true)=>sql`INSERT INTO subnet_checks
+    (epoch,hotkey,kind,ok,detail,model,created_at) VALUES(${epoch},${miner},${kind},${ok},
+    ${ok?'pass':'known_answer_confirmed'},${model},${new Date(at+minutes*60000)}) RETURNING id`;
+  const [check]=await add('verifier',0,false);
+  const trace={model,miner:'customer-origin',sampled:false,thresholds:{top1:.7,overlap:.75,distance:.45},
+    checks:[8,3].map(compared=>({source:'known' as const,verifier:miner,score:{compared,overlap:.9,distance:.2,pass:false}}))};
+  audit.record(epoch,trace,'known_answer_failed');
+  const read=(m:string,e:number,t:number)=>audit.knownAnswerIncident(m,e,t);
+  const row=read(model,epoch,at)!;
+  expect(row.miner).toBe('customer-origin');
+  expect(audit.spreadIncidents(model,epoch,epoch+1)).toEqual([]);
+  const appeal={checkId:String(check.id),epoch,miner,auditMs:at,reason:'reviewed',
+    digest:createHash('sha256').update(row.evidence).digest('hex')};
+  const review=async(patch:Partial<typeof appeal>={},uptime=1)=>{
+    const stat={uptime,gated:true};
+    const ids=await applyVerificationReviews(sql,epoch,epoch+1,new Map([[epoch,{graded:stat}]]),undefined,{...appeal,...patch});
+    expect(stat.gated).toBe(!ids.length);
+    return ids;
+  };
+  try {
+    registerSpotEvidence(()=>[],read);
+    await add('verify',1);await add('verify',15);await add('verify',70);
+    await sql`INSERT INTO subnet_hardware_results(hotkey,mode,ok,trigger,checked_at)
+      VALUES('graded','active',true,'test',${new Date(at-60000)}),('graded','active',true,'test',${new Date(at+90000)})`;
+    expect(await review()).toEqual([]);
+    await add('spot',450);
+    expect(await review()).toEqual([appeal.checkId]);
+    expect(await review({},.99)).toEqual([]);
+    for(const patch of [{digest:'wrong'},{checkId:'0'},{auditMs:at+1},{miner:'customer-origin'},{epoch:epoch+1},{reason:''}])
+      expect(await review(patch)).toEqual([]);
+    for(const change of [{verifier:'another'},{source:'peer'},{score:{...trace.checks[0].score,pass:true}}]){
+      const evidence=JSON.stringify({...JSON.parse(row.evidence),checks:[trace.checks[0],{...trace.checks[1],...change}]});
+      registerSpotEvidence(()=>[],()=>({...row,evidence}));
+      expect(await review({digest:createHash('sha256').update(evidence).digest('hex')})).toEqual([]);
+    }
+    registerSpotEvidence(()=>[],read);
+    await add('spot',4,false);
+    expect(await review()).toEqual([]);
+    expect((await sql`SELECT ok,detail FROM subnet_checks WHERE id=${check.id}`)[0])
+      .toMatchObject({ok:false,detail:'known_answer_confirmed'});
+    audit.record(epoch,trace,'known_answer_failed');
+    expect(read(model,epoch,at)).toBeUndefined();
+  } finally {registerSpotEvidence();audit.close();}
+});

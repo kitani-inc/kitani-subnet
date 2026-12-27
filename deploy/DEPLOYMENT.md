@@ -81,6 +81,15 @@ and record the decision in `reason`. Check ban history first. The gateway checks
 other failures, hardware and subsequent rechecks. This grants no work credit or seat. Archive the
 file after the affected epoch has left both lookbacks. Removing it withdraws the review.
 
+The separate `glm-verifier-appeal.json` file uses the same fields for a reviewed historical GLM
+known-answer pair recorded before 2026-12-27 20:21:03 UTC. Here `miner` identifies the verifier
+on **both** failed probes. The audit row's miner is the request origin. The gateway requires a
+unique matching audit row, one sole epoch failure, full uptime, active hardware passes before and
+after the incident, three later model rechecks spanning an hour and a successful spot check within
+12 hours. The decision affects only the vesting history and recent roster exclusion. It leaves the
+verifier voting history, signed scores and settled payments intact. Neither file enables future appeals
+automatically. Keep both files private and writable only by the operator.
+
 ### Operator capacity audits
 
 With automatic pair checks enabled, the gateway container exposes a private Unix

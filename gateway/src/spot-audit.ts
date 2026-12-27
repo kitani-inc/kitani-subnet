@@ -76,5 +76,13 @@ export class SpotAudit {
       "SELECT epoch,miner,at_ms,evidence,model FROM spot_audit WHERE outcome='miner_caught' AND (? IS NULL OR model=?) AND epoch>=? AND epoch<?"
     ).all(model,model,start,end);
   }
+  // A known-answer audit's miner column is the customer job's origin.
+  // Only the two embedded verifier fields identify the operator being graded.
+  knownAnswerIncident(model:string,epoch:number,at:number) {
+    const rows=this.db.query<{miner:string;evidence:string},[string,number,number]>(
+      "SELECT miner,evidence FROM spot_audit WHERE model=? AND epoch=? AND at_ms=? AND outcome='known_answer_failed' LIMIT 2"
+    ).all(model,epoch,at);
+    return rows.length===1 ? rows[0] : undefined;
+  }
   close() { this.db.close(); }
 }

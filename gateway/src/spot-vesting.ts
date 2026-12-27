@@ -10,7 +10,9 @@ type Incident = {model:string; epoch:number; miner:string; at_ms:number; evidenc
 type Source = (start:number,end:number)=>Incident[];
 // Settlement uses a transaction client distinct from the roster reader. Both use the same gateway audit.
 let source:Source|undefined;
-export function registerSpotEvidence(read?:Source) { source=read; }
+type KnownSource = (model:string,epoch:number,at:number)=>Pick<Incident,'miner'|'evidence'>|undefined;
+let knownSource:KnownSource|undefined;
+export function registerSpotEvidence(read?:Source,known?:KnownSource) { source=read; knownSource=known; }
 
 // Two calibrated RTX 5090 profiles failed with 16 identical tokens and mean
 // distance 0.684498. This is a limit for reviewing vesting, never a pass bar.
@@ -93,30 +95,47 @@ async function reviewSpreadHistory(sql:SQL,start:number,end:number,
 // Operator adjudication is distinct from automatic drift detection. This
 // directory is mounted read-only, separately from the gateway's audit DB.
 type GlmAppeal = {checkId:string; epoch:number; miner:string; auditMs:number; digest:string; reason:string};
-function readGlmAppeal():GlmAppeal|undefined {
-  try { return JSON.parse(readFileSync('/run/kitani-capacity/glm-appeal.json','utf8')); }
+function readGlmAppeal(verifier:boolean):GlmAppeal|undefined {
+  const file=verifier?'glm-verifier-appeal.json':'glm-appeal.json';
+  try { return JSON.parse(readFileSync('/run/kitani-capacity/'+file,'utf8')); }
   catch (err:any) { if(err?.code!=='ENOENT') console.warn('invalid_glm_appeal'); }
 }
 
-async function reviewedGlmCheck(sql:SQL, a:GlmAppeal) {
-  if (!source || !Number.isSafeInteger(a.epoch) || !Number.isSafeInteger(a.auditMs) ||
+function matchesKnownAppeal(a:GlmAppeal) {
+  // Historical operator decision only. A later pair or a failed customer
+  // replay must never inherit it, even on the same miner or same epoch.
+  if (a.auditMs>=Date.parse('2026-12-27T20:21:03Z')) return false;
+  const row=knownSource?.(GLM_FLASH,a.epoch,a.auditMs);
+  if (!row || row.miner===a.miner || createHash('sha256').update(row.evidence).digest('hex')!==a.digest) return false;
+  const t:SpotTrace & {version:number}=JSON.parse(row.evidence);
+  return t.version===3 && t.checks.length===2 && t.checks.every(({source,verifier,score:s})=>
+    source==='known' && verifier===a.miner && s?.pass===false && s.compared>0 && s.compared<=16 &&
+    s.overlap>=.75 && s.overlap<=1 && s.distance!==null && s.distance>=0 && s.distance<=.51);
+}
+
+function matchesCustomerAppeal(a:GlmAppeal) {
+  if (!source) return false;
+  const row=source(a.epoch,a.epoch+1).find(r=>r.epoch===a.epoch && r.miner===a.miner &&
+    r.model===GLM_FLASH && r.at_ms===a.auditMs && createHash('sha256').update(r.evidence).digest('hex')===a.digest);
+  if (!row) return false;
+  const t:SpotTrace & {version:number}=JSON.parse(row.evidence);
+  return row.at_ms<Date.parse('2026-12-27T07:08:27Z') && t.version===3 && t.sampled===true &&
+    t.tailConfirmed===undefined && t.glmWideConfirmed===undefined &&
+    t.checks.map(c=>c.source).join(',')==='peer,retry,peer,retry,reference,mutual' &&
+    t.checks[4].score===null && t.checks[5].score?.verdict==='pass' &&
+    t.checks.slice(0,4).every(({score:s})=>s?.verdict==='fail' && s.compared===1 && s.outside===1);
+}
+
+async function reviewedGlmCheck(sql:SQL, a:GlmAppeal, verifier:boolean) {
+  if (!Number.isSafeInteger(a.epoch) || !Number.isSafeInteger(a.auditMs) ||
       typeof a.checkId!=='string' || !/^[1-9][0-9]{0,17}$/.test(a.checkId) ||
       typeof a.reason!=='string' || !a.reason.trim() || a.reason.length>500 ||
       typeof a.miner!=='string' || typeof a.digest!=='string') return;
-  const row=source(a.epoch,a.epoch+1).find(r=>r.epoch===a.epoch && r.miner===a.miner &&
-    r.model===GLM_FLASH && r.at_ms===a.auditMs && createHash('sha256').update(r.evidence).digest('hex')===a.digest);
-  if (!row) return;
-  const t:SpotTrace & {version:number}=JSON.parse(row.evidence);
-  // Only historical first-token decisions predating the expanded GLM check.
-  // A rejected expanded check can never be excused through this path.
-  if (row.at_ms>=Date.parse('2026-12-27T07:08:27Z') || t.version!==3 || t.sampled!==true ||
-      t.tailConfirmed!==undefined || t.glmWideConfirmed!==undefined ||
-      t.checks.map(c=>c.source).join(',')!=='peer,retry,peer,retry,reference,mutual' ||
-      t.checks[4].score!==null || t.checks[5].score?.verdict!=='pass' ||
-      !t.checks.slice(0,4).every(({score:s})=>s?.verdict==='fail' && s.compared===1 && s.outside===1)) return;
+  if (!(verifier ? matchesKnownAppeal(a) : matchesCustomerAppeal(a))) return;
   const [check]=await sql`SELECT c.id FROM subnet_checks c
     WHERE c.id=${a.checkId}::bigint AND c.epoch=${a.epoch} AND c.hotkey=${a.miner}
-      AND c.kind='spot' AND c.model=${GLM_FLASH} AND NOT c.ok AND c.detail='verifiers_confirmed_mismatch'
+      AND c.model=${GLM_FLASH} AND NOT c.ok AND c.kind=${verifier?'verifier':'spot'}
+      AND c.detail=${verifier?'known_answer_confirmed':'verifiers_confirmed_mismatch'}
       AND abs(extract(epoch FROM c.created_at)*1000-${a.auditMs}::bigint)<=2000
       AND NOT EXISTS (SELECT FROM subnet_checks b WHERE b.hotkey=c.hotkey AND b.epoch=c.epoch
         AND NOT b.ok AND b.id<>c.id)
@@ -124,20 +143,22 @@ async function reviewedGlmCheck(sql:SQL, a:GlmAppeal) {
         AND h.ok AND h.checked_at BETWEEN c.created_at-interval '24 hours' AND c.created_at)
       AND EXISTS (SELECT FROM subnet_hardware_results h WHERE h.hotkey=c.hotkey AND h.mode='active'
         AND h.ok AND h.checked_at>c.created_at AND h.checked_at<=c.created_at+interval '6 hours')
+      AND EXISTS (SELECT FROM subnet_checks s WHERE s.hotkey=c.hotkey AND s.ok AND s.model=c.model
+        AND s.kind='spot' AND coalesce(s.detail,'') NOT LIKE 'admission:%'
+        AND s.created_at>c.created_at AND s.created_at<=c.created_at+
+          CASE WHEN ${verifier}::boolean THEN interval '12 hours' ELSE interval '6 hours' END)
       AND EXISTS (SELECT FROM subnet_checks x WHERE x.hotkey=c.hotkey AND x.ok AND x.model=c.model
-        AND x.kind IN ('verify','spot') AND coalesce(x.detail,'') NOT LIKE 'admission:%'
+        AND x.kind='verify' AND coalesce(x.detail,'') NOT LIKE 'admission:%'
         AND x.created_at>c.created_at AND x.created_at<=c.created_at+interval '6 hours'
-        GROUP BY x.hotkey HAVING count(*) FILTER (WHERE x.kind='spot')>=1
-          AND count(*) FILTER (WHERE x.kind='verify')>=3
-          AND max(x.created_at) FILTER (WHERE x.kind='verify')-
-              min(x.created_at) FILTER (WHERE x.kind='verify')>=interval '1 hour')`;
+        GROUP BY x.hotkey HAVING count(*)>=3 AND max(x.created_at)-min(x.created_at)>=interval '1 hour')`;
   return check && String(check.id);
 }
 
 // The same review decides vesting continuity and the exact failed rows
 // excluded from roster selection. Never infer clearance from a streak alone.
 export async function applyVerificationReviews(sql:SQL,start:number,epoch:number,
-  signed:Map<number,Record<string,{uptime:number;gated:boolean}>>, appeal=readGlmAppeal()) {
+  signed:Map<number,Record<string,{uptime:number;gated:boolean}>>, customerAppeal=readGlmAppeal(false),
+  verifierAppeal=readGlmAppeal(true)) {
   const ids:string[]=[];
   const manual = await sql`SELECT c.id,c.epoch,c.hotkey FROM subnet_verifier_reviews r JOIN subnet_checks c ON c.id=r.check_id
     WHERE r.restore_vesting AND NOT c.ok AND (
@@ -162,11 +183,12 @@ export async function applyVerificationReviews(sql:SQL,start:number,epoch:number
   }
   try { await reviewSpreadHistory(sql,start,epoch,signed,ids); }
   catch { console.warn('spot_vesting_review_unavailable'); }
-  if (appeal && appeal.epoch>=start && appeal.epoch<epoch) {
+  for (const [appeal,verifier] of [[customerAppeal,false],[verifierAppeal,true]] as const) {
+    if (!appeal || appeal.epoch<start || appeal.epoch>=epoch) continue;
     const stat=signed.get(appeal.epoch)?.[appeal.miner];
     if (stat?.gated && stat.uptime===1) {
       try {
-        const id=await reviewedGlmCheck(sql,appeal);
+        const id=await reviewedGlmCheck(sql,appeal,verifier);
         if (id) { stat.gated=false; ids.push(id); }
       } catch { console.warn('glm_appeal_unavailable'); }
     }

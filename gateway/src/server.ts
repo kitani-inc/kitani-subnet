@@ -290,7 +290,8 @@ if (config.production) {
   try {
     spotAudit = new SpotAudit('/var/lib/kitani-capacity/spot-audit.sqlite');
     const evidence=spotAudit;
-    registerSpotEvidence((start,end)=>evidence.spreadIncidents(null,start,end));
+    registerSpotEvidence((start,end)=>evidence.spreadIncidents(null,start,end),
+      (model,epoch,at)=>evidence.knownAnswerIncident(model,epoch,at));
     setInterval(() => {
       try { spotAudit?.sweep(); } catch { console.warn('spot_audit_cleanup_failed'); }
     }, 3_600_000).unref();
