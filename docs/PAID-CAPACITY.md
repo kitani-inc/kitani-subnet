@@ -408,6 +408,12 @@ Valid candidates for a model and tier are ordered by:
    A miner's own busy report alone earns no exemption. Unmarked historical rounds still count. The denominator is at least 25% of
    all rounds (rounded up) or 24 rounds, whichever is larger, capped at the total round count.
 
+If the gateway has reserved a miner for a load test, hardware check or idle
+verification when its liveness probe is due, the gateway can send the probe
+after the hold ends in the same five-minute slot. Only a successful probe
+earns uptime. A hold that lasts through the slot earns no credit. A failed
+probe, timeout or miner-reported busy response gets no second attempt.
+
 Ties on all three are broken by:
 
 4. operator diversity (fewer positions already held in this group by the same person);

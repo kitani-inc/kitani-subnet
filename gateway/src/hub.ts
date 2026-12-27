@@ -365,7 +365,7 @@ export class Hub {
           if (slot.active > 0) continue;
           const starts = slot.starts ?? 0;
           score = await this.verify(s, fp);
-          // Spot/liveness checks can run during a hold. A completed fingerprint
+          // Spot checks can run during a hold. A completed fingerprint
           // uses exactly one stream per probe; extra starts invalidate an idle comparison.
           if (!score.pass && score.observed && (slot.starts ?? 0) - starts !== fp.probes.length) continue;
         } finally { slot.holding = false; }
@@ -398,7 +398,9 @@ export class Hub {
   /** Liveness: a tiny probe on one verified model. */
   async liveness(hotkey: string) {
     const s = this.byHotkey.get(hotkey);
-    if (!s || s.state !== 'serving' || s.draining || [...s.models.values()].some(slot => slot.holding)) return;
+    if (!s || s.state !== 'serving' || s.draining) return;
+    // This flag is set only by the gateway, before any liveness request is sent.
+    if ([...s.models.values()].some(slot => slot.holding)) return 'held' as const;
     const model = [...s.models].find(([, m]) => m.verified)?.[0];
     let ok = false;
     let firstMs: number | undefined;
@@ -441,6 +443,7 @@ export class Hub {
     }
     if (s.draining) return;
     await this.o.events.check(hotkey, 'liveness', ok, model, readinessEvidence(owner, firstMs, s.hello?.version, ownerChanged));
+    return 'recorded' as const;
   }
 
   /** Attestation expires: the miner must reconnect and re-attest. */

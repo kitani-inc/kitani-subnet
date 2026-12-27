@@ -1,3 +1,4 @@
+import { LivenessSchedule } from '../src/liveness-schedule';
 import {PaidRosters,planRoster} from '../src/paid-roster';
 import { afterAll, beforeAll, beforeEach, expect, spyOn, test } from 'bun:test';
 import { createPublicKey, verify } from 'node:crypto';
@@ -299,6 +300,67 @@ test('an epoch is not closed until api2 has had time to settle its last jobs', a
   clock += 10 * 60_000;
   expect((await (await fetch(base + '/v1/subnet/epochs/latest')).json()).epoch).toBe(ending);
 });
+function livenessClock(hotkey: string) {
+  let now = 0;
+  const schedule = new LivenessSchedule(300_000, () => now, () => 0);
+  const tick = async (ms: number) => {
+    now = ms;
+    let pending: ReturnType<Hub['liveness']> | undefined;
+    await schedule.tick(() => [hotkey], async () => [], key => pending = hub.liveness(key));
+    await pending;
+  };
+  const checks = () => sql`SELECT ok FROM subnet_checks WHERE kind='liveness' AND hotkey=${hotkey}`;
+  return { tick, checks };
+}
+
+test('a gateway load-test hold defers the real probe, then records exactly one result', async () => {
+  const { m } = await join_(honest);
+  const { tick, checks } = livenessClock(m.hotkey);
+  const hold = await hub.holdForCheck(m.hotkey, 0);
+  try {
+    expect(hold.idle).toBe(true);
+    await tick(0);
+    await tick(15_000);
+    expect(await checks()).toHaveLength(0);
+  } finally { hold.release(); }
+  await tick(25_000);
+  await tick(35_000);
+  expect(await checks()).toEqual([{ok: true}]);
+});
+
+test('a miner error claiming a hold still fails the probe and cannot earn a retry', async () => {
+  const b = { ...honest, connectorError: 'held' };
+  const { m } = await join_(b);
+  const { tick, checks } = livenessClock(m.hotkey);
+  await tick(0);
+  b.connectorError = '';
+  await tick(15_000);
+  expect(await checks()).toEqual([{ok: false}]);
+});
+
+test('idle model verification can finish before a deferred liveness probe', async () => {
+  const b = { ...honest };
+  const { m } = await join_(b);
+  const { tick, checks } = livenessClock(m.hotkey);
+  const verify = hub.verify.bind(hub);
+  let idle = false;
+  const spy = spyOn(hub, 'verify').mockImplementation(async (s, fp) => {
+    if (s.models.get(MODEL)?.holding) {
+      idle = true;
+      await tick(0);
+      b.seed = honest.seed;
+    }
+    return verify(s, fp);
+  });
+  b.seed = 'other-model';
+  try { await hub.reverify(m.hotkey); } finally { spy.mockRestore(); }
+  expect(idle).toBe(true);
+  expect(hub.models()).toContain(MODEL);
+  expect(await checks()).toHaveLength(0);
+  await tick(10_000);
+  expect(await checks()).toEqual([{ok: true}]);
+});
+
 test('reverification removes a miner that swaps weights after admission', async () => {
   const b: any = { ...honest };
   const { m } = await join_(b);

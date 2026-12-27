@@ -37,3 +37,67 @@ test('restart never retries a recorded failure or credits an absent miner, even 
   await schedule.tick(()=>['failed'],recorded,probe);
   expect(probes).toEqual(['new','failed']);
 });
+
+test('a full-slot hold earns nothing, and the next slot retains its own jitter', async () => {
+  let now=0, held=true;
+  const schedule=new LivenessSchedule(300_000,()=>now,()=>0.5);
+  const sent:number[]=[];
+  const tick=()=>schedule.tick(()=>['a'],async()=>[],async()=>{
+    if (held) return 'held' as const;
+    sent.push(now);
+    return 'recorded' as const;
+  });
+  for (;now<300_000;now+=1000) await tick();
+  held=false;
+  await tick();
+  expect(sent).toEqual([]);
+  now=375_000;
+  await tick();
+  await tick();
+  expect(sent).toEqual([375_000]);
+});
+
+test('a late deferred probe reserves both the in-flight and recording slots', async () => {
+  let now=10_000, held=true, sent=0;
+  const schedule=new LivenessSchedule(300_000,()=>now,()=>0);
+  const pending=Promise.withResolvers<void>();
+  const tick=()=>schedule.tick(()=>['a','a'],async()=>[],async()=>{
+    if (held) return 'held' as const;
+    sent++;
+    await pending.promise;
+    return 'recorded' as const;
+  });
+  await tick();
+  held=false;
+  now=299_000;
+  await tick();
+  now=301_000;
+  await tick();
+  pending.resolve();
+  await Bun.sleep(0);
+  now=350_000;
+  await tick();
+  expect(sent).toBe(1);
+  now=600_000;
+  await tick();
+  expect(sent).toBe(2);
+});
+
+test('a hold is per miner and a disconnect after dispatch does not reopen the slot', async () => {
+  let now=0, held=true;
+  const schedule=new LivenessSchedule(300_000,()=>now,()=>0);
+  const sent:string[]=[];
+  const tick=(keys:string[])=>schedule.tick(()=>keys,async()=>[],async key=>{
+    if (key==='held' && held) return 'held' as const;
+    sent.push(key);
+    // No result after dispatch, e.g. draining while waiting for a response.
+  });
+  await tick(['held','other']);
+  expect(sent).toEqual(['other']);
+  now+=15_000;
+  held=false;
+  await tick(['held','other']);
+  await tick([]);
+  await tick(['held','other']);
+  expect(sent).toEqual(['other','held']);
+});
