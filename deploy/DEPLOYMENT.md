@@ -74,6 +74,13 @@ An operator may append a review for an exact `disagreed_with_majority` verifier 
 Set `restore_vesting` only when the signed uptime and contemporaneous hardware, ban and integrity records establish that this was the only reason for the gate.
 The review affects future eligibility and vesting calculations. Signed epochs, settled payouts and published rosters are retained.
 
+For a reviewed GLM first-token appeal predating the expanded check, an operator can place a single
+`glm-appeal.json` in the existing read-only capacity review mount. Bind `checkId` (decimal string),
+`miner` (hotkey), `epoch`, `auditMs` and `digest` (SHA-256 of the exact private audit evidence)
+and record the decision in `reason`. Check ban history first. The gateway checks signed uptime,
+other failures, hardware and subsequent rechecks. This grants no work credit or seat. Archive the
+file after the affected epoch has left both lookbacks. Removing it withdraws the review.
+
 ### Operator capacity audits
 
 With automatic pair checks enabled, the gateway container exposes a private Unix

@@ -236,3 +236,43 @@ test('drift review requires verified devices, routine model evidence and no rece
   await sql`INSERT INTO subnet_hardware_results(hotkey,mode,ok,trigger) VALUES (${keys[1]},'active',false,'test')`;
   expect(await review()).toBeUndefined();
 });
+
+test('operator GLM appeal binds a single prior audit, check and clean signed epoch',async()=>{
+  const {registerSpotEvidence,applyVerificationReviews}=await import('../src/spot-vesting');
+  const {createHash}=await import('node:crypto');
+  const {GLM_FLASH:model}=await import('../src/glm-first');
+  const at=Date.UTC(2026,11,26), epoch=420100, miner='test';
+  const incident={epoch,miner,model,at_ms:at,evidence:JSON.stringify({version:3,sampled:true,checks:[
+    ...['peer','retry','peer','retry'].map(source=>({source,score:{verdict:'fail',compared:1,outside:1}})),
+    {source:'reference',score:null},{source:'mutual',score:{verdict:'pass'}}]})};
+  const add=async(kind:string,minutes:number,ok=true)=>sql`INSERT INTO subnet_checks
+    (epoch,hotkey,kind,ok,detail,model,created_at) VALUES(${epoch},${miner},${kind},${ok},
+    ${ok?'pass':'verifiers_confirmed_mismatch'},${model},${new Date(at+minutes*60000)}) RETURNING id`;
+  const [check]=await add('spot',0,false);
+  const appeal={checkId:String(check.id),epoch,miner,auditMs:at,reason:'Operator decision',
+    digest:createHash('sha256').update(incident.evidence).digest('hex')};
+  async function review(patch:Partial<typeof appeal>={}, uptime=1) {
+    const stat={uptime,gated:true};
+    const ids=await applyVerificationReviews(sql,epoch,epoch+1,new Map([[epoch,{test:stat}]]),{...appeal,...patch});
+    expect(stat.gated).toBe(!ids.length);
+    return ids;
+  }
+  registerSpotEvidence(()=>[incident]);
+  try {
+    await add('verify',2); await add('verify',25); await add('verify',80);
+    await sql`INSERT INTO subnet_hardware_results(hotkey,mode,ok,trigger,checked_at)
+      VALUES('test','active',true,'test',${new Date(at-60000)}),('test','active',true,'test',${new Date(at+60000)})`;
+    expect(await review()).toEqual([]);
+    await add('spot',5);
+    expect(await review()).toEqual([appeal.checkId]);
+    expect(await review({},.99)).toEqual([]);
+    for (const patch of [{digest:'wrong'},{checkId:'0'},{auditMs:at+1},{miner:'other'},{epoch:epoch+1},{reason:''}])
+      expect(await review(patch)).toEqual([]);
+    const original=incident.evidence;
+    incident.evidence=JSON.stringify({...JSON.parse(original),glmWideConfirmed:false});
+    expect(await review({digest:createHash('sha256').update(incident.evidence).digest('hex')})).toEqual([]);
+    incident.evidence=original;
+    await add('spot',10,false);
+    expect(await review()).toEqual([]);
+  } finally { registerSpotEvidence(); }
+});
