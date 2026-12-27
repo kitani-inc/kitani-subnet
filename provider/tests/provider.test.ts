@@ -13,7 +13,7 @@ if (!url) throw new Error('TEST_DATABASE_URL is required (a disposable test data
 const sql = new SQL(url);
 const root = join(import.meta.dir, '..');
 const ADMIN = 'admin@example.com';
-const sent: { to: string; subject: string; text: string }[] = [];
+const sent: { to: string; subject: string; text: string; html: string }[] = [];
 
 let app: ReturnType<typeof createApp>, deps: Deps, pair: any, hotkey: string, coldkey: string, coldPair: any, sibling: string, registered: boolean | null = true;
 const owners = new Map<string,string>();
@@ -41,7 +41,7 @@ beforeAll(async () => {
     managementAgreement: readFileSync(join(root,'agreement/coldkey-v1.md'),'utf8'),
     ownerOf: async h => { if (registered === null) throw Error('registry offline'); return registered && owners.get(h) || null; },
     ownedMiners: async c => [...owners].filter(([,owner]) => owner === c).map(([h],uid) => ({hotkey:h,uid})), vault: new Vault(randomBytes(32)),
-    sessions: new Sessions(key), links: new LoginLinks(), mail: async (to, subject, text) => { sent.push({ to, subject, text }); },
+    sessions: new Sessions(key), links: new LoginLinks(), mail: async (to, message) => { sent.push({ to, ...message }); },
     baseUrl: 'https://provider.test', adminEmails: [ADMIN],
     walletMiners: async address => address === hotkey ? [{hotkey, uid: 0}] : [],
     gateway: async () => leaderboard, registered: async () => registered, publicDir: join(root, 'public') });
@@ -150,6 +150,7 @@ test('admin: email sign-in link only for the allowed address; manual approvals c
   const link = sent.pop()!;
   expect(link.to).toBe(ADMIN);
   const token = link.text.match(/#login=([A-Za-z0-9_-]+)/)![1];
+  expect(link.html).toContain(`href="https://provider.test/admin#login=${token}"`);
   expect((await post('/api/admin/session', { token })).status).toBe(200);
   expect((await post('/api/admin/session', { token })).status).toBe(403);                         // one use only
   const cookie = await adminCookie();
@@ -169,6 +170,9 @@ test('admin: email sign-in link only for the allowed address; manual approvals c
   expect((await post(`/api/admin/applications/${id}/decision`, { decision: 'revoke' }, { cookie, 'x-kitani-admin': '1' })).status).toBe(200);
   expect((await sql`SELECT status FROM subnet_zdr_coldkeys WHERE coldkey=${coldkey}`)[0].status).toBe('revoked');
 
+  expect(sent).toHaveLength(1);
+  expect(sent[0].to).toBe(DETAILS.email);
+  expect(sent[0].html).toContain('Your ZDR approval has been revoked.');
   const actions = (await sql`SELECT action FROM provider_audit ORDER BY id`).map((r: any) => r.action);
   expect(actions).toEqual(expect.arrayContaining(['login_denied', 'login_link_sent', 'login', 'view_application', 'view_document', 'revoke']));
 });

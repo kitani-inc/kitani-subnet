@@ -1,6 +1,7 @@
 import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { cryptoWaitReady, decodeAddress, signatureVerify } from '@polkadot/util-crypto';
 import { u8aToHex } from '@polkadot/util';
+import type { ProviderEmail } from './emails';
 
 export const ready = cryptoWaitReady();
 export const sha256hex = (v: string | Uint8Array) => createHash('sha256').update(v).digest('hex');
@@ -92,12 +93,12 @@ export class LoginLinks {
 }
 
 /** Sends email through Resend. */
-export type Mailer = (to: string, subject: string, text: string) => Promise<void>;
+export type Mailer = (to: string, message: ProviderEmail) => Promise<void>;
 export function resendMailer(apiKey: string, from: string): Mailer {
-  return async (to, subject, text) => {
+  return async (to, { subject, text, html }) => {
     const r = await fetch('https://api.resend.com/emails', { method: 'POST', signal: AbortSignal.timeout(10_000),
       headers: { authorization: `Bearer ${apiKey}`, 'content-type': 'application/json' },
-      body: JSON.stringify({ from, to: [to], subject, text }) });
+      body: JSON.stringify({ from, to: [to], subject, text, html }) });
     if (!r.ok) throw new Error(`resend ${r.status}: ${(await r.text()).slice(0, 200)}`);
   };
 }

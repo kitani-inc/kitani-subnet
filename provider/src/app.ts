@@ -3,6 +3,7 @@ import { decodeAddress, encodeAddress } from '@polkadot/util-crypto';
 import type { SQL } from 'bun';
 import { randomUUID } from 'node:crypto';
 import type { Mailer } from './crypto';
+import { decisionEmail, reviewLoginEmail } from './emails';
 import { createKycSessions, kycClient, sessionBinding as signedSessionBinding } from './kyc-sessions';
 import { fraudTimeline, reviewFraudActivity } from './fraud-timeline';
 import { kycHandoffRoute } from './kyc-handoff';
@@ -245,11 +246,7 @@ export function createApp(deps: Deps) {
       return app;
     });
     if (deps.mail) {
-      const a = app;
-      const text = decision === 'reject'
-        ? `Your ZDR provider application for hotkey ${a.hotkey} was not approved.${note ? `\n\nReviewer's note: ${note}` : ''}\n\nQuestions: zdrp@kitani.ai`
-        : `Your ZDR approval has been revoked.${note ? `\n\nReason: ${note}` : ''}\n\nQuestions: zdrp@kitani.ai`;
-      await deps.mail(a.email, 'Your Kitani ZDR application', text)
+      await deps.mail(app.email, decisionEmail(decision, app.hotkey, note))
         .catch(e => console.error('decision email', e));
     }
     return { ok: true };
@@ -450,8 +447,7 @@ export function createApp(deps: Deps) {
       // Same answer whether or not the address is allowed, so this can't be used to find the admin address.
       if (deps.adminEmails.includes(email)) {
         const link = `${deps.baseUrl}/admin#login=${deps.links.issue(email)}`;
-        await deps.mail(email, 'Sign in to Kitani provider review',
-          `Sign in to the Kitani provider review page:\n\n${link}\n\nThe link works once and expires in 15 minutes. Requested from IP ${ip(r)}. If this wasn't you, ignore this email.`)
+        await deps.mail(email, reviewLoginEmail(link, ip(r)))
           .then(() => audit(email, 'login_link_sent', null, '', r))
           .catch(e => { console.error('login email', e); return audit(email, 'login_email_failed', null, String(e).slice(0, 300), r); });
       } else await audit(email.slice(0, 254) || 'unknown', 'login_denied', null, '', r);
