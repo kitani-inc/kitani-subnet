@@ -14,7 +14,7 @@ import { join } from 'node:path';
  * along the shared prefix, and "top1" measures how far that prefix reaches.
  */
 export interface TopToken { token: string; logprob: number }
-export interface Position { token: string; top: TopToken[] }
+export interface Position { token: string; top: TopToken[]; logprob?: number }
 export interface Probe { id: string; messages: { role: string; content: string }[]; positions: Position[] }
 export interface Thresholds { top1: number; overlap: number; distance: number }
 /** `hardware` names the GPU class the reference was captured on. A model may have several references

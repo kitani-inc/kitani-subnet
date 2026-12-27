@@ -9,7 +9,7 @@ export type SpotScore = {
   distance: number|null; outside?: number; sampledTailBoundary?: boolean;
 };
 export type SpotTrace = {
-  model: string; miner: string; sampled: boolean; tailConfirmed?:boolean; driftDeferred?:boolean; thresholds: Thresholds;
+  model: string; miner: string; sampled: boolean; tailConfirmed?:boolean; glmWideConfirmed?:boolean; driftDeferred?:boolean; thresholds: Thresholds;
   checks: {source: 'peer'|'retry'|'mutual'|'reference'|'known'|'control'|'third_peer'|'independent_reference'|'review_vs_peer'; verifier?: string; probeTag?:string; score: SpotScore|null}[];
 };
 export type SpotResult = Outcome|'error'|'control';
@@ -19,7 +19,7 @@ const limit = 50_000;
 // Project each field explicitly. Never serialize a request, check object, error or token.
 function project(trace: SpotTrace) {
   const {top1,overlap,distance} = trace.thresholds;
-  return JSON.stringify({version:3, driftDeferred:trace.driftDeferred, tailConfirmed:trace.tailConfirmed, sampled:trace.sampled, thresholds:{top1,overlap,distance},
+  return JSON.stringify({version:3, driftDeferred:trace.driftDeferred, tailConfirmed:trace.tailConfirmed, glmWideConfirmed:trace.glmWideConfirmed, sampled:trace.sampled, thresholds:{top1,overlap,distance},
     checks:trace.checks.map(({source, verifier, score, probeTag})=>({source, verifier,
       probeTag:source==='control' && /^[a-f0-9]{16}$/.test(probeTag??'') ? probeTag : undefined,
       score:score && {verdict:score.verdict, pass:score.pass, compared:score.compared, overlap:score.overlap,

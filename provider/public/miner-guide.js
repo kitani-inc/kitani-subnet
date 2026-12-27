@@ -679,7 +679,8 @@
   function renderSetup(root) {
     const steps = [
       ['Install the miner and vLLM', 'On the GPU machine (Linux, Python 3.12+, NVIDIA Blackwell for the NVFP4 models). Pick a model with open positions first.', [
-        code('pip install vllm==0.27.1 "transformers==5.15.0"\npython -m pip install "kitani-miner @ git+https://github.com/kitani-inc/kitani-subnet-miner.git@558344fdb795e79a45c423cbb154136063177302"\nkitani-miner-roster'),
+        h('p', { class: 'mg-small' }, 'GLM 5.3 Flash requires GLM5-Next support. Use vLLM 0.35.0 for the four-GPU example. Qwen3.8 uses vLLM 0.27.1 with transformers 5.15.0. Follow the model table for Qwen4 and DeepSeek.'),
+        code('python -m pip install "kitani-miner @ git+https://github.com/kitani-inc/kitani-subnet-miner.git@558344fdb795e79a45c423cbb154136063177302"\nkitani-miner-roster'),
         h('p', { class: 'mg-small' }, 'Serve the model with the exact config from the ', h('a', { href: 'https://github.com/kitani-inc/kitani-subnet/blob/main/docs/MINING.md#3-serve-a-model', target: '_blank', rel: 'noopener' }, 'model table'), '. Changing weights, revision or chat template fails verification.')]],
       ['Create the SSH check account', 'A non-root login that only Kitani\'s checker key can use. Required for every paid position, ZDR or Open.', [
         code('sudo useradd --create-home --shell /bin/sh --groups video kitani-check\nsudo install -d -m 700 -o kitani-check -g kitani-check /home/kitani-check/.ssh\nkitani-miner-hardware info --checker gateway/hwcheck/kitani_hwcheck.py'),

@@ -79,6 +79,16 @@ compared position, up to the first divergence.
   evidence preserves the existing decision. Greedy requests and deciding
   reference failures keep their existing rules. Only the confirmation flag
   is added to the audit, without the generated token or alternatives.
+- For Open GLM 5.3 Flash, two complete greedy runs can diverge before
+  position 16. If all four runs disagree with a sampled first token alone,
+  the leading three alternatives match and the shared probabilities are
+  close, the gateway may ask the same two independent voters for ten
+  alternatives. Both must agree on all 16 greedy tokens, reproduce the
+  distributions and corroborate the sampled token and its probability
+  within the request's sampling limits. Only then is this check inconclusive.
+  Missing evidence, a changed session owner or IP, or a conflicting result
+  preserves the penalty. The gateway stores only the additional confirmation
+  flag. Historical summaries cannot establish this evidence.
 - For Open Qwen3.8, a rare disagreement in low-probability alternatives
   can be inconclusive when both peers agree, all four comparisons have
   identical leading output across 16 positions, and the meaningful portions

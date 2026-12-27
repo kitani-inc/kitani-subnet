@@ -149,3 +149,16 @@ test('launch vacancies count at most four units per unoccupied DeepSeek position
   assert.match(await show([2,4,4]), /0 units open .*All launch positions are assigned/);
   assert.match(await show([2,4], {...target,launchStartedAt:undefined}), /6 units open .*Open: 6 open/);
 });
+
+test('both public guides separate the GLM and Qwen runtimes and load the matching asset', () => {
+  const crypto = require('node:crypto');
+  const source = fs.readFileSync(require.resolve('../site/miner-guide.js'), 'utf8');
+  assert.equal(fs.readFileSync(require.resolve('../../provider/public/miner-guide.js'), 'utf8'), source);
+  assert.match(source, /GLM 5\.3 Flash requires GLM5-Next support\. Use vLLM 0\.35\.0/);
+  assert.match(source, /Qwen3\.8 uses vLLM 0\.27\.1 with transformers 5\.15\.0/);
+  assert.doesNotMatch(source, /pip install vllm==0\.27\.1[^']*kitani-miner/);
+  const hash = crypto.createHash('sha256').update(source).digest('hex').slice(0,8);
+  for (const file of ['../site/index.html','../../provider/public/index.html']) {
+    assert.ok(fs.readFileSync(require.resolve(file), 'utf8').includes('/miner-guide.js?v=' + hash));
+  }
+});

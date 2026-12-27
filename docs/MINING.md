@@ -24,8 +24,8 @@ btcli subnet register --netuid <NETUID> --wallet.name miner --wallet.hotkey defa
 
 ## 3. Serve a model
 
-Launch models. Use exactly these weights, revisions and vLLM version; anything else fails the
-token-spread test and spot checks.
+Use the checkpoint and revision listed for your model. Follow its runtime instructions below.
+Changing the weights, chat template or serving configuration can affect verification.
 
 | Model id (`--served-model-name`) | Hugging Face repo @ revision | Notes |
 |---|---|---|
@@ -36,11 +36,27 @@ token-spread test and spot checks.
 | `openuncensored/deepseek-v4.1-flash-uncensored` | `OpenUncensored/DeepSeek-V4.1-Flash-1214-Uncensored` @ `fd9ada7b1790658c30f1b930e5bcff3ca2d0a409` | Open tier. [Launch terms](PAID-CAPACITY.md#deepseek-launch). 4× or 8× RTX PRO 6000 96 GB, TP4 with host embeddings or TP8, 600 GB free disk. [Setup](https://github.com/kitani-inc/kitani-subnet-miner/blob/main/DEEPSEEK1214.md) |
 | `qwen/qwen4-35b-a3b-abliterated` | `slugger2333/Qwen4-35B-A3B-FP8-Abliterated` @ `41c3a9479477acd87ee12abe0c6f113db1c97471` | Abliterated FP8 fine-tune of Qwen4; same vLLM Qwen4 image `vllm/vllm-openai:qwen4@sha256:63a160daa7b2c7eac713d2097c6d84d52d4ccf9a935788acdd610a563d39d286` and settings, with [`configs/qwen4-35b-a3b-abliterated.yaml`](https://github.com/kitani-inc/kitani-subnet-miner/blob/main/configs/qwen4-35b-a3b-abliterated.yaml). Reasoning off by default |
 
+### GLM 5.3 Flash Uncensored
+
+The [pinned checkpoint](https://huggingface.co/dealignai/GLM-5.3-Flash-UNCENSORED-NVFP4/blob/745aac2ff0f10acf961f396df3f9418598aa7327/config.json)
+uses `Glm5NextForConditionalGeneration`. Stock vLLM 0.27.1 lacks this architecture.
+Use a separate environment for GLM. The [0.35.0 registry](https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/model_executor/models/registry.py)
+includes the architecture. The following is a four-GPU serving example, based on the
+[model author's TP4 and Marlin settings](https://huggingface.co/dealignai/GLM-5.3-Flash-UNCENSORED-NVFP4#usage).
+A working deployment still needs to pass admission, load tests and spot checks.
+Keep the Qwen3.8 environment on its own pinned versions.
+
 ```bash
-pip install vllm==0.27.1
-vllm serve <repo> --revision <revision> --served-model-name <model id> \
-  --host 127.0.0.1 --port 8000 --max-logprobs 20 --enable-prompt-tokens-details <notes flags>
+python -m pip install "vllm==0.35.0"
+vllm serve dealignai/GLM-5.3-Flash-UNCENSORED-NVFP4 \
+  --revision 745aac2ff0f10acf961f396df3f9418598aa7327 \
+  --served-model-name z-ai/glm-5.3-flash-uncensored \
+  --host 127.0.0.1 --port 8000 --max-logprobs 20 --enable-prompt-tokens-details \
+  --tensor-parallel-size 4 --moe-backend marlin \
+  --reasoning-parser glm45 --tool-call-parser glm47 --enable-auto-tool-choice
 ```
+
+For Qwen3.8, see the [Qwen3.8 setup](https://github.com/kitani-inc/kitani-subnet-miner#3-serve-a-model-with-vllm) for vLLM 0.27.1, transformers 5.15.0 and the pinned YAML. For Qwen4 and DeepSeek use the model-specific image and configuration linked above.
 
 Use the model's bundled chat template unchanged. `--max-logprobs` must be at least 5: verification
 reads the top-5 log-probabilities. `--enable-prompt-tokens-details` reports prefix-cache hits, so repeat

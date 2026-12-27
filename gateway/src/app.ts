@@ -265,7 +265,11 @@ export async function chat(deps: AppDeps, request: Request, zdr=false, free=fals
   const upstream = minerRequest(body, maxOutput, Math.max(5, wantLogprobs ?? 0));
   const positions: Position[] = [];
   const observe = (c: MinerChoice | null) => { if (c && positions.length < SPOT_POSITIONS)
-    for (const e of c.logprobs.slice(0, SPOT_POSITIONS - positions.length)) positions.push({ token: e.token, top: e.top.map(t => ({ token: t.token, logprob: t.logprob })) }); };
+    for (const e of c.logprobs.slice(0, SPOT_POSITIONS - positions.length)) {
+      positions.push({ token: e.token, ...(e.logprob === undefined ? {} : { logprob: e.logprob }),
+        top: e.top.map(t => ({ token: t.token, logprob: t.logprob })) });
+    }
+  };
   // Tool calls are only delivered and billed when the customer offered tools (`functions` never reaches a miner).
   const tools = Array.isArray(body.tools) && body.tools.length > 0;
   const abort = new AbortController();

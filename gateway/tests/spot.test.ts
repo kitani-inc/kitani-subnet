@@ -648,3 +648,73 @@ test('Qwen3.8 deferral survives restart, key rotation and GPU reassignment',asyn
     expect(audit.claimDrift('m','o','gpu')).toBe(true);
   } finally {audit.close();rmSync(dir,{recursive:true,force:true});}
 });
+
+test('GLM short greedy prefix needs positive evidence from two full, independent wide runs',async()=>{
+  // Same shape as a 5-position mutual comparison and 4,3,3,4 shared
+  // alternatives. Synthetic tokens only. Both original runs are complete.
+  for(const mode of ['confirmed','outside-own-list','wrong-token','wrong-prob','disagree','missing','late-split',
+      'truncated','short-first','short-customer','missing-prob','malformed','incomplete','moved','bad-leader','bias','same-owner',
+      'same-ip','changed-ip','greedy','nucleus','rank','zero-temp','other','no-fp','reference-down','zdr']){
+    const model=mode==='other'?'other':'z-ai/glm-5.3-flash-uncensored';
+    const dist=(letters:string)=>[...letters].map(token=>({token,logprob:-1.2-.4*('abcdefghij'.indexOf(token))}));
+    const observed=gen('real',mode==='short-customer'?12:16);
+    const token=mode==='outside-own-list'?'j':'g';
+    observed[0]={token,logprob:dist(token)[0].logprob,top:dist('abcdg')};
+    if(mode==='wrong-prob'){ observed[0].logprob=-8; observed[0].top[4].logprob=-8; }
+    if(mode==='missing-prob')delete observed[0].logprob;
+    if(mode==='wrong-token'){observed[0].token='unknown';observed[0].top[4].token='unknown';}
+    const s=fakeStore(), hub=fakeHub({},['A','B']);
+    let original=0, wide=0, trace:any;
+    const sent:any[]=[];
+    hub.sessionOwner=(k:string)=>mode==='same-owner' && k==='A'?'B':k;
+    hub.auditPeer=(k:string)=>mode==='same-ip' && k==='A'?'B':(mode==='changed-ip'&&wide || mode==='moved'&&original)&&k==='B'?'changed':k;
+    hub.collectIdlePeer=async(h:string,_origin:string,_tier:string,body:any)=>{
+      const out=gen('real',16);
+      if(body.top_logprobs===10){
+        wide++;
+        sent.push(body);
+        if(mode==='missing' && h==='B')return [];
+        for(const p of out) for(let i=0;i<5;i++)p.top.push({token:'extra'+i,logprob:-6-i});
+        out[0]={token:'a',top:dist('abcdefghij')};
+        if(mode==='disagree' && h==='A')out[0].top[6].token='unsupported';
+        if(mode==='malformed')out[9].top[8].token=out[9].top[9].token;
+        if(mode==='truncated')out.pop();
+        if(mode==='late-split' && h==='B') {
+          out[15].token='split'; out[15].top[0].token='split';
+        }
+      }else{
+        original++;
+        out[0]={token:'a',top:dist([1,4].includes(original)?'abcde':'abcef')};
+        if(mode==='short-first' && original===1)out.pop();
+        if(mode==='bad-leader' && original===1)out[0].token='b';
+        if(mode==='incomplete' && original===2)out[11].top=[];
+        if(original===4){
+          const [first,second]=out[4].top;
+          [first.token,second.token]=[second.token,first.token];
+          out[4].token=first.token;
+        }
+      }
+      return asChunks(out);
+    };
+    const checker=new SpotChecker({hub,store:s.store,rate:1,knownAnswerRate:0,audit:t=>{trace=t;},
+      reference:mode==='reference-down'?async()=>{throw Error('down');}:undefined,
+      fingerprints:mode==='no-fp'?new Map():new Map([[model,{...fp,model,thresholds:{top1:.7,overlap:.75,distance:.5}}]])});
+    const result=await checker.check(model,{...req,model,temperature:mode==='greedy'?0:mode==='zero-temp' ? .0001 : .9,
+      top_p:mode==='nucleus' ? .4 : 1,top_k:mode==='rank'?6:10,...(mode==='bias'?{logit_bias:{'33':1}}:{})},
+      'M',mode==='zdr'?'private':'open',observed);
+    const confirmed=mode==='confirmed'||mode==='outside-own-list';
+    expect(result,mode).toBe(confirmed?'inconclusive':'miner_caught');
+    if(confirmed){
+      expect(original).toBe(4); expect(wide).toBe(2);
+      expect(trace.checks[5].score.compared).toBe(5);
+      expect(trace.glmWideConfirmed).toBe(true);
+      expect(s.credits).toEqual([]); expect(s.records).toEqual([]);
+      for(const body of sent)expect(body).toEqual({model,messages:req.messages,temperature:0,top_logprobs:10});
+    }else{
+      expect(trace.glmWideConfirmed).not.toBe(true);
+      expect(s.records).toEqual([['M','spot',false,'verifiers_confirmed_mismatch']]);
+    }
+    if(['other','same-owner','same-ip','zdr','greedy','reference-down','short-first','short-customer','bad-leader',
+        'bias','no-fp','missing-prob','zero-temp','moved','incomplete'].includes(mode))expect(wide,mode).toBe(0);
+  }
+});

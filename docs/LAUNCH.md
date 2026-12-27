@@ -12,10 +12,12 @@ Steps marked **(you)** need the owner's keys, funds or hardware and are not auto
 
 ## 1. Fingerprints and models
 
-- [x] Launch models: `z-ai/glm-5.3-flash-uncensored` (NVFP4), `qwen/qwen3.8-27b-uncensored` (NVFP4), vLLM 0.27.1.
+- [x] Launch models: `z-ai/glm-5.3-flash-uncensored` (NVFP4), `qwen/qwen3.8-27b-uncensored` (NVFP4). Follow the [per-model runtime instructions](MINING.md#3-serve-a-model).
 - [x] Pricing: same as the main API (`catalog/pricing.json` entries `z-ai/glm-5.3-flash-uncensored`, `qwen/qwen3.8-27b-uncensored`).
 - [x] Reference fingerprints captured 2 Dec 2026 (on the VPS in `deploy/fingerprints`, not in git).
-- [ ] Optional hardening: recapture GLM on an idle server, plus a BF16 control to prove quantisation is caught.
+- [ ] Reproduce the GLM reference on a known build with a BF16 control. The historical capture label
+  reports 0.27.1, which lacks GLM5-Next in stock vLLM. Treat the original build as unverified.
+  Preserve the reference and record the actual image digest, GPU class and runtime on recapture.
 - [ ] ~~Run each on two different reference GPUs plus one quantised variant and calibrate
       (`gateway/fingerprints/README.md`). Store the fingerprints and prompts in the secret store.
 

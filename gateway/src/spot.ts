@@ -1,3 +1,4 @@
+import { GLM_FLASH, bindGlmPeers, canRecheckGlm, confirmsGlm } from './glm-first';
 import { tailOnly } from './qwen38-drift';
 import { borderlineFirst, corroboratesFirst } from './sampled-first';
 import { createHash } from 'node:crypto';
@@ -284,9 +285,12 @@ export class SpotChecker {
     // Customer logprobs may be wider than the five requested on replays.
     // Compare equal widths without mutating the response sent to the customer.
     const topFive = (ps: Position[]) => ps.map(p => p.top.length <= 5 ? p :
-      { token: p.token, top: [...p.top].sort((a,b) => b.logprob - a.logprob).slice(0,5) });
+      { ...p, top: [...p.top].sort((a,b) => b.logprob - a.logprob).slice(0,5) });
     const candidate = topFive(observed);
     const evaluate = (sample: Position[] | null) => this.compare(model, sample, candidate, sampled);
+    const glmPeers = model===GLM_FLASH && fp && tier==='open' && !this.o.reference && v1 && v2
+      ? bindGlmPeers(this.o.hub,miner,v1,v2) : undefined;
+    const glmRuns: Position[][] = [];
     const tails=new Set<string>();
     const replay = async (verifier: string | undefined) => {
       if (!verifier) return null;
@@ -299,6 +303,7 @@ export class SpotChecker {
       if (first?.verdict !== 'fail') return sample;
       const retry = await run(), second = evaluate(retry);
       trace.checks.push({source:'retry',verifier,score:second});
+      if (glmPeers && sample && retry) glmRuns.push(sample,retry);
       if (model===QWEN38 && tier==='open' && sample && retry && second?.verdict==='fail' &&
           tailOnly(sample,candidate,trace.thresholds) && tailOnly(retry,candidate,trace.thresholds))
         tails.add(verifier);
@@ -376,6 +381,12 @@ export class SpotChecker {
             corroboratesFirst(candidate[0],r1[0],a[0],request.top_k) &&
             corroboratesFirst(candidate[0],r2[0],b[0],request.top_k));
           if (trace.tailConfirmed) return 'inconclusive';
+        } else if (glmPeers?.() && canRecheckGlm(trace,request,candidate,glmRuns)) {
+          const wider={...rerun,top_logprobs:10};
+          const [a,b]=await Promise.all([v1,v2].map(v=>this.run(v,miner,tier,wider,tokens)));
+          trace.glmWideConfirmed=!!(a && b && !restricted(v1) && !restricted(v2) && glmPeers() &&
+            confirmsGlm(trace,request,candidate[0],glmRuns,a,b));
+          if (trace.glmWideConfirmed) return 'inconclusive';
         }
         // The hub requires the origin to be connected when a third replay starts.
         // Bound only the dispatch wait. Never wait for its answer to gate the miner.
