@@ -328,3 +328,57 @@ test('known-answer appeal matches the graded verifier, leaves originals and cann
     expect(read(model,epoch,at)).toBeUndefined();
   } finally {registerSpotEvidence();audit.close();}
 });
+
+test('Qwen3.8 historical review requires the exact pair, same hardware and no unrelated failures',async()=>{
+  const {registerSpotEvidence,applyVerificationReviews,driftModel:model}=await import('../src/spot-vesting');
+  const {createHash}=await import('node:crypto');
+  const miner='test-q38',epoch=411111,at=Date.UTC(2026,11,27,4);
+  const add=async(kind:string,minutes:number,ok=true)=>sql`INSERT INTO subnet_checks
+    (epoch,hotkey,kind,ok,detail,model,created_at) VALUES(${epoch},${miner},${kind},${ok},
+    ${ok?'pass':'verifiers_confirmed_mismatch'},${model},${new Date(at+minutes*60000)}) RETURNING id`;
+  const hardware=async(key:string,gpu:string,minutes:number)=>sql`INSERT INTO subnet_hardware_results
+    (hotkey,mode,ok,trigger,checked_at,gpus) VALUES(${key},'active',true,'test',${new Date(at+minutes*60000)},
+    ${JSON.stringify([{class:'rtx5090',uuid:gpu}])}::text::jsonb)`;
+  const digest=(s:string)=>createHash('sha256').update(s).digest('hex');
+  const incidents=[11,16].map((compared,i)=>({miner,model,epoch,at_ms:at+i*300000,
+    evidence:JSON.stringify({version:3,sampled:false,thresholds:{top1:.75,overlap:.82,distance:.5},
+      checks:[...['peer','retry','peer','retry'].map((source,j)=>({source,verifier:j<2?'a':'b',
+        score:{verdict:'fail',compared,overlap:.85,distance:.53,outside:0,sampledTailBoundary:false}})),
+        {source:'reference',score:null},{source:'mutual',score:{verdict:'pass',compared,overlap:1,distance:0,outside:0}}]})}));
+  const failed=[(await add('spot',0,false))[0],(await add('spot',5,false))[0]];
+  const checks=incidents.map((inc,i)=>({checkId:String(failed[i].id),auditMs:inc.at_ms,digest:digest(inc.evidence)}));
+  const review=async(items=checks,uptime=1)=>{
+    const stat={uptime,gated:true};
+    const selected=await applyVerificationReviews(sql,epoch,epoch+1,new Map([[epoch,{[miner]:stat}]]),
+      undefined,undefined,[{miner,epoch,reason:'operator review',checks:items}]);
+    expect(stat.gated).toBe(!selected.length);
+    return selected;
+  };
+  registerSpotEvidence(()=>incidents);
+  try {
+    for(const key of [miner,'a','b'])await hardware(key,key,-30);
+    for(const minutes of [10,40,75,100,140,205])await add('verify',minutes);
+    await hardware(miner,'different',30);
+    expect(await review()).toEqual([]);
+    await hardware(miner,miner,40);
+    expect(await review()).toEqual([]);
+    await sql`DELETE FROM subnet_hardware_results WHERE hotkey=${miner} AND gpus->0->>'uuid'='different'`;
+    expect(await review()).toEqual(checks.map(c=>c.checkId));
+    expect(await review(checks,.99)).toEqual([]);
+    expect(await review(checks.slice(0,1))).toEqual([]);
+    for(const patch of [{auditMs:at-1},{checkId:checks[1].checkId},{digest:'bad'}])
+      expect(await review([{...checks[0],...patch},checks[1]])).toEqual([]);
+    const original=incidents[0].evidence;
+    for(const change of [{overlap:.81},{outside:1},{distance:.56},{compared:3},{verdict:'pass'}]){
+      const ev=JSON.parse(original);
+      for(const item of ev.checks.slice(0,4))Object.assign(item.score,change);
+      incidents[0].evidence=JSON.stringify(ev);
+      expect(await review([{...checks[0],digest:digest(incidents[0].evidence)},checks[1]])).toEqual([]);
+    }
+    incidents[0].evidence=original;
+    await add('spot',6,false);
+    expect(await review()).toEqual([]);
+    const [n]=await sql`SELECT count(*) n FROM subnet_checks WHERE hotkey=${miner} AND NOT ok`;
+    expect(Number(n.n)).toBe(3);
+  }finally{registerSpotEvidence();}
+});

@@ -92,6 +92,18 @@ export class VerifierReliability {
     for (const {keys} of panels.filter(p=>p.at>this.now()-7*DAY).slice(-99)) for (const o of new Set(keys.map(owner))) counts.set(o,(counts.get(o)??0)+1);
     return counts;
   }
+  // Count co-assignments, not verdicts: a malicious miner cannot nominate
+  // specific reviewers for demotion by sending bad replies to them.
+  pairCounts(model:string, first:string, owner:(key:string)=>string) {
+    const counts=new Map<string,number>();
+    for(const {keys} of (this.panels.get(model)??[]).filter(p=>p.at>this.now()-7*DAY).slice(-99)) {
+      const pair=new Set(keys.map(owner));
+      if(pair.size===2 && pair.delete(first)) {
+        for(const other of pair) counts.set(other,(counts.get(other)??0)+1);
+      }
+    }
+    return counts;
+  }
   async exclusive(model:string,key:string,fn:()=>Promise<void>) {
     const id=model+'|'+key;
     if (this.pending.has(id)) return;

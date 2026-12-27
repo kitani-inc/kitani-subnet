@@ -1,11 +1,12 @@
 import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { GLM_FLASH } from './glm-first';
+import { narrowGreedy, qwen38 } from './qwen38-drift';
 import { borderlineFirst } from './sampled-first';
 import type { SQL } from 'bun';
 import type { SpotTrace } from './spot-audit';
 
-export const driftModel = 'qwen/qwen3.8-27b-uncensored';
+export const driftModel = qwen38;
 type Incident = {model:string; epoch:number; miner:string; at_ms:number; evidence:string};
 type Source = (start:number,end:number)=>Incident[];
 // Settlement uses a transaction client distinct from the roster reader. Both use the same gateway audit.
@@ -154,11 +155,82 @@ async function reviewedGlmCheck(sql:SQL, a:GlmAppeal, verifier:boolean) {
   return check && String(check.id);
 }
 
+// A bounded, operator-reviewed historical pair. There are no stored customer
+// tokens from which to reconstruct the new live proof. Never infer a waiver by
+// searching for nearby scores alone, and never remove just one half of a pair.
+type QwenReview={miner:string;epoch:number;reason:string;checks:{checkId:string;auditMs:number;digest:string}[]};
+function readQwenReviews():QwenReview[] {
+  try {
+    const reviews=JSON.parse(readFileSync('/run/kitani-capacity/qwen38-reviews.json','utf8'));
+    if (Array.isArray(reviews)) return reviews;
+    throw Error('invalid_qwen_reviews');
+  } catch(e:any) {
+    if(e?.code!=='ENOENT') console.warn('invalid_qwen_reviews');
+    return [];
+  }
+}
+
+async function reviewedQwenPair(sql:SQL,r:QwenReview) {
+  if (!source || !Number.isSafeInteger(r.epoch) || !r.miner || typeof r.reason!=='string' ||
+      !r.reason.trim() || r.reason.length>500 || !Array.isArray(r.checks) || r.checks.length!==2) return;
+  const [one,two]=r.checks;
+  if (two.auditMs>=Date.parse('2026-12-27T21:45:00Z') || one.auditMs>=two.auditMs ||
+      two.auditMs-one.auditMs>600000 || one.checkId===two.checkId) return;
+  const rows=source(r.epoch,r.epoch+1).filter(x=>x.epoch===r.epoch && x.model===qwen38 && x.miner===r.miner);
+  if(rows.length!==2) return;
+  let voters:string[]|undefined;
+  for (const a of r.checks) {
+    if (!Number.isSafeInteger(a.auditMs) || typeof a.checkId!=='string' || !/^[1-9][0-9]{0,17}$/.test(a.checkId)) return;
+    const row=rows.find(x=>x.at_ms===a.auditMs);
+    if (!row || createHash('sha256').update(row.evidence).digest('hex')!==a.digest) return;
+    const trace=JSON.parse(row.evidence);
+    if (trace.version!==3 || trace.greedyControls!==undefined || trace.driftDeferred!==undefined || !narrowGreedy({...trace,model:qwen38,miner:r.miner})) return;
+    const keys=[trace.checks[0].verifier,trace.checks[2].verifier].sort();
+    if (voters && (voters[0]!==keys[0] || voters[1]!==keys[1])) return;
+    voters=keys;
+  }
+  if (!voters) return;
+  const [ok]=await sql`
+    WITH incident AS (
+      SELECT a.hotkey,a.created_at AS first_at,b.created_at AS last_at
+      FROM subnet_checks a JOIN subnet_checks b ON b.hotkey=a.hotkey AND b.epoch=a.epoch
+      WHERE a.id=${one.checkId}::bigint AND b.id=${two.checkId}::bigint AND a.epoch=${r.epoch} AND a.hotkey=${r.miner}
+        AND NOT a.ok AND NOT b.ok AND a.model=${qwen38} AND b.model=a.model AND a.kind='spot' AND b.kind=a.kind
+        AND a.detail='verifiers_confirmed_mismatch' AND b.detail=a.detail AND b.created_at>a.created_at
+        AND abs(extract(epoch FROM a.created_at)*1000-${one.auditMs}::bigint)<=2000
+        AND abs(extract(epoch FROM b.created_at)*1000-${two.auditMs}::bigint)<=2000
+    ), hardware AS (
+      SELECT k.key,lower(h.gpus->0->>'uuid') gpu
+      FROM incident i CROSS JOIN jsonb_array_elements_text(${JSON.stringify([r.miner,...voters])}::text::jsonb) k(key)
+      CROSS JOIN LATERAL (SELECT ok,gpus FROM subnet_hardware_results
+        WHERE hotkey=k.key AND mode='active' AND checked_at BETWEEN i.first_at-interval '6 hours' AND i.first_at
+        ORDER BY checked_at DESC,id DESC LIMIT 1) h
+      WHERE h.ok AND jsonb_array_length(h.gpus)=1 AND h.gpus->0->>'class'='rtx5090'
+    )
+    SELECT 1 FROM incident i WHERE (SELECT count(DISTINCT nullif(gpu,'')) FROM hardware)=3
+      AND NOT EXISTS (SELECT FROM subnet_checks c WHERE c.hotkey=i.hotkey AND NOT c.ok
+        AND c.id NOT IN (${one.checkId}::bigint,${two.checkId}::bigint)
+        AND (c.epoch=${r.epoch} OR c.created_at BETWEEN i.first_at-interval '72 hours' AND i.last_at+interval '6 hours'))
+      AND NOT EXISTS (SELECT FROM subnet_hardware_results h WHERE h.hotkey=i.hotkey AND mode='active'
+        AND h.checked_at BETWEEN i.first_at AND i.last_at+interval '6 hours'
+        AND (NOT h.ok OR jsonb_array_length(h.gpus)<>1 OR h.gpus->0->>'class' IS DISTINCT FROM 'rtx5090'
+          OR lower(h.gpus->0->>'uuid') IS DISTINCT FROM (SELECT gpu FROM hardware WHERE key=i.hotkey)))
+      AND EXISTS (SELECT FROM subnet_hardware_results h WHERE h.hotkey=i.hotkey AND mode='active' AND h.ok
+        AND h.checked_at BETWEEN i.last_at AND i.last_at+interval '6 hours'
+        AND jsonb_array_length(h.gpus)=1 AND h.gpus->0->>'class'='rtx5090'
+        AND lower(h.gpus->0->>'uuid')=(SELECT gpu FROM hardware WHERE key=i.hotkey))
+      AND EXISTS (SELECT FROM subnet_checks c WHERE c.hotkey=i.hotkey AND c.model=${qwen38} AND c.ok
+        AND c.kind='verify' AND coalesce(c.detail,'') NOT LIKE 'admission:%'
+        AND c.created_at BETWEEN i.last_at AND i.last_at+interval '6 hours'
+        GROUP BY c.hotkey HAVING count(*)>=6 AND max(c.created_at)-min(c.created_at)>=interval '3 hours')`;
+  return ok && [one.checkId,two.checkId];
+}
+
 // The same review decides vesting continuity and the exact failed rows
 // excluded from roster selection. Never infer clearance from a streak alone.
 export async function applyVerificationReviews(sql:SQL,start:number,epoch:number,
   signed:Map<number,Record<string,{uptime:number;gated:boolean}>>, customerAppeal=readGlmAppeal(false),
-  verifierAppeal=readGlmAppeal(true)) {
+  verifierAppeal=readGlmAppeal(true), qwenReviews=readQwenReviews()) {
   const ids:string[]=[];
   const manual = await sql`SELECT c.id,c.epoch,c.hotkey FROM subnet_verifier_reviews r JOIN subnet_checks c ON c.id=r.check_id
     WHERE r.restore_vesting AND NOT c.ok AND (
@@ -192,6 +264,15 @@ export async function applyVerificationReviews(sql:SQL,start:number,epoch:number
         if (id) { stat.gated=false; ids.push(id); }
       } catch { console.warn('glm_appeal_unavailable'); }
     }
+  }
+  for (const r of qwenReviews) {
+    if (!r || r.epoch<start || r.epoch>=epoch) continue;
+    const stat=signed.get(r.epoch)?.[r.miner];
+    if (!stat?.gated || stat.uptime!==1) continue;
+    try {
+      const pair=await reviewedQwenPair(sql,r);
+      if (pair) { stat.gated=false; ids.push(...pair); }
+    } catch { console.warn('qwen_review_unavailable'); }
   }
   return ids;
 }

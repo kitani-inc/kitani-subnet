@@ -783,6 +783,11 @@ export class Hub {
 
   tierOf(hotkey: string): Tier | undefined { return this.byHotkey.get(hotkey)?.tier; }
 
+  // A reconnect on the same address still invalidates in-flight verification evidence.
+  bindSpotSessions(keys:string[]) {
+    const sessions=keys.map(key=>this.byHotkey.get(key));
+    return ()=>sessions.every((s,i)=>s?.state==='serving' && this.byHotkey.get(keys[i])===s);
+  }
   sessionOwner(hotkey: string) { return this.byHotkey.get(hotkey)?.owner; }
   /** Connected hotkeys tied to any of `wallets`, by the hotkey itself or by its registered coldkey. */
   linkedHotkeys(wallets: ReadonlySet<string>): Set<string> {

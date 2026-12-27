@@ -1,5 +1,5 @@
 import { GLM_FLASH, bindGlmPeers, canRecheckGlm, confirmsGlm } from './glm-first';
-import { tailOnly } from './qwen38-drift';
+import { checkDriftControls, matchingGreedy, qwen38, tailOnly } from './qwen38-drift';
 import { borderlineFirst, corroboratesFirst } from './sampled-first';
 import { createHash } from 'node:crypto';
 import type { VerifierReliability } from './verifier-reliability';
@@ -39,10 +39,10 @@ export interface SpotStore {
   record(hotkey: string, kind: 'spot' | 'verifier', ok: boolean, model: string, detail?: string): Promise<void>;
   credit(hotkey: string, model: string): Promise<void>;
 }
-export const QWEN38 = 'qwen/qwen3.8-27b-uncensored';
+export const QWEN38 = qwen38;
 export interface SpotOptions {
   reliability?: VerifierReliability;
-  deferDrift?: (miner:string, voters:string[])=>Promise<boolean>;
+  deferDrift?: (miner:string, voters:string[], controls?:()=>Promise<boolean>)=>Promise<boolean>;
   reviewReference?: (body: Record<string, unknown>) => Promise<unknown[]>;
   hub: Hub; store: SpotStore; fingerprints: Map<string, Fingerprint>;
   rate: number;              // share of requests spot-checked
@@ -107,7 +107,8 @@ export class SpotChecker {
       ordered.sort(([a],[b])=>priority(a)-priority(b));
     }
     const usedIps=new Set<string>();
-    for (const [,keys] of ordered) {
+    while (ordered.length) {
+      const [owner,keys]=ordered.shift()!;
       for (const peer of shuffle(keys)) {
         // Replace a flagged voter before seeing its output. Neither a pass nor
         // a penalty can depend on it. The normal two clean votes are still required.
@@ -118,6 +119,13 @@ export class SpotChecker {
         if (await this.o.store.eligible(peer)) {
           if (ip) usedIps.add(ip);
           out.push(peer);
+          if (!exclude && model===QWEN38 && policy && counts && out.length===1) {
+            // Prefer an under-used pair within the same rotation class.
+            // Never remove the fallback or relax owner/IP/eligibility checks.
+            const pairs=policy.pairCounts(model,owner,k=>this.o.hub.ownerOf(k));
+            const order=(o:string)=>[(counts.get(o)??0)>=40?1:0,Math.max(0,(pairs.get(o)??0)-19)];
+            ordered.sort(([a],[b])=>order(a)[0]-order(b)[0] || order(a)[1]-order(b)[1]);
+          }
           break;
         }
       }
@@ -131,7 +139,11 @@ export class SpotChecker {
   private async extraControl(model:string,miner:string,tier:Tier) {
     const policy=this.o.reliability, fp=this.o.fingerprints.get(model);
     if (!policy || !fp || this.random()>=0.25) return;
-    const eligible=this.o.hub.peers(model,miner,tier,true).filter(k=>policy.status(model,k).audit);
+    const counts=model===QWEN38?policy.rotationCounts(model,k=>this.o.hub.ownerOf(k)):undefined;
+    const eligible=this.o.hub.peers(model,miner,tier,true).filter(k=>{
+      const status=policy.status(model,k);
+      return status.audit || (!status.suspended && (counts?.get(this.o.hub.ownerOf(k))??0)>=40);
+    });
     const key=eligible[Math.floor(this.random()*eligible.length)];
     if (!key || !await this.o.store.eligible(key)) return;
     await policy.exclusive(model,key,async()=>{
@@ -292,6 +304,10 @@ export class SpotChecker {
       ? bindGlmPeers(this.o.hub,miner,v1,v2) : undefined;
     const glmRuns: Position[][] = [];
     const tails=new Set<string>();
+    const bind=model===QWEN38 && tier==='open' && request.temperature===0 && !sampled &&
+      !this.o.reference && !this.o.reviewReference && fp && v1 && v2 && this.o.deferDrift &&
+      this.o.hub.bindSpotSessions?.([miner,v1,v2]);
+    const qwenRuns:Position[][]=[];
     const replay = async (verifier: string | undefined) => {
       if (!verifier) return null;
       const run = async () => {
@@ -304,6 +320,7 @@ export class SpotChecker {
       const retry = await run(), second = evaluate(retry);
       trace.checks.push({source:'retry',verifier,score:second});
       if (glmPeers && sample && retry) glmRuns.push(sample,retry);
+      if (bind && sample && retry) qwenRuns.push(sample,retry);
       if (model===QWEN38 && tier==='open' && sample && retry && second?.verdict==='fail' &&
           tailOnly(sample,candidate,trace.thresholds) && tailOnly(retry,candidate,trace.thresholds))
         tails.add(verifier);
@@ -369,6 +386,24 @@ export class SpotChecker {
               return 'inconclusive';
             }
           } catch { this.o.log?.({spot:'drift_review_unavailable',model}); }
+        }
+        // Independent controls for a verified, complete greedy prefix. A
+        // callback, stale session or new restriction cannot manufacture a pass.
+        if (bind && fp && v1 && v2 && this.o.deferDrift && matchingGreedy(trace,candidate,qwenRuns)) {
+          try {
+            let proved=false;
+            const stable=()=>bind() && !restricted(v1) && !restricted(v2);
+            const controls=async()=>{
+              trace.greedyControls=false;
+              proved=stable() && await checkDriftControls(fp,(body,n)=>this.o.hub.collect(miner,body,n)) && stable();
+              trace.greedyControls=proved;
+              return proved;
+            };
+            if (stable() && await this.o.deferDrift(miner,[v1,v2],controls) && proved && stable()) {
+              trace.driftDeferred=true;
+              return 'inconclusive';
+            }
+          } catch { this.o.log?.({spot:'drift_control_unavailable',model}); }
         }
         // Recheck only a narrow sampled disagreement. Never tell a peer the
         // selected token. Extra evidence can make a check inconclusive, not pass.

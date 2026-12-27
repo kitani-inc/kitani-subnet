@@ -718,3 +718,101 @@ test('GLM short greedy prefix needs positive evidence from two full, independent
         'bias','no-fp','missing-prob','zero-temp','moved','incomplete'].includes(mode))expect(wide,mode).toBe(0);
   }
 });
+
+test('controlled greedy drift needs four complete replays, unchanged sessions and two fresh blind passes',async()=>{
+  for(const mode of ['ok','eleven','bad-control','missing','timeout','same-prompt','mixed-profile','changed-session',
+    'missing-control-call','denied','short','different-token','head','different-retry','weak-overlap','too-far',
+    'other','private','reference','sampled','no-profile','malformed','moved-token','invalid-prob']){
+    const model=mode==='other'?'other':'qwen/qwen3.8-27b-uncensored';
+    const stable=(tag:string,n=16):Position[]=>Array.from({length:n},(_,i)=>({token:tag+i+'a',
+      top:[-.1,-3,-5,-10,-12].map((logprob,j)=>({token:tag+i+'abcde'[j],logprob}))}));
+    const profile=(tag:string)=>({...fp,model,hardware:'rtx5090',max_tokens:16,
+      thresholds:{top1:.75,overlap:.82,distance:.5},probes:['one','two'].map(id=>({id,
+        messages:[{role:'user',content:mode==='same-prompt'?'one':id}],positions:stable(tag+id)}))});
+    const primary={...profile('base'),thresholds:{top1:.85,overlap:.85,distance:.25},
+      variants:mode==='no-profile'?[]:[profile('gpu'),{...profile('other'),hardware:'rtx5090ref2'}]};
+    const n=mode==='eleven'?11:16;
+    const original=stable('reply',n);
+    for(const p of original) for(const x of p.top.slice(3)) x.logprob-=mode==='too-far'?1.6:1.30;
+    if(mode==='different-token')original[n-1].token=original[n-1].top[1].token;
+    if(mode==='head')original[1].top[0].logprob=-.48;
+    if(mode==='weak-overlap')for(const p of original)p.top[4].token='missing';
+    if(mode==='malformed')original[4].top[4].token=original[4].top[3].token;
+    if(mode==='moved-token')original[5].top[1].logprob=-7;
+    if(mode==='invalid-prob')original[1].top[1].logprob=-.4;
+    const s=fakeStore(), hub=fakeHub({},['V1','V2']);
+    let calls=0, granted=false, bound=true, caught=false;
+    const seen:string[]=[];
+    hub.bindSpotSessions=()=>()=>bound;
+    hub.collectIdlePeer=async()=>{
+      const p=stable('reply',n);
+      if(++calls===2 && mode==='short')p.pop();
+      if(calls===2 && mode==='different-retry')p[4].top[2].logprob=-5.01;
+      return asChunks(p);
+    };
+    hub.collect=async(key:string,body:any)=>{
+      expect(key).toBe('M');
+      const prompt=body.messages[0].content;
+      seen.push(prompt);
+      if(mode==='timeout')throw Error('timeout');
+      if(mode==='changed-session')bound=false;
+      return asChunks(stable((mode==='bad-control'||(mode==='mixed-profile'&&seen.length===2)?'other':'gpu')+prompt,
+        mode==='missing'?15:16).map(p=>mode==='bad-control'?{...p,token:'x'}:p));
+    };
+    const checker=new SpotChecker({hub,store:s.store,rate:1,knownAnswerRate:0,
+      reference:mode==='reference'?async()=>asChunks(stable('reply',n)):undefined,
+      onCaught:()=>{caught=true},
+      deferDrift:async(_m,_v,controls)=>granted=!!controls && mode!=='denied' &&
+        (mode==='missing-control-call'||await controls()),
+      fingerprints:new Map([[model,primary]])});
+    const result=await checker.check(model,{...req,model,temperature:mode==='sampled'?.5:0},
+      'M',mode==='private'?'private':'open',original);
+    if(mode==='ok'||mode==='eleven'){
+      expect(result,mode).toBe('inconclusive');
+      expect(calls).toBe(4);expect(granted).toBeTrue();expect(seen.sort()).toEqual(['one','two']);
+      expect(s.credits).toEqual([]);expect(s.records).toEqual([]);expect(caught).toBeFalse();
+    } else {
+      expect(result,mode).toBe('miner_caught');
+      expect(caught,mode).toBeTrue();
+      if(['other','sampled','private','reference','different-retry','head','different-token','short'].includes(mode))
+        expect(seen,mode).toHaveLength(0);
+    }
+  }
+});
+
+test('controlled review permits only one closely spaced second check on the same hardware and owner',()=>{
+  let now=Date.now();
+  const a=new ReliabilityAudit(':memory:',()=>now);
+  const claim=(m='M',o='O',g='G')=>a.claimDrift(m,o,g,true);
+  expect(claim()).toBeTrue();
+  expect(claim('other')).toBeFalse();
+  expect(claim('M','other')).toBeFalse();
+  expect(claim('M','O','other')).toBeFalse();
+  expect(a.claimDrift('M','O','G')).toBeFalse();
+  now+=350000;
+  expect(claim()).toBeTrue();
+  expect(claim()).toBeFalse();
+  now+=86400000;
+  expect(claim()).toBeTrue();
+  now+=600000;
+  expect(claim()).toBeFalse();
+  now+=86400000;
+  expect(a.claimDrift('M','O','G')).toBeTrue();
+  expect(claim()).toBeFalse();
+  a.close();
+});
+
+test('Qwen3.8 rotation spreads repeated pairings without introducing ineligible reviewers',async()=>{
+  const a=new ReliabilityAudit(':memory:'),model='qwen/qwen3.8-27b-uncensored';
+  for(let i=0;i<25;i++)a.reliability.observe(model,{checks:['V1','V2'].map(verifier=>({source:'peer',verifier,score:null}))});
+  for(const alternate of [true,false]) {
+    const hub=fakeHub({V1:'real',V2:'real',V3:'real'},['V1','V2','V3']);
+    hub.auditPeer=(k:string)=>k;
+    const s=fakeStore(key=>alternate||key!=='V3');
+    const c=new SpotChecker({hub,store:s.store,rate:1,knownAnswerRate:0,random:()=>.999,
+      fingerprints:new Map(),reliability:a.reliability});
+    expect(await c.check(model,req,'M','open',gen('cheap'))).toBe('miner_caught');
+    expect(s.credits).toEqual(['V1',alternate?'V3':'V2']);
+  }
+  a.close();
+});

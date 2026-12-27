@@ -312,6 +312,34 @@ window. Retain it through the full 72-hour lookback and archive before replacing
 
 ### Qwen3.8 spot review
 
+Open Qwen3.8 rotates frequently repeated verifier pairs within each owner
+rotation class. The same voting eligibility, privacy tiers, IP separation and
+fallback coverage apply. Frequent voters receive additional blind controls.
+Assignment volume alone cannot convict or suspend a verifier.
+
+The gateway can mark a narrow greedy distance mismatch inconclusive only after
+comparing complete matching tokens and the leading distributions on all four
+runs, checking recent SSH and model evidence, and running two distinct hidden
+controls on the serving miner. Both controls must pass against the same existing
+RTX 5090 profile. Missing proof, a changed session or a failed control leaves
+normal enforcement in place. The private audit records only the control outcome
+in `greedyControls`. The shared daily cooldown permits one extra controlled
+review within ten minutes on the same miner, owner and GPU. No additional pass,
+payment or verifier credit is awarded by these checks.
+
+Old scores cannot reconstruct this live proof. For historical pairs before
+2026-12-27 21:45 UTC, the separate operator-only `qwen38-reviews.json` on the
+read-only capacity review mount accepts an array of decisions. Each specifies
+`miner`, `epoch`, `reason` and two ordered `checks` with decimal string `checkId`,
+integer `auditMs` and SHA-256 `digest` of the exact private evidence string.
+Both failures must be the sole gates, match the same voter pair on retries,
+and have full uptime, clean hardware and sustained independent model rechecks.
+Keep mode 0640 with the gateway group, retain through the vesting lookback,
+then archive privately. Never edit the original signed records. This restores
+continuity and removes only those exact checks from the 24-hour roster filter.
+It does not alter voting history, published rosters or settled payments.
+
+
 For an independent Open-tier review, run the pinned Qwen3.8 config on a
 Kitani-controlled GPU outside the serving pool with request logging disabled.
 Verify the model revision, tokenizer and calibration before enabling it.

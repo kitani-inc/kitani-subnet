@@ -318,13 +318,14 @@ const reviewReference = reviewUrl && reviewKey ? async (body: Record<string,unkn
   return out;
 } : undefined;
 const spot = new SpotChecker({ reliability:spotAudit?.reliability, reviewReference, audit: (trace,outcome) => spotAudit?.record(epochs.current(),trace,outcome), hub, store: epochs, fingerprints, rate: config.spotRate, knownAnswerRate: config.knownAnswerRate,
-  deferDrift: async (miner,voters)=>{
+  deferDrift: async (miner,voters,controls)=>{
     if (!spotAudit) return false;
     const keys=[miner,...voters], owners=keys.map(k=>hub.sessionOwner(k)), ips=keys.map(k=>hub.auditPeer(k));
     if (owners.some(x=>!x) || ips.some(x=>!x) || new Set(owners).size!==3 || new Set(ips).size!==3) return false;
     const gpu=await driftHardware(sql,QWEN38,miner,voters);
-    return !!gpu && keys.every((k,i)=>hub.sessionOwner(k)===owners[i] && hub.auditPeer(k)===ips[i]) &&
-      spotAudit.claimDrift(miner,owners[0]!,gpu);
+    const stable=()=>keys.every((k,i)=>hub.sessionOwner(k)===owners[i] && hub.auditPeer(k)===ips[i]);
+    if (!gpu || !stable() || !spotAudit.claimDrift(miner,owners[0]!,gpu,!!controls)) return false;
+    return !controls || (await controls() && stable());
   },
   reference, log: e => console.log(JSON.stringify(e)), onCaught: (miner, model) => hub.penalize(miner, model, 'spot_check_failed'),
   onOutcome: (outcome, model, tier) => metrics.inc('kitani_subnet_spot_checks_total', { outcome, model, tier }) });
