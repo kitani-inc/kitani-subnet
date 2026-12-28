@@ -106,6 +106,11 @@ compared position, up to the first divergence.
   compares the replay with all three outputs and flags conflicts for investigation.
   The reviewer receives no credit and cannot change the outcome. No prompt or
   generated tokens enter the audit log. A missing review leaves enforcement unchanged.
+- The gateway compares synthetic probes from successful Open Qwen3.8 admissions
+  to measure differences between deployments. It keeps at most 16 runs in memory,
+  drops a run on disconnect or replacement, and logs only the participating hotkeys
+  and aggregate counts. These comparisons involve no customer traffic and cannot
+  change eligibility, votes, rewards or penalties.
 - Verifiers are graded with known-answer tasks sent exactly like spot checks.
   A spread mismatch triggers one fresh probe with a distinct prompt on the same verifier.
   Only two complete spread mismatches in that pair record a confirmed failure.

@@ -1,3 +1,4 @@
+import { AdmissionComparison } from './admission-comparison';
 import { rejectionDetail, type Detail } from './rejection-audit';
 import type { RecoveryTicket } from './qualification-controller';
 import { DS1214, operatorAllowed, validSize } from './deepseek1214';
@@ -75,6 +76,7 @@ export type FreeEligibility = (hotkey: string, model: string) => boolean | undef
 type DispatchPriority = { free: FreeEligibility } | "paid";
 interface DispatchTiming { evidence?: RetryEvidence; recovery?: RecoveryTicket; promptTokens: number; first: () => void; draining: () => boolean; firstTokens?: (chunk: unknown) => number; delivered?: () => number; passiveTokens?: () => number | null }
 interface Stream {
+  socket: Socket;
   rejection?: Detail;
   paidSession?: Session;
   unpaid?: { session: Session; until: number };
@@ -95,6 +97,7 @@ interface Session {
   draining?: boolean; ordinaryStarts?: number;
   essayAudit?: { controller: AbortController; pauseRouting: boolean };
   spotReplay?: AbortController;
+  spotEviction?: true;
   observers?: Set<{meter: PassivePair; active: () => number; stop: (reason:string)=>void; signal: AbortSignal}>;
   nextStreamHold?: number;
   hello?: Hello; attestedAt?: number; verdict?: Verdict; servingSince?: number;
@@ -113,6 +116,7 @@ export function clientRejection(error: unknown): string | undefined {
 }
 
 export class Hub {
+  private readonly admissions = new AdmissionComparison();
   private challenges = new Challenges();
   private sessions = new Map<Socket, Session>();
   private byHotkey = new Map<string, Session>();
@@ -140,8 +144,11 @@ export class Hub {
     this.o.gpuWorkPilot?.interrupt(socket);
     s.state = 'closed';
     this.sessions.delete(socket);
-    if (s.hello && this.byHotkey.get(s.hello.hotkey) === s) this.byHotkey.delete(s.hello.hotkey);
-    for (const st of this.streams.values()) if (s.hello && st.hotkey === s.hello.hotkey && !st.done) {
+    if (s.hello && this.byHotkey.get(s.hello.hotkey) === s) {
+      this.admissions.forget(s.hello.hotkey);
+      this.byHotkey.delete(s.hello.hotkey);
+    }
+    for (const st of this.streams.values()) if (st.socket === socket && !st.done) {
       st.done = true; st.error = 'miner_disconnected'; st.wake?.();
     }
   }
@@ -337,6 +344,10 @@ export class Hub {
       if (chunks.some((c: any) => { const d = c?.choices?.[0]?.delta; return !!(d?.reasoning_content || d?.reasoning); })) reasoned = true;
     }
     const score: Score & { observed?: Map<string, Position[]>; reasoned?: boolean } = scoreAny(fp, observed);
+    if (score.pass && s.state==='verifying' && s.tier==='open' && s.hello && this.byHotkey.get(s.hello.hotkey)===s) {
+      try { this.admissions.observe(s.hello.hotkey,fp,observed); }
+      catch { console.warn('admission_comparison_unavailable'); }
+    }
     if (!score.pass) { score.observed = observed; if (reasoned) score.reasoned = true; }
     if (!score.pass && fp.probes.length) {
       // First tokens only (never the prompt): enough to tell GPU noise from a template or reasoning mismatch.
@@ -613,7 +624,12 @@ export class Hub {
     const s = this.byHotkey.get(hotkey), slot = s?.models.get(model);
     if (!s || !slot) return;
     slot.verified = false;
-    if (![...s.models.values()].some(m => m.verified)) this.deny(s.socket, reason);
+    if (![...s.models.values()].some(m => m.verified)) {
+      // Only a gateway decision can set this, before even a synchronous close.
+      // A miner's error frame or WebSocket close reason cannot claim it.
+      if (reason === 'spot_check_failed') s.spotEviction = true;
+      this.deny(s.socket, reason);
+    }
   }
 
   /** Public view of connected miners for the leaderboard: no IPs, no internal state. */
@@ -1017,7 +1033,7 @@ export class Hub {
     const id = `srv_${++this.seq}_${Math.random().toString(36).slice(2, 10)}`;
     // A chunk carries at least one token; allow some extra (role, finish, empty keep-alive chunks).
     const maxChunks = Number(body.max_tokens ?? 4096) * 2 + 64;
-    const st: Stream = { hotkey: s.hello!.hotkey, chunks: [], done: false, queued: 0, bytes: 0, count: 0, maxChunks, sizes: [] };
+    const st: Stream = { socket: s.socket, hotkey: s.hello!.hotkey, chunks: [], done: false, queued: 0, bytes: 0, count: 0, maxChunks, sizes: [] };
     const due = performance.now() + STREAM_DEADLINE_MS;
     const deadline = setTimeout(() => { if (!st.done) { st.done = true; st.error = deadlineReason('stream_deadline', due, performance.now()); cancel(); st.wake?.(); } }, STREAM_DEADLINE_MS);
     this.streams.set(id, st); slot.active++; slot.starts = (slot.starts ?? 0) + 1;
@@ -1103,7 +1119,10 @@ export class Hub {
         const error = st.error === 'miner_disconnected' || st.error?.startsWith('miner_error:') || st.error === 'bad_chunk' || st.error === 'stream_limit';
         // A request-shaped rejection (400/413/422) may be the customer's fault. The caller decides, and records a miner
         // fault through dispatchFault() unless corroborated by another miner before output.
-        if (clientRejection(st.error) && !firstAt && !finished) { /* judged by the caller */ } else {
+        if (s.spotEviction && st.error === 'miner_disconnected') {
+          this.routeHealth.interrupted(st.hotkey + '|' + body.model);
+          console.info(JSON.stringify({event:'spot_dispatch_interrupted',hotkey:st.hotkey,model:body.model,at:Date.now()}));
+        } else if (clientRejection(st.error) && !firstAt && !finished) { /* judged by the caller */ } else {
         const tps = finished && firstAt && lastAt > firstAt && timing.delivered ? decodeRate(timing.delivered() - firstTokens, lastAt-firstAt) : undefined;
         const normalized = (firstAt-sent) / (1 + Math.max(0,timing.promptTokens-1000)/4000);
         const beforeStream = st.count===0 && !firstAt && st.error?.startsWith('miner_error:');
@@ -1132,7 +1151,7 @@ export class Hub {
   private streamFrame(s: Session, f: Frame, size: number) {
     const st = typeof f.id === 'string' ? this.streams.get(f.id) : undefined;
     // Frames for streams this miner does not own are ignored, never crossed over.
-    if (!st || !s.hello || st.hotkey !== s.hello.hotkey || st.done) return;
+    if (!st || st.socket !== s.socket || !s.hello || st.hotkey !== s.hello.hotkey || st.done) return;
     if (f.type === 'chunk') {
       st.bytes += size; st.count++;
       if (f.data === null || typeof f.data !== 'object') { st.done = true; st.error = 'bad_chunk'; }

@@ -291,6 +291,10 @@ A candidate must pass all of these checks. None of them is a ranking.
      with no successful retry) are excluded. The gateway checks sampling, stop strings,
      tool selection and structured output parameters before routing. A miner-supplied
      context label alone cannot exempt a refusal.
+     If the gateway closes a session to enforce a response spot check, interrupted
+     streams still count in immediate routing health. They add neither an attempt
+     nor a failure to dispatch qualification. Earlier errors, ordinary disconnects,
+     the spot decision and the re-admission requirement still apply.
      A successful retry counts prior input refusals against the refusing miners. Timeouts
      and server errors still count even if every attempted miner fails.
      The public leaderboard groups counted HTTP 400s by allowlisted reason and parameter

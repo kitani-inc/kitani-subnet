@@ -149,3 +149,70 @@ test('recovery slots are charged on successful sends, released on drops and held
     expect(settlements).toEqual([result===10 || result==='queued-response'?expect.any(Number):undefined]);
   }
 });
+
+function busySession() {
+  const {hub,add}=setup();
+  const slot=add('a','owner',4);
+  const session=hub['byHotkey'].get('a')!;
+  hub['sessions'].set(session.socket,session);
+  const ids:string[]=[];
+  session.socket.send=raw=>{
+    const message=JSON.parse(raw);
+    if(message.type==='serve') ids.push(message.id);
+    return 100;
+  };
+  const start=()=>hub.serve('a',{model},undefined,{promptTokens:1,first(){},draining:()=>false},'paid').next();
+  return {hub,slot,session,ids,start};
+}
+
+test('a spot eviction fails concurrent streams without a second qualification penalty or successful attempt',async()=>{
+  const {hub,session,slot,start,ids}=busySession();
+  const b=start(), c=start();
+  expect(ids).toHaveLength(2);
+  // The generator can be suspended at a yield when the socket closes.
+  const other=hub.serve('a',{model},undefined,{promptTokens:1,first(){},draining:()=>false},'paid');
+  const first=other.next();
+  hub['streamFrame'](session,{type:'chunk',id:ids[2],data:{}},1);
+  await first;
+  hub['streamFrame'](session,{type:'error',id:ids[0],message:'upstream_503'},1);
+  session.socket.close=()=>hub.close(session.socket);
+  hub.penalize('a',model,'spot_check_failed');
+  const results=await Promise.allSettled([b,c,other.next()]);
+  expect(results.map(r=>r.status==='rejected' ? r.reason.message : 'success')).toEqual([
+    'miner_error:upstream_503','miner_disconnected','miner_disconnected',
+  ]);
+  expect(slot.active).toBe(0);
+  expect(slot.verified).toBe(false);
+  expect(hub.pick(model,OPEN)).toBeNull();
+  expect(hub.qualificationQuality('a',model)).toMatchObject({attempts:1,failed:1});
+  expect(hub['routeHealth'].summary('a|'+model)).toMatchObject({attempts:3,errors:3});
+});
+
+test('disconnects, other denials and claimed spot errors still count against qualification',async()=>{
+  for(const cause of ['ordinary','other','spoof','second-model']) {
+    const {hub,session,start,ids}=busySession();
+    const pending=start();
+    if(cause==='spoof') hub['streamFrame'](session,{type:'error',id:ids[0],message:'spot_check_failed'},1);
+    else if(cause==='other') hub.penalize('a',model,'missing_logprobs');
+    else if(cause==='second-model'){
+      session.models.set('other',{active:0,verified:true,max:1});
+      hub.penalize('a','other','spot_check_failed');
+      expect(session.state).toBe('serving');
+    }
+    hub.close(session.socket);
+    await expect(pending).rejects.toThrow(cause==='spoof'?'miner_error:spot_check_failed':'miner_disconnected');
+    expect(hub.qualificationQuality('a',model)).toMatchObject({attempts:1,failed:1});
+  }
+});
+
+test('a delayed close from an older socket cannot take down a replacement hotkey stream',async()=>{
+  const {hub,session,start,ids}=busySession();
+  const old={...session,socket:{send(){},close(){}}};
+  hub['sessions'].set(old.socket,old);
+  const pending=start();
+  hub['streamFrame'](old,{type:'error',id:ids[0],message:'upstream_503'},1);
+  hub.close(old.socket);
+  hub['streamFrame'](session,{type:'done',id:ids[0]},1);
+  expect((await pending).done).toBe(true);
+  expect(hub.qualificationQuality('a',model)).toMatchObject({attempts:1,failed:0});
+});

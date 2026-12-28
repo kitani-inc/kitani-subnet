@@ -91,6 +91,16 @@ export class RouteHealth {
     }
     this.hours.delete(key);this.hours.set(key,hours);
     if(this.hours.size>4096)this.hours.delete(this.hours.keys().next().value!);
+    this.recent(key,now,timeout,error,tps,ttft);
+  }
+
+  // A gateway-enforced spot disconnect still disrupted service. Preserve
+  // short-term routing health without adding a qualification attempt or fault.
+  interrupted(key:string) {
+    this.recent(key,this.now(),false,true);
+  }
+
+  private recent(key:string, now:number, timeout:boolean, error:boolean, tps?:number, ttft?:number) {
     const samples = this.pairs.get(key) ?? [];
     samples.push({at: now, timeout, error, tps, serviceMs: tps && ttft !== undefined ? ttft + 32000 / tps : undefined});
     if (samples.length > 32) samples.shift();
