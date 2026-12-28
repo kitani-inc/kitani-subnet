@@ -56,6 +56,13 @@ vllm serve dealignai/GLM-5.3-Flash-UNCENSORED-NVFP4 \
   --reasoning-parser glm45 --tool-call-parser glm47 --enable-auto-tool-choice
 ```
 
+For GLM image requests, keep the vision encoder enabled. An image limit of zero
+in `--limit-mm-per-prompt` disables image inputs. If you set limits explicitly,
+use `--limit-mm-per-prompt '{"image":4,"video":0}'` and check that the host has
+enough memory for the configured concurrency. Test inline images locally before
+taking image traffic. Do not enable local file access. Text-only hosts can still
+serve text. The gateway checks image support separately after connection.
+
 For Qwen3.8, see the [Qwen3.8 setup](https://github.com/kitani-inc/kitani-subnet-miner#3-serve-a-model-with-vllm) for vLLM 0.27.1, transformers 5.15.0 and the pinned YAML. For Qwen4 and DeepSeek use the model-specific image and configuration linked above.
 
 Use the model's bundled chat template unchanged. `--max-logprobs` must be at least 5: verification

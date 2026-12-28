@@ -91,7 +91,7 @@ interface Stream {
 export const MAX_FRAME = 256 * 1024;
 /** Per stream: unread bytes (a slow customer), total bytes, and an absolute deadline. */
 const MAX_QUEUED = 4 * 1024 * 1024, MAX_STREAM_BYTES = 32 * 1024 * 1024, STREAM_DEADLINE_MS = 30 * 60_000;
-import {grids,challenges,prepareImages,hasImages} from './vision';
+import {grids,challenges,prepareImages,hasImages,visionFailure} from './vision';
 interface Session {
   socket: Socket; nonce: string; state: 'challenged' | 'attesting' | 'verifying' | 'launch' | 'pilot' | 'serving' | 'closed';
   ip: string; tier: Tier; owner?: string;
@@ -478,23 +478,41 @@ export class Hub {
         if(!slot.verified||!grids.has(model)||(slot.nextVision??0)>Date.now())continue;
         this.visionActive++;
         slot.nextVision=Date.now()+15*60_000;
+        const glm=model==='z-ai/glm-5.3-flash-uncensored';
+        const signal=AbortSignal.timeout(glm?60000:25000);
+        let passed=0,reason='interrupted';
+        const current=()=>this.byHotkey.get(key)===s&&s.state==='serving'&&slot.verified&&
+          !s.draining&&!s.essayAudit&&this.spotIdle(s)&&!signal.aborted;
         try{
-          const signal=AbortSignal.timeout(25000);
           for(const challenge of challenges()){
-            if(!this.spotIdle(s)||s.essayAudit||s.draining||this.byHotkey.get(key)!==s)throw Error();
-            const input={model,messages:challenge.messages,temperature:0,reasoning_effort:'none'};
+            reason='interrupted';
+            if(!current())throw Error();
+            // The pinned GLM template starts in <think> and treats "none" as max.
+            // Limit only synthetic generation. Never accept reasoning as the answer.
+            const input={model,messages:challenge.messages,temperature:0,reasoning_effort:glm?'low':'none'};
             const patches=await prepareImages(input);
-            if(!this.spotIdle(s)||s.essayAudit||s.draining||this.byHotkey.get(key)!==s)throw Error();
-            const chunks=await this.collectFrom(s,minerRequest(input,32),Infinity,signal);
-            const answer=chunks.map((c:any)=>c?.choices?.[0]?.delta?.content??'').join('').trim().toLowerCase().replace(/[.!]$/,'');
-            const usage=(chunks.find((c:any)=>c?.usage?.prompt_tokens) as any)?.usage;
-            if(answer!==challenge.answer||!Number.isSafeInteger(usage?.prompt_tokens)||usage.prompt_tokens<patches+15||
-              !chunks.some(c=>chunkPositions(c).length>0))throw Error();
+            if(!current())throw Error();
+            reason='stream_failed';
+            const chunks=await this.collectFrom(s,minerRequest(input,glm?256:32),Infinity,signal);
+            const failure=visionFailure(chunks,challenge.answer,patches);
+            reason=failure??'interrupted';
+            if(failure||!current())throw Error();
+            passed++;
           }
+          if(passed!==3)throw Error();
           slot.visionUntil=Date.now()+65*60_000;
           slot.nextVision=Date.now()+60*60_000;
-        }catch{slot.visionUntil=0;}
-        finally{this.visionActive--;}
+          reason='pass';
+        }catch(e){
+          slot.visionUntil=0;
+          if(signal.aborted)reason='timeout';
+          else if(e instanceof Error&&/^miner_error:upstream_[45][0-9]{2}$/.test(e.message))
+            reason=e.message.slice('miner_error:'.length);
+        }
+        finally{
+          this.visionActive--;
+          console.info(JSON.stringify({event:'vision_check',model,hotkey:key,passed,reason}));
+        }
         return;
       }
     }

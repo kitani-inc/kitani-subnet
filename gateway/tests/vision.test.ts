@@ -47,3 +47,29 @@ test('image billing clamps forged usage and dispatch intersects ZDR with session
  expect(candidates).toEqual(['a']);
  expect((await res.json() as any).usage.prompt_tokens).toBe(56);
 });
+
+import {visionFailure} from '../src/vision';
+
+test('GLM probe grades only complete final content with image usage and logprobs',()=>{
+ const reasoning={choices:[{delta:{reasoning_content:'red'}}]};
+ const answer={choices:[{delta:{content:'Red.'},finish_reason:'stop',logprobs:{content:[{token:'Red',logprob:-0.1}]}}]};
+ const usage={usage:{prompt_tokens:110}};
+ expect(visionFailure([reasoning,answer,usage],'red',64)).toBeNull();
+ expect(visionFailure([reasoning,usage],'red',64)).toBe('no_final_answer');
+ expect(visionFailure([reasoning,answer,usage],'blue',64)).toBe('wrong_answer');
+ expect(visionFailure([answer,{usage:{prompt_tokens:78}}],'red',64)).toBe('invalid_usage');
+ expect(visionFailure([{choices:[{delta:{content:'red'}}]},usage],'red',64)).toBe('missing_logprobs');
+ expect(visionFailure([answer,{choices:[{finish_reason:'length'}]},usage],'red',64)).toBe('truncated');
+});
+test('GLM uses supported low effort with bounded headroom and fails closed on a rejection',async()=>{
+ const glm='z-ai/glm-5.3-flash-uncensored';
+ const hub=new Hub({} as any);
+ const slot={verified:true,active:0,visionUntil:Date.now()+60000};
+ (hub as any).byHotkey.set('test',{state:'serving',models:new Map([[glm,slot]])});
+ let request:any;
+ (hub as any).collectFrom=async(_:unknown,body:any)=>{request=body;throw Error('miner_error:upstream_400');};
+ await hub.probeVision();
+ expect(request).toMatchObject({model:glm,reasoning_effort:'low',max_tokens:256,logprobs:true,temperature:0});
+ expect(hub.visionReady('test',glm)).toBe(false);
+ expect(slot.verified).toBe(true);
+});

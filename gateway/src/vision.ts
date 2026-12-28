@@ -62,3 +62,16 @@ export function challenges(){
       {type:'text',text:'What color is the square? Respond with only one word: red, green, blue, yellow, purple or orange.'}]}]};
   });
 }
+
+import {chunkPositions} from './verify';
+
+export function visionFailure(chunks:unknown[],expected:string,patches:number){
+  const answer=chunks.map((c:any)=>c?.choices?.[0]?.delta?.content??'').join('').trim().toLowerCase().replace(/[.!]$/,'');
+  if(chunks.some((c:any)=>c?.choices?.[0]?.finish_reason==='length'))return 'truncated';
+  if(!answer)return 'no_final_answer';
+  if(answer!==expected)return 'wrong_answer';
+  const usage=(chunks.find((c:any)=>c?.usage?.prompt_tokens) as any)?.usage;
+  if(!Number.isSafeInteger(usage?.prompt_tokens)||usage.prompt_tokens<patches+15)return 'invalid_usage';
+  if(!chunks.some(c=>chunkPositions(c).length>0))return 'missing_logprobs';
+  return null;
+}
