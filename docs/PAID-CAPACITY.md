@@ -751,7 +751,9 @@ If a reviewed verification failure fell within the 24 hours before roster
 preparation, a returning miner may temporarily fill unused units in the same
 model and tier. The gateway checks the original failed check IDs against
 approved vesting reviews. A later pass, a preview or a restored streak alone
-cannot qualify. A single missed verifier control is insufficient.
+cannot qualify. A reviewed `known_answer_confirmed`
+counts as one blocking incident because the retry already confirmed the
+mismatch. The older `known_answer_failed` requires two reviewed failures.
 
 The miner must have held a seat in the previous term and have a published
 seat in the next term before the earning epoch starts. The hotkey, owner,

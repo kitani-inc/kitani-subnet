@@ -282,7 +282,7 @@ test('known-answer appeal matches the graded verifier, leaves originals and cann
   const {registerSpotEvidence,applyVerificationReviews}=await import('../src/spot-vesting');
   const {createHash}=await import('node:crypto');
   const {GLM_FLASH:model}=await import('../src/glm-first');
-  const at=Date.UTC(2026,11,26), epoch=420100, miner='graded';
+  const at=Date.UTC(2026,11,26), epoch=420100, miner='5'+'G'.repeat(47);
   const audit=new SpotAudit(':memory:',()=>at);
   const add=(kind:string,minutes:number,ok=true)=>sql`INSERT INTO subnet_checks
     (epoch,hotkey,kind,ok,detail,model,created_at) VALUES(${epoch},${miner},${kind},${ok},
@@ -299,7 +299,7 @@ test('known-answer appeal matches the graded verifier, leaves originals and cann
     digest:createHash('sha256').update(row.evidence).digest('hex')};
   const review=async(patch:Partial<typeof appeal>={},uptime=1)=>{
     const stat={uptime,gated:true};
-    const ids=await applyVerificationReviews(sql,epoch,epoch+1,new Map([[epoch,{graded:stat}]]),undefined,{...appeal,...patch});
+    const ids=await applyVerificationReviews(sql,epoch,epoch+1,new Map([[epoch,{[miner]:stat}]]),undefined,{...appeal,...patch});
     expect(stat.gated).toBe(!ids.length);
     return ids;
   };
@@ -307,7 +307,7 @@ test('known-answer appeal matches the graded verifier, leaves originals and cann
     registerSpotEvidence(()=>[],read);
     await add('verify',1);await add('verify',15);await add('verify',70);
     await sql`INSERT INTO subnet_hardware_results(hotkey,mode,ok,trigger,checked_at)
-      VALUES('graded','active',true,'test',${new Date(at-60000)}),('graded','active',true,'test',${new Date(at+90000)})`;
+      VALUES(${miner},'active',true,'test',${new Date(at-60000)}),(${miner},'active',true,'test',${new Date(at+90000)})`;
     expect(await review()).toEqual([]);
     await add('spot',450);
     expect(await review()).toEqual([appeal.checkId]);
@@ -320,6 +320,34 @@ test('known-answer appeal matches the graded verifier, leaves originals and cann
       expect(await review({digest:createHash('sha256').update(evidence).digest('hex')})).toEqual([]);
     }
     registerSpotEvidence(()=>[],read);
+    // The reviewed ID must also count as a blocking failure for a temporary
+    // vacancy. Match the real prior / missed / upcoming term sequence.
+    const {planRosterV2}=await import('../src/emissions-v2');
+    const {lockedSeats,reviewedVacancies}=await import('../src/seat-protection');
+    const ms=4_320_000, first=Math.floor(at/ms)+21, prep=at+3_600_000;
+    const targets=[{model,tier:'open' as const,primary:3,reserve:3,slots:8,gpuUnits:4,p99:8,peak:16}];
+    const candidate={hotkey:miner,owner:'owner',model,gpus:['g1','g2','g3','g4'],zdr:false,
+      observedSlots:16,provenSlots:16,ceilingUnits:8,requests:200,success:1,p95Seconds:20,
+      uptime7d:1,sshPassRate:1,gpuWorkRate:.8,ttftP95Ms:1000,ttftMedianMs:600,latencyBasis:'us' as const};
+    const active=planRosterV2(first,targets,[],{now:prep});
+    for(const offset of [-1,20]) {
+      const plan=planRosterV2(first+offset,targets,[candidate],{now:prep+Math.sign(offset)*20*ms});
+      await sql`INSERT INTO subnet_paid_rosters VALUES(${plan.epoch},${new Date(plan.preparedAt)},${JSON.stringify(plan)}::text::jsonb)`;
+    }
+    await sql`INSERT INTO subnet_hardware_hosts(hotkey,host,port,login,inference_port,signed_at,signature,registered_at)
+      VALUES (${miner},'test',22,'test',8000,now(),'test',${new Date(at-30*ms)})`;
+    for(const mode of ['live','settle'] as const) {
+      const locked=await lockedSeats(sql,active,first,ms,first,()=>true,first*ms+(mode==='live'?0:ms),mode);
+      expect(locked?.keys).toEqual([miner]);
+      const fill=(ids:string[])=>reviewedVacancies(sql,active,locked!,new Set(ids),ms);
+      expect(await fill([String(Number(check.id)+1)])).toEqual([]);
+      expect(await fill(await review())).toMatchObject([{hotkey:miner,units:8,temporary:true,until_epoch:first+20}]);
+    }
+    // A single legacy control miss still cannot create an assignment.
+    const locked=await lockedSeats(sql,active,first,ms,first,()=>true,first*ms,'live');
+    await sql`UPDATE subnet_checks SET detail='known_answer_failed' WHERE id=${check.id}`;
+    expect(await reviewedVacancies(sql,active,locked!,new Set([appeal.checkId]),ms)).toEqual([]);
+    await sql`UPDATE subnet_checks SET detail='known_answer_confirmed' WHERE id=${check.id}`;
     await add('spot',4,false);
     expect(await review()).toEqual([]);
     expect((await sql`SELECT ok,detail FROM subnet_checks WHERE id=${check.id}`)[0])

@@ -98,9 +98,11 @@ export async function reviewedVacancies(sql:SQL, active:V2Roster, locked:Locked,
     const failed=failures.filter(r=>r.hotkey===h);
     if(!failed.length || failed.some(r=>!reviewed.has(r.id) || r.early || (r.model && r.model!==m.model) ||
       (r.kind==='spot' && r.model!==m.model))) continue;
-    // A single missed verifier control does not cause a roster exclusion.
-    if(!failed.some(r=>r.kind==='spot' || (r.kind==='verifier' && r.detail==='disagreed_with_majority')) &&
-      failed.filter(r=>r.kind==='verifier' && r.detail==='known_answer_failed').length<2) continue;
+    // A confirmed retry is already a blocking incident. Only the legacy
+    // single-miss code needs two separate records, as in roster-v2.
+    const blocking=failed.some(r=>r.kind==='spot' || (r.kind==='verifier' &&
+      (r.detail==='disagreed_with_majority' || (r.detail==='known_answer_confirmed' && r.model===m.model))));
+    if(!blocking && failed.filter(r=>r.kind==='verifier' && r.detail==='known_answer_failed').length<2) continue;
     const t=active.targets.find(t=>t.model===m.model && t.tier===m.tier);
     if(!t) continue;
     const group=plan.members.filter(p=>p.model===m.model && p.tier===m.tier);
