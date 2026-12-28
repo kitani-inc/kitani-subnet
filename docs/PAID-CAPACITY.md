@@ -396,8 +396,12 @@ in aggregate only. No payout rule or miner software changes.
 
 Valid candidates for a model and tier are ordered by:
 
-1. 7-day uptime: successful liveness probes over the last 7 days divided by the probes a miner online all
-   week receives (`floor(7 days / liveness interval)`), compared in 0.1% steps;
+1. Seven-day uptime uses the last 2,016 completed five-minute UTC slots, compared in 0.1% steps.
+   Each slot counts once if the gateway recorded at least one successful liveness probe for the
+   hotkey and no failed probe. Missing slots score zero. The denominator stays at 2,016.
+   The gateway uses the probe completion time. A probe recorded at 14:25:00 UTC belongs to
+   the slot that ends at 14:30 UTC. A fresh pass can satisfy the separate 15-minute liveness
+   requirement immediately. The rule leaves signed epoch uptime and vesting calculations unchanged.
 2. SSH-check pass history: passing active SSH checks divided by all active SSH checks in the last 7 days,
    compared in 1% steps;
 3. verified GPU-work rate: the share of the last 7 days' joint GPU-work rounds in which the hotkey produced

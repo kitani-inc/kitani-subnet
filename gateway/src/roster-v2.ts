@@ -268,13 +268,21 @@ export async function rosterCandidatesV2(sql: SQL, live: readonly Live[], now: n
       attempts.set(r.hotkey+'|'+r.model, {hardware:r.hardware,tested_at:r.tested_at,reason:r.reason,partial:r.partial});
   }
   const reviewed=await rosterReviewIds(sql,now);
-  const expected = Math.max(1, Math.floor(WEEK_MS / (o.livenessSeconds * 1000)));
+  // Use the scheduler's UTC slot boundaries for the entire refresh. A late
+  // completion in this slot cannot compete with a probe expiring last week.
+  const slotMs = o.livenessSeconds * 1000;
+  if (!Number.isSafeInteger(o.livenessSeconds) || slotMs < 1000 || slotMs > WEEK_MS)
+    throw new Error('Invalid liveness interval');
+  const expected = Math.floor(WEEK_MS / slotMs);
+  const end = Math.floor(now / slotMs) * slotMs;
+  const uptimeStart = new Date(end - expected * slotMs), uptimeEnd = new Date(end);
   const windows: EvidenceWindow[] = [];
   const build: ((e: any) => V2Candidate)[] = [];
   for (const miner of miners) {
     progress.set(miner.hotkey, 'Check your latest liveness observation and SSH hardware result in the provider portal.');
     const [row] = await sql`SELECT r.registered_at,h.ok,h.checked_at,h.gpus,
-      EXISTS(SELECT 1 FROM subnet_checks l WHERE l.hotkey=${miner.hotkey} AND l.kind='liveness' AND l.ok AND l.created_at>=${new Date(now - 15 * 60_000)}) live,
+      EXISTS(SELECT 1 FROM subnet_checks l WHERE l.hotkey=${miner.hotkey} AND l.kind='liveness' AND l.ok AND l.created_at>=${new Date(now - 15 * 60_000)}
+        AND l.created_at<=${new Date(now)}) live,
       (SELECT CASE WHEN coalesce(bool_or(c.kind<>'verifier' OR c.detail IS DISTINCT FROM 'known_answer_failed'),false)
         OR count(*) FILTER (WHERE c.kind='verifier' AND c.detail='known_answer_failed')>=2
         THEN CASE
@@ -292,7 +300,13 @@ export async function rosterCandidatesV2(sql: SQL, live: readonly Live[], now: n
           AND NOT (c.kind='hardware' AND c.detail IS NOT DISTINCT FROM 'hardware:gpu_claimed_by_another_hotkey' AND h.ok AND h.checked_at > c.created_at)
           AND c.id NOT IN (SELECT value::bigint FROM jsonb_array_elements_text(${reviewed}::text::jsonb))
           AND NOT EXISTS (SELECT 1 FROM subnet_verifier_reviews r WHERE r.check_id=c.id AND c.kind='verifier' AND c.detail='disagreed_with_majority')) recent_failure,
-      (SELECT count(*) FILTER(WHERE l.ok)::int FROM subnet_checks l WHERE l.hotkey=${miner.hotkey} AND l.kind='liveness' AND l.created_at>=${new Date(now - WEEK_MS)}) up,
+      (SELECT count(*)::int FROM (
+        SELECT 1 FROM subnet_checks l
+        WHERE l.hotkey=${miner.hotkey} AND l.kind='liveness'
+          AND l.created_at>=${uptimeStart} AND l.created_at<${uptimeEnd}
+        GROUP BY floor(extract(epoch FROM l.created_at) / ${o.livenessSeconds}::int)
+        HAVING bool_and(l.ok) -- no extra credit for duplicates or a retry after failure
+      ) passed_slots) up,
       (SELECT count(*) FILTER(WHERE x.ok)::float8/nullif(count(*),0) FROM subnet_hardware_results x WHERE x.hotkey=${miner.hotkey} AND x.mode='active' AND x.checked_at>=${new Date(now - WEEK_MS)}) ssh,
       (SELECT floor(extract(epoch FROM ${new Date(now)}::timestamptz-min(x.checked_at))/86400)::int FROM subnet_hardware_results x WHERE x.hotkey=${miner.hotkey} AND x.mode='active' AND x.ok) ssh_days,
       EXISTS(SELECT 1 FROM subnet_signed_operator_agreements a WHERE a.coldkey=${miner.owner} AND a.signed_at<=${new Date(now)}) agreement

@@ -662,7 +662,8 @@ test('v2 roster service: tiers from real evidence, US latency bar, publication 2
   expect(r.lookup(keyA).evidence[0].progress.requests).toBe(120);
   const a = r.lookup(keyA).evidence[0] as any;
   expect(a).toMatchObject({qualified: true, assigned: {tier: 'zdr', role: 'primary'}, normalized_ttft_ms: {basis: 'us', p95: 900}});
-  expect(a.uptime_7d).toBeCloseTo(2000 / 2016, 3);
+  // The sample at now is in the open slot. Only the preceding 1,999 count.
+  expect(a.uptime_7d).toBe(1999 / 2016);
   expect(a.tiers.map((t: any) => t.tier)).toEqual(['zdr', 'open']);
   expect(a.projected_v2.capacity_usd_day).toBeGreaterThan(0);
   const c = r.lookup(keyC).evidence[0] as any;
@@ -1050,4 +1051,61 @@ test('a reviewed gate can fill only a matching published vacancy between two pro
     expect((await fill()).vacancy_fill).toBeUndefined();
     throw Error('rollback vacancy test');
   }).catch(e=>{if(e.message!=='rollback vacancy test') throw e;});
+});
+
+test('roster uptime counts completed UTC slots once, even at the rolling week boundary', async () => {
+  const slot = 300_000, end = Date.parse('2026-12-28T14:25:00Z'), start = end - 2016 * slot;
+  const hotkey = '5' + 'w'.repeat(47), owner = '5' + 'v'.repeat(47);
+  const model = 'qwen/qwen4-35b-a3b-uncensored', live = [{hotkey, owner, models: [model]}];
+  const uuid = 'GPU-ada30000-0000-0000-0000-000000000000';
+  await sql.unsafe('ALTER TABLE jobs ADD COLUMN IF NOT EXISTS created_at text, ADD COLUMN IF NOT EXISTS claimed_at text, ADD COLUMN IF NOT EXISTS completed_at text');
+  await sql`INSERT INTO subnet_hardware_hosts(hotkey,host,port,login,signed_at,signature,registered_at)
+    VALUES(${hotkey},'h',22,'kitani',${new Date(start)},'s',${new Date(start)})`;
+  await sql`INSERT INTO subnet_hardware_results(hotkey,mode,ok,gpus,trigger,checked_at)
+    VALUES(${hotkey},'active',true,${JSON.stringify([{uuid, class:'rtx5090'}])}::text::jsonb,'schedule',${new Date(end - slot)})`;
+  await sql`INSERT INTO subnet_gpu_claims(uuid,hotkey,last_seen) VALUES(${uuid},${hotkey},${new Date(end)})`;
+  const probe = (at:number, ok=true, key=hotkey) => sql`INSERT INTO subnet_checks(hotkey,epoch,kind,ok,created_at)
+    VALUES(${key},1,'liveness',${ok},${new Date(at)})`;
+  const uptime = async (now:number, seconds=300) => {
+    const [c] = await rosterCandidatesV2(sql,live,now,new Map(),{livenessSeconds:seconds,wallets:[]});
+    return c?.uptime7d;
+  };
+
+  // Seven missed slots. Last week's first probe completed 53 seconds
+  // before the replacement does this week. Neither timing should change rank.
+  await sql`INSERT INTO subnet_checks(hotkey,epoch,kind,ok,created_at)
+    SELECT ${hotkey},1,'liveness',true,${new Date(start)}::timestamptz + make_interval(secs=>g*300+49)
+    FROM generate_series(0,2015) g WHERE g NOT BETWEEN 10 AND 16`;
+  expect(await uptime(end)).toBe(2009 / 2016);
+  expect(await uptime(end + 50000)).toBe(2009 / 2016);
+  await probe(end + 102000);
+  for (const t of [102000, slot - 1, slot])
+    expect(await uptime(end + t)).toBe(2009 / 2016);
+
+  // The left boundary counts, the current slot and anything later do not.
+  await probe(start - 1);
+  await probe(start);
+  await probe(end - 1);
+  await probe(end);
+  await probe(end + slot * 2);
+  await probe(start + 11 * slot, true, owner);
+  await probe(start + 12 * slot, false);
+  expect(await uptime(end)).toBe(2009 / 2016);
+  // A duplicate success cannot erase a recorded failure in the same slot.
+  await probe(end - 2, false);
+  expect(await uptime(end + slot - 1)).toBe(2008 / 2016);
+  expect(await uptime(end + slot)).toBe(2008 / 2016);
+
+  await sql`DELETE FROM subnet_checks WHERE hotkey IN (${hotkey},${owner})`;
+  await probe(start);
+  await probe(end - 1);
+  await probe(end);
+  expect(await uptime(end)).toBe(2 / 2016);
+  expect(await uptime(end + 2 * slot)).toBe(2 / 2016);
+  expect(await uptime(end + 4 * slot)).toBeUndefined(); // stale despite historical credit
+  // The same boundaries follow the configured scheduler interval.
+  await sql`DELETE FROM subnet_checks WHERE hotkey=${hotkey}`;
+  await probe(end);
+  expect(await uptime(end)).toBe(0);
+  expect(await uptime(end + slot, 900)).toBe(1 / 672);
 });
