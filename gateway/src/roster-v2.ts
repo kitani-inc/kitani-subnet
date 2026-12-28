@@ -1,3 +1,4 @@
+import { lockedSeats, reviewedVacancies, type VacancySeat } from './seat-protection';
 import { applyVerificationReviews, rosterReviewIds } from './spot-vesting';
 import { POLICY_START, STABLE } from './rollout';
 import { DS1214, validHardware } from './deepseek1214';
@@ -51,7 +52,7 @@ function restartReviews(): {epoch:number; checkIds:string[]} | undefined {
 }
 
 /** Newest first, with gaps preserved. Reviewed gates affect vesting without altering signed epochs. */
-export async function readVestingHistory(sql: SQL, epoch: number, lookback: number, review=restartReviews()) {
+export async function readVestingHistory(sql: SQL, epoch: number, lookback: number, review=restartReviews(), reviewedIds?:Set<string>) {
   const start = epoch - lookback;
   const signed = new Map<number, Record<string, {uptime: number; gated: boolean}>>();
   for (const r of await sql`SELECT epoch,payload FROM subnet_epochs WHERE epoch>=${start} AND epoch<${epoch}`)
@@ -72,7 +73,8 @@ export async function readVestingHistory(sql: SQL, epoch: number, lookback: numb
       if (stat && !stat.gated && stat.uptime>=.75 && stat.uptime<V2.outageUptime) stat.uptime=V2.outageUptime;
     }
   }
-  await applyVerificationReviews(sql,start,epoch,signed);
+  const ids=await applyVerificationReviews(sql,start,epoch,signed);
+  if(reviewedIds) for(const id of ids) reviewedIds.add(id);
   return Array.from({length: lookback}, (_, i) => signed.get(epoch - 1 - i) ?? null);
 }
 
@@ -397,6 +399,7 @@ export class PaidRostersV2 {
   private trials = new QualificationController();
   private context?: {wallets:string[]; persons:ReadonlyMap<string,string>};
   private currentAsOf = 0;
+  private temporary?: {preparedAt:string; checkedAt:number; seats:VacancySeat[]};
   private refreshingTrials = false;
   private needsSnapshot = false;
   current?: V2Roster; preview?: V2Roster; upcoming?: V2Roster;
@@ -544,9 +547,27 @@ export class PaidRostersV2 {
       // Publish routing evidence before computing optional economic projections.
       // Vesting progress for the preview: outage-free streak over the signed epochs, newest first.
       const vest = epochsFor(V2.vestMs, this.epochMs);
-      const history = await readVestingHistory(this.sql, epoch, vest + 1);
+      const reviewed=new Set<string>();
+      const history = await readVestingHistory(this.sql, epoch, vest + this.term, undefined, reviewed);
       const first = history.findIndex(h => h !== null);
       this.streaks = new Map(candidates.map(c => [c.hotkey, first < 0 ? 0 : cleanStreak(c.hotkey, history[first]!, history.slice(first + 1, first + vest))]));
+      // This is a conditional live view only. Never feed temporary seats into
+      // publication, incumbency, challenges or the base payout calculation.
+      this.temporary=undefined;
+      if(this.current && reviewed.size && first>=0 && first<=1 && epoch*this.epochMs>=POLICY_START) {
+        try {
+          const locked=await lockedSeats(this.sql,this.current,epoch,this.epochMs,this.from,(m,_reg,at)=>{
+            const required=vest+epoch-Math.floor(at/this.epochMs);
+            return required<=history.length && history.slice(first,required).every(r=>
+              r?.[m.hotkey] && !r[m.hotkey].gated && r[m.hotkey].uptime>=V2.outageUptime) &&
+              live.some(x=>x.hotkey===m.hotkey && x.version===STABLE.version) && this.readyForSeat(m);
+          },now,'live');
+          if(locked) {
+            const seats=await reviewedVacancies(this.sql,this.current,locked,reviewed,this.epochMs);
+            if(seats.length) this.temporary={preparedAt:this.current.preparedAt,checkedAt:now,seats};
+          }
+        } catch { console.warn('live_vacancies_unavailable'); }
+      }
       if (await exists(this.sql, 'subnet_funding_events')) {
         const cash = await this.sql`SELECT s.hotkey,sum(f.delta)::float8 cash FROM subnet_funding_events f JOIN subnet_served s ON s.job_id=f.job_id
           WHERE f.occurred_at>=${new Date(now - WEEK_MS)} GROUP BY s.hotkey`;
@@ -558,7 +579,16 @@ export class PaidRostersV2 {
   }
 
   /** Routing uses the epoch's assignment from activation on. */
-  active() { return Math.floor(this.now() / this.epochMs) >= this.from ? this.current : undefined; }
+  active():V2Roster|undefined {
+    const now=this.now(), epoch=Math.floor(now/this.epochMs);
+    if(epoch<this.from) return;
+    const base=this.current, extra=this.temporary;
+    if(!base || base.epoch!==epoch || !extra || base.preparedAt!==extra.preparedAt ||
+      now<extra.checkedAt || now-extra.checkedAt>600_000) return base;
+    const seats=extra.seats.filter(m=>epoch<m.until_epoch && this.readyForSeat(m));
+    if(!seats.length) return base;
+    return {...base,members:[...base.members,...seats],filledUnits:base.filledUnits+seats.reduce((n,m)=>n+m.units,0)};
+  }
 
   async refreshQualification() {
     const now=this.now(), plan=this.active(), context=this.context;

@@ -11,7 +11,7 @@ Before activation, the [v1 policy](#before-activation-v1) stays in force.
 Starting with earning epoch 416214 (December 23, 2026 at 16:48 UTC), previously published rosters remain fixed.
 The gateway subtracts the cost of empty **published units** from residual capacity after vested pay,
 version deductions and old releases. It burns at most the remaining capacity budget. Missed tests,
-reduced uptime and unvested assignments do not create vacant units. The 50% rule applies to what remains.
+reduced uptime and unvested assignments do not create vacant units. The 50% rule applies to what remains. See [temporary vacancy payments](#temporary-vacancy-payments) for the exception after settlement.
 
 For future plans, when seven-day peak concurrency is below 30% of a model and tier’s capacity,
 primaries retained during notice can cover the peak without adding unnecessary new reserves.
@@ -744,3 +744,35 @@ and total microdollars included in capacity. No private identifiers are added.
 This reduces pruning risk. Chain registration rules, validator timing and
 weight rounding still apply. No immunity, retroactive payment or seat change
 is implied.
+
+### Temporary vacancy payments
+
+If a reviewed verification failure fell within the 24 hours before roster
+preparation, a returning miner may temporarily fill unused units in the same
+model and tier. The gateway checks the original failed check IDs against
+approved vesting reviews. A later pass, a preview or a restored streak alone
+cannot qualify. A single missed verifier control is insufficient.
+
+The miner must have held a seat in the previous term and have a published
+seat in the next term before the earning epoch starts. The hotkey, owner,
+verified identity and GPUs must match across those seats. The incoming seat
+checks and seven-day limit also apply. No active assignment can share those
+identifiers. Every liveness sample must show the current release and owner.
+
+The live roster marks conditional seats with `temporary` and an exclusive
+`until_epoch`. They expire at activation and confer no incumbency. Units
+cannot exceed either assignment, proven capacity, the current per-member
+cap or the unfilled group target. Published plans and signed epochs stay fixed.
+
+The gateway calculates all ordinary rewards, releases and floor amounts first.
+At settlement, a qualifying seat can receive the following amount, rounded down.
+
+```
+temporary payment = residual vacancy burn × temporary units / all published vacant units
+```
+
+The miner keeps the larger of this payment and its incoming seat top-up.
+If releases leave no vacancy burn, no temporary payment is made. Temporary
+units earn no rollover or deferred credit. The signed `rewards.vacancy_fill`
+entry records the target term, public hotkeys, models, tiers, units and paid
+microdollars. The remaining vacancy burn excludes those payments.

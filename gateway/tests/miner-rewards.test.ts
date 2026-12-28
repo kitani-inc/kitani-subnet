@@ -978,3 +978,63 @@ test('live settlement pays a locked, fully vested entrant only with matching evi
     throw Error('rollback seat test');
   }).catch(e=>{if(e.message!=='rollback seat test') throw e;});
 });
+
+test('a reviewed gate can fill only a matching published vacancy between two proven seats',async()=>{
+  const ms=4320000, epoch=Math.floor(Date.now()/ms)-1, start=epoch*ms;
+  const model='z-ai/glm-5.3-flash-uncensored', hotkey='5'+'Z'.repeat(47),owner='5'+'H'.repeat(47);
+  const registered=new Date(start-120*ms), gpus=['gpuA','gpuB','gpuC','gpuD'];
+  const targets=sizeTargets([],undefined,epoch,ms).map(t=>({...t,primary:t.model===model&&t.tier==='open'?3:0,reserve:0}));
+  const c={hotkey,owner,model,gpus,zdr:false,observedSlots:16,provenSlots:16,ceilingUnits:8,
+    requests:200,success:1,p95Seconds:20,uptime7d:.99,sshPassRate:1,gpuWorkRate:.8,ttftP95Ms:1000,ttftMedianMs:600,latencyBasis:'us' as const};
+  const holder={...c,hotkey:'other',owner:'other-owner',gpus:['other-gpu']};
+  const prior=planRosterV2(epoch-1,targets,[c],{now:start-41*ms});
+  const current=planRosterV2(epoch,targets,[holder],{now:start-21*ms});
+  const next=planRosterV2(epoch+20,targets,[c],{now:start-ms});
+  const stats={[hotkey]:{uptime:1,gated:false}};
+  const checks=[{hotkey,kind:'liveness',ok:true,detail:'miner_version=0.2.8;readiness_v1='+owner+',100'}];
+  await sql.begin(async tx=>{
+    await tx`DELETE FROM subnet_epochs`;
+    await tx`INSERT INTO subnet_epochs(epoch,payload,signature)
+      SELECT n,${JSON.stringify({stats})},'sig' FROM generate_series(${epoch-80}::int,${epoch-1}::int) n`;
+    await tx`UPDATE subnet_epochs SET payload=${JSON.stringify({stats:{[hotkey]:{uptime:1,gated:true}}})} WHERE epoch=${epoch-22}`;
+    for(const plan of [prior,current,next])
+      await tx`INSERT INTO subnet_paid_rosters VALUES(${plan.epoch},${new Date(plan.preparedAt)},${JSON.stringify(plan)}::text::jsonb)`;
+    await tx`INSERT INTO subnet_reward_quotes VALUES(${epoch},100000000,${new Date(start-1000)},100,20)`;
+    await tx`INSERT INTO subnet_hardware_hosts(hotkey,host,port,login,inference_port,signed_at,signature,registered_at)
+      VALUES (${hotkey},'test',22,'test',8000,now(),'test',${registered})`;
+    await tx`INSERT INTO subnet_load_tests(hotkey,model,tested_at,conclusive,proven,units,ceiling_units,advertised,hardware,output_check,levels,group_hotkeys)
+      VALUES(${hotkey},${model},${new Date(start-5000)},true,16,8,8,16,${hardwareKey(registered,gpus)},'pass','[]','[]')`;
+    const [bad]=await tx`INSERT INTO subnet_checks(hotkey,epoch,kind,model,ok,detail,created_at)
+      VALUES(${hotkey},${epoch-22},'verifier',${model},false,'disagreed_with_majority',${new Date(start-22*ms)}) RETURNING id`;
+    const settle=(ok=true)=>tx.savepoint(db=>rewardSettlement(db,epoch,ms,'burn',stats,true,countVersionSamples(checks),
+      {from:epoch,checks,seatCheck:()=>ok},[],undefined,undefined,undefined,undefined,epoch));
+    const fill=async(ok=true)=>(await settle(ok)).summary as {vacancy_fill?:unknown;seat_protection?:unknown};
+    expect((await fill()).vacancy_fill).toBeUndefined();
+    await tx`INSERT INTO subnet_verifier_reviews(check_id,reason,restore_vesting) VALUES(${bad.id},'fixture',true)`;
+    expect((await fill(false)).vacancy_fill).toBeUndefined();
+    const result=await settle();
+    const valid=checks[0].detail;
+    checks[0].detail=valid.replace('0.2.8','0.2.7');
+    expect((await fill()).vacancy_fill).toBeUndefined();
+    checks[0].detail=valid;
+    // Only four of the eight prior/next units are actually free.
+    expect(result.summary).toMatchObject({paid_units:12,load_tested_units:4,
+      vacancy_fill:{term:epoch+20,units:4,hotkeys:[hotkey],micro_usd:25000000}});
+    expect(result.summary).not.toHaveProperty('seat_protection');
+    expect(result.weights).toContainEqual({hotkey,weight:.25});
+    expect((await tx`SELECT plan FROM subnet_paid_rosters WHERE epoch=${epoch}`)[0].plan).toEqual(current);
+    for(const diff of [{tier:'zdr'},{gpus:['replacement']},{model:'qwen/qwen4-35b-a3b'},{owner:'changed'},{person:'other'}]) {
+      const plan={...prior,members:[{...prior.members[0],...diff}]};
+      await tx`UPDATE subnet_paid_rosters SET plan=${JSON.stringify(plan)}::text::jsonb WHERE epoch=${epoch-1}`;
+      expect((await fill()).vacancy_fill).toBeUndefined();
+    }
+    await tx`UPDATE subnet_paid_rosters SET plan=${JSON.stringify(prior)}::text::jsonb WHERE epoch=${epoch-1}`;
+    await tx`UPDATE subnet_checks SET created_at=${new Date(start-20*ms)} WHERE id=${bad.id}`;
+    expect((await fill()).vacancy_fill).toBeUndefined();
+    await tx`UPDATE subnet_checks SET created_at=${new Date(start-22*ms)} WHERE id=${bad.id}`;
+    await tx`INSERT INTO subnet_checks(hotkey,epoch,kind,model,ok,detail,created_at)
+      VALUES(${hotkey},${epoch-23},'spot',${model},false,'mismatch',${new Date(start-23*ms)})`;
+    expect((await fill()).vacancy_fill).toBeUndefined();
+    throw Error('rollback vacancy test');
+  }).catch(e=>{if(e.message!=='rollback vacancy test') throw e;});
+});

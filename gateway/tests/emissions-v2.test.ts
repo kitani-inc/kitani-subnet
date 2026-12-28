@@ -628,9 +628,45 @@ test('signed seat protection works only after lock, ends at activation and survi
     await tx`INSERT INTO subnet_epochs(epoch,payload,signature) VALUES (${epoch-25},
       ${JSON.stringify({rewards:{seat_protection:{term:old.epoch,hotkeys:[h]}}})},'test')`;
     expect((await check())?.keys).toEqual([]);
+    await tx`UPDATE subnet_epochs SET payload=${JSON.stringify({rewards:{vacancy_fill:{term:old.epoch,hotkeys:[h]}}})}
+      WHERE epoch=${epoch-25}`;
+    expect((await check())?.keys).toEqual([]);
     await tx`UPDATE subnet_epochs SET epoch=${epoch-140} WHERE epoch=${epoch-25}`;
     expect((await check())?.keys).toEqual([h]);
     await tx`UPDATE subnet_hardware_hosts SET registered_at=${new Date(start+1)} WHERE hotkey=${h}`;
     expect((await check())?.keys).toEqual([]);
   });
+});
+
+test('temporary capacity only spends residual vacancy burn, even under releases and refund recovery',()=>{
+  const model=GLM,t=only(model,'open',3,3);
+  const [m]=planRosterV2(epoch,t,[cand({model,hotkey:'returning',observedSlots:16,provenSlots:16,ceilingUnits:8})]).members;
+  expect(m.units).toBe(8);
+  const params={epoch,pool:100_000_000n,owner:'burn',scale:32e6,vacancyScale:16e6,scores:new Map([['regular',16e6]]),
+    inputs:[{hotkey:m.hotkey,cash:500n,debit:0n}],protection:[m.hotkey,'other'],streak:()=>60,vestEpochs:60};
+  for(const release of [0n,30_000_000n,50_000_000n]) {
+    const a={...params,pending:new Map([['vesting',release]])};
+    const base=allocateV2(a);
+    const r=allocateV2({...a,vacancies:[m,m]});
+    for(const h of ['regular','other','vesting']) {
+      expect(r.weights.find(x=>x.hotkey===h)).toEqual(base.weights.find(x=>x.hotkey===h));
+      expect(r.accounts.find(x=>x.hotkey===h)).toEqual(base.accounts.find(x=>x.hotkey===h));
+    }
+    expect(r.released).toBe(base.released);
+    expect(r.usage).toBe(base.usage);
+    expect(r.leftover).toBe(base.leftover);
+    expect(r.filledAmount).toBe(base.vacancyBurn/2n);
+    expect(r.vacancyBurn+r.filledAmount).toBe(base.vacancyBurn);
+    expect(r.burned).toBe(base.burned-r.filledAmount+base.protectedAmount-r.protectedAmount);
+    expect(r.protectedKeys.includes(m.hotkey)).toBe(!r.filledAmount);
+    expect(r.vacancyAwards).toHaveLength(r.filledAmount?1:0);
+    expect(r.weights.filter(x=>x.hotkey===m.hotkey)).toHaveLength(1);
+    expect(r.weights.reduce((s,w)=>s+w.weight,0)).toBeCloseTo(1,12);
+  }
+  for(const hotkey of ['regular','burn','debtor','unvested']) {
+    const r=allocateV2({...params,vacancies:[{...m,hotkey}],streak:h=>h==='unvested'?59:60,
+      inputs:[{hotkey:'debtor',cash:500n,debit:1n}]});
+    expect(r.filledAmount).toBe(0n);
+  }
+  expect(allocateV2({...params,vacancies:[m],vacancyScale:0}).filledAmount).toBe(0n);
 });

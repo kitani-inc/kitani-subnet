@@ -520,6 +520,7 @@ export function splitRollover(amount: bigint, scores: ReadonlyMap<string, number
  */
 export function allocateV2(a: {
   protection?: string[];
+  vacancies?: readonly V2Member[];
   epoch: number;
   vacancyScale?: number; pool: bigint; owner: string; scale: number; scores: ReadonlyMap<string, number>; inputs: readonly V2Input[];
   samples?: ReadonlyMap<string, VersionCounts>; identity?: ReadonlyMap<string, {eligible: number; total: number}>;
@@ -642,25 +643,49 @@ export function allocateV2(a: {
   const eligible=(a.protection??[]).filter(h=>h!==owner && !a.scores.has(h) &&
     !accounts.get(h)?.recovered && !accounts.get(h)?.debt && a.streak(h)>=a.vestEpochs);
   const awardsByKey=protectionAwards(pool,policyBurn,eligible,paidByKey);
-  let protectedAmount=0n;
-  for(const [h,amount] of awardsByKey) {
+  // Freeze all normal awards first. Even a large vesting release can only
+  // reduce the residual vacancy burn, never another miner's payment.
+  const vacancyAwards:{hotkey:string; model:string; tier:Tier; units:number; micro_usd:number}[]=[];
+  let filledAmount=0n, filledScale=0;
+  const addPayment=(h:string,amount:bigint)=>{
     const x=acct(h);
     x.base+=amount;
     const existing=weights.find(w=>w.hotkey===h);
     const weight=Number((paidByKey.get(h)??0n)+amount)/Number(pool);
     if(existing) existing.weight=weight;
     else weights.push({hotkey:h,weight});
+  };
+  for(const {hotkey:h,units,model,tier} of a.vacancies??[]) {
+    const score=units*1e6;
+    if(!Number.isSafeInteger(score) || score<=0 || filledScale+score>empty || h===owner ||
+      a.scores.has(h) || accounts.get(h)?.recovered || accounts.get(h)?.debt ||
+      vacancyAwards.some(x=>x.hotkey===h) || !(a.streak(h)>=a.vestEpochs)) continue;
+    const amount=vacancyBurn*BigInt(score)/BigInt(empty);
+    // Never stack an incoming seat floor with the temporary capacity award.
+    if(amount<=(awardsByKey.get(h)??0n)) continue;
+    awardsByKey.delete(h);
+    addPayment(h,amount);
+    acct(h).credit+=amount;
+    acct(h).vested+=amount;
+    filledAmount+=amount;
+    filledScale+=score;
+    vacancyAwards.push({hotkey:h,model,tier,units,micro_usd:Number(amount)});
+  }
+  let protectedAmount=0n;
+  for(const [h,amount] of awardsByKey) {
+    addPayment(h,amount);
     protectedAmount+=amount;
   }
-  burned-=protectedAmount;
-  if (burned < 0n || protectedAmount>policyBurn) throw Error('v2_overallocated');
+  burned-=protectedAmount+filledAmount;
+  if (burned < 0n || protectedAmount>policyBurn || filledAmount>vacancyBurn) throw Error('v2_overallocated');
   if (burned) weights.push({hotkey: owner, weight: Number(burned) / Number(pool)});
   weights.sort((p, q) => p.hotkey.localeCompare(q.hotkey));
   const list = [...accounts.values()].sort((p, q) => p.hotkey.localeCompare(q.hotkey));
   const sum = (f: (x: V2Account) => bigint) => list.reduce((n, x) => n + f(x), 0n);
   const distributed = sum(x => x.leftover);
   return {weights, accounts: list, burned, withheld, identityCut, leftover: distributed, leftoverRecipients: awards.size,
-    policyBurn:policyBurn-protectedAmount, protectedAmount, protectedKeys:[...awardsByKey.keys()], vacancyBurn, unallocatedRollover: distributable - [...awards.values()].reduce((n,v)=>n+v,0n),
+    policyBurn:policyBurn-protectedAmount, protectedAmount, protectedKeys:[...awardsByKey.keys()],
+    vacancyAwards, filledAmount, vacancyBurn:vacancyBurn-filledAmount, unallocatedRollover: distributable - [...awards.values()].reduce((n,v)=>n+v,0n),
     credit: sum(x => x.credit), vested: sum(x => x.vested), released: sum(x => x.released), pending: sum(x => x.pending),
     forfeited: sum(x => x.forfeited), usage: sum(x => x.usage), recovered: sum(x => x.recovered)};
 }

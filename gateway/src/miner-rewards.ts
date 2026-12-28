@@ -1,5 +1,5 @@
-import { lockedSeats, type SeatCheck } from './seat-protection';
-import { POLICY_START } from './rollout';
+import { lockedSeats, reviewedVacancies, type SeatCheck, type VacancySeat } from './seat-protection';
+import { POLICY_START, STABLE } from './rollout';
 import { DS1214 } from './deepseek1214';
 import { DS_LAUNCH } from './deepseek-launch';
 import { planRoster, readRoster, rosterCapacity, rosterReadiness } from './paid-roster';
@@ -523,7 +523,8 @@ async function settleV2(sql: SQL, epoch: number, epochMs: number, owner: string,
     if (BigInt(r.launch_pending_micro_usd)>0n) launchPending.set(r.hotkey,BigInt(r.launch_pending_micro_usd));
   }
   const lookback=transition.seatCheck ? vestEpochs+epochsFor(86_400_000,epochMs) : vestEpochs-1;
-  const signedHistory=await readVestingHistory(sql,epoch,lookback);
+  const reviewed=new Set<string>();
+  const signedHistory=await readVestingHistory(sql,epoch,lookback,undefined,reviewed);
   const history=signedHistory.slice(0,vestEpochs-1);
   const streaks = new Map<string, number>();
   const streak = (h: string) => { let n = streaks.get(h); if (n === undefined) streaks.set(h, n = cleanStreak(h, stats, history)); return n; };
@@ -542,14 +543,32 @@ async function settleV2(sql: SQL, epoch: number, epochMs: number, owner: string,
           streak(h)>=vestEpochs && !!v?.current && !v.unknown && !v.outdated &&
           !!test && test.units>=m.units && test.hardware===hardwareKey(registered,m.gpus) &&
           (m.tier!=='zdr' || (!!id?.total && id.eligible===id.total)) && transition.seatCheck!(m);
-      });
+      },Date.now(),'settle');
     } catch {
       await sql`ROLLBACK TO SAVEPOINT incoming_seats`;
       console.warn('seat_protection_unavailable');
     }
     await sql`RELEASE SAVEPOINT incoming_seats`;
   }
-  const result = allocateV2({ protection:protection?.keys, epoch, vacancyScale:start.getTime()>=POLICY_START ? (plan.totalUnits-plan.filledUnits)*1e6 : 0, pool: BigInt(quote.pool_micro_usd), owner, scale, scores, inputs, samples, identity, pending, streak, vestEpochs, launch});
+  let vacancies:VacancySeat[]=[];
+  if(protection && transition && reviewed.size && start.getTime()>=POLICY_START) {
+    await sql`SAVEPOINT reviewed_vacancies`;
+    try {
+      const seats=await reviewedVacancies(sql,plan,protection,reviewed,epochMs);
+      // Require the current release and the same bound owner on every probe,
+      // even during a grace period for older releases on ordinary seats.
+      vacancies=seats.filter(m=>{
+        const probes=transition.checks.filter(c=>c.hotkey===m.hotkey && c.kind==='liveness');
+        const prefix='miner_version='+STABLE.version+';readiness_v1='+m.owner+',';
+        return probes.length>0 && probes.every(c=>c.ok && c.detail?.startsWith(prefix));
+      });
+    } catch {
+      await sql`ROLLBACK TO SAVEPOINT reviewed_vacancies`;
+      console.warn('reviewed_vacancies_unavailable');
+    }
+    await sql`RELEASE SAVEPOINT reviewed_vacancies`;
+  }
+  const result = allocateV2({ vacancies, protection:protection?.protect ? protection.keys : undefined, epoch, vacancyScale:start.getTime()>=POLICY_START ? (plan.totalUnits-plan.filledUnits)*1e6 : 0, pool: BigInt(quote.pool_micro_usd), owner, scale, scores, inputs, samples, identity, pending, streak, vestEpochs, launch});
   if (apply) {
     const rows = result.accounts.filter(a => a.gross || a.usage || a.debt || raw.get(a.hotkey)).map(a => ({
       epoch, hotkey: a.hotkey, gross_cash: (raw.get(a.hotkey) ?? 0n).toString(),
@@ -561,6 +580,7 @@ async function settleV2(sql: SQL, epoch: number, epochMs: number, owner: string,
   }
   const n = (x: bigint) => Number(x);
   const capacity = result.accounts.reduce((t, a) => t + a.base, 0n);
+  const extra=result.vacancyAwards.reduce((n,m)=>n+m.units,0);
   return {
     weights: result.weights,
     summary: {
@@ -576,9 +596,11 @@ async function settleV2(sql: SQL, epoch: number, epochMs: number, owner: string,
       paid_roster_status: 'active',
       paid_roster_policy: V2_POLICY,
       paid_roster_epoch: plan.epoch,
-      paid_positions: plan.members.length,
-      paid_units: plan.filledUnits,
-      load_tested_units: credited,
+      paid_positions: plan.members.length+result.vacancyAwards.length,
+      paid_units: plan.filledUnits+extra,
+      load_tested_units: credited+extra,
+      ...(result.filledAmount ? {vacancy_fill:{term:protection!.term,hotkeys:result.vacancyAwards.map(m=>m.hotkey),
+        units:extra,micro_usd:n(result.filledAmount),awards:result.vacancyAwards}} : {}),
       target_units: plan.totalUnits,
       capacity_credit_micro_usd: n(result.credit),
       capacity_vested_micro_usd: n(result.vested),
