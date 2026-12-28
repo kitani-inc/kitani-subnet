@@ -91,6 +91,7 @@ interface Stream {
 export const MAX_FRAME = 256 * 1024;
 /** Per stream: unread bytes (a slow customer), total bytes, and an absolute deadline. */
 const MAX_QUEUED = 4 * 1024 * 1024, MAX_STREAM_BYTES = 32 * 1024 * 1024, STREAM_DEADLINE_MS = 30 * 60_000;
+import {grids,challenges,prepareImages,hasImages} from './vision';
 interface Session {
   socket: Socket; nonce: string; state: 'challenged' | 'attesting' | 'verifying' | 'launch' | 'pilot' | 'serving' | 'closed';
   ip: string; tier: Tier; owner?: string;
@@ -101,7 +102,7 @@ interface Session {
   observers?: Set<{meter: PassivePair; active: () => number; stop: (reason:string)=>void; signal: AbortSignal}>;
   nextStreamHold?: number;
   hello?: Hello; attestedAt?: number; verdict?: Verdict; servingSince?: number;
-  models: Map<string, { max: number; active: number; verified: boolean; freeWork?: Set<() => void>; holding?: boolean; starts?: number; customerStarts?: number }>;
+  models: Map<string, { visionUntil?:number; nextVision?:number; max: number; active: number; verified: boolean; freeWork?: Set<() => void>; holding?: boolean; starts?: number; customerStarts?: number }>;
 }
 
 /**
@@ -464,6 +465,40 @@ export class Hub {
       if (s.state === 'serving' && s.tier === 'private' && this.now() - (s.attestedAt ?? 0) > this.o.attestationTtlMs) this.deny(s.socket, 'attestation_expired');
   }
 
+  visionReady(hotkey:string,model:string) {
+    const s=this.byHotkey.get(hotkey), slot=s?.models.get(model);
+    return s?.state==='serving'&&!s.draining&&!!slot?.verified&&(slot.visionUntil??0)>Date.now();
+  }
+  private visionActive=0;
+  async probeVision(){
+    for(const [key,s] of this.byHotkey){
+      if(this.visionActive>=2)return;
+      if(s.state!=='serving'||s.draining||s.essayAudit||!this.spotIdle(s)||isBlockedMiner(key,s.owner))continue;
+      for(const [model,slot] of s.models){
+        if(!slot.verified||!grids.has(model)||(slot.nextVision??0)>Date.now())continue;
+        this.visionActive++;
+        slot.nextVision=Date.now()+15*60_000;
+        try{
+          const signal=AbortSignal.timeout(25000);
+          for(const challenge of challenges()){
+            if(!this.spotIdle(s)||s.essayAudit||s.draining||this.byHotkey.get(key)!==s)throw Error();
+            const input={model,messages:challenge.messages,temperature:0,reasoning_effort:'none'};
+            const patches=await prepareImages(input);
+            if(!this.spotIdle(s)||s.essayAudit||s.draining||this.byHotkey.get(key)!==s)throw Error();
+            const chunks=await this.collectFrom(s,minerRequest(input,32),Infinity,signal);
+            const answer=chunks.map((c:any)=>c?.choices?.[0]?.delta?.content??'').join('').trim().toLowerCase().replace(/[.!]$/,'');
+            const usage=(chunks.find((c:any)=>c?.usage?.prompt_tokens) as any)?.usage;
+            if(answer!==challenge.answer||!Number.isSafeInteger(usage?.prompt_tokens)||usage.prompt_tokens<patches+15||
+              !chunks.some(c=>chunkPositions(c).length>0))throw Error();
+          }
+          slot.visionUntil=Date.now()+65*60_000;
+          slot.nextVision=Date.now()+60*60_000;
+        }catch{slot.visionUntil=0;}
+        finally{this.visionActive--;}
+        return;
+      }
+    }
+  }
   hotkeys() { return [...this.byHotkey.values()].filter(s => s.state === 'serving').map(s => s.hello!.hotkey); }
   models(tiers: ReadonlySet<Tier> = ALL, allowed?: ReadonlySet<string>) {
     const out = new Set<string>();
@@ -915,7 +950,7 @@ export class Hub {
   /** A spot replay must start idle and yields to other work, including paid traffic on the last route. */
   async collectIdlePeer(hotkey: string, origin: string, tier: Tier, body: Frame, positions: number): Promise<unknown[]> {
     const peer = this.byHotkey.get(hotkey);
-    if (!peer || !this.peers(body.model, origin, tier, true).includes(hotkey) || isBlockedMiner(hotkey, peer.owner)) return [];
+    if ((hasImages(body)&&!this.visionReady(hotkey,body.model)) || !peer || !this.peers(body.model, origin, tier, true).includes(hotkey) || isBlockedMiner(hotkey, peer.owner)) return [];
     const replay = new AbortController();
     peer.spotReplay = replay;
     const deadline = setTimeout(() => replay.abort(), this.o.requestTimeoutMs ?? 120_000);
@@ -969,6 +1004,7 @@ export class Hub {
   /** Customer traffic: stream chunks from a specific miner. Throws if it fails before the first chunk. */
   serve(hotkey: string, body: Frame, signal?: AbortSignal, timing?: DispatchTiming, priority?: DispatchPriority, allowLaunch=false) {
     const s = this.byHotkey.get(hotkey);
+    if(hasImages(body)&&!this.visionReady(hotkey,body.model))throw new Error('miner_unavailable');
     if (s && (body.model===DS1214 ? s.state==='pilot' && this.dsReady(s.hello!) && !s.models.get(DS1214)?.holding : s.state==='launch') && priority==='paid' && allowLaunch && this.o.launchOpen?.(body.model) &&
         !isBlockedMiner(hotkey,s.owner) && s.models.has(body.model) && s.models.get(body.model)!.active<2)
       return this.run(s,body,signal,timing,false,priority);

@@ -3,6 +3,7 @@ import { checkDriftControls, matchingGreedy, qwen38, tailOnly } from './qwen38-d
 import { borderlineFirst, corroboratesFirst } from './sampled-first';
 import { createHash } from 'node:crypto';
 import type { VerifierReliability } from './verifier-reliability';
+import {hasImages} from './vision';
 import type { SpotResult, SpotTrace } from './spot-audit';
 import type { Hub } from './hub';
 import type { Tier } from './identity';
@@ -75,11 +76,12 @@ export class SpotChecker {
   }
 
 
-  private async candidates(model: string, miner: string, tier: Tier, exclude?: Set<string>, excludedIps?: Set<string | null>) {
+  private async candidates(model: string, miner: string, tier: Tier, exclude?: Set<string>, excludedIps?: Set<string | null>, vision=false) {
     // Draw owners first so extra keys cannot multiply verifier assignments
     // or supply both votes against another miner.
     const groups = new Map<string, string[]>();
     for (const peer of this.o.hub.peers(model, miner, tier, true)) {
+      if(vision&&!this.o.hub.visionReady(peer,model))continue;
       const owner = this.o.hub.ownerOf(peer);
       if (exclude?.has(owner) || excludedIps?.has(this.o.hub.auditPeer(peer))) continue;
       const keys = groups.get(owner);
@@ -259,7 +261,7 @@ export class SpotChecker {
 
   private async decide(trace:SpotTrace, request:Record<string,unknown>, tier:Tier, observed:Position[]):Promise<Outcome> {
     const {model,miner,sampled}=trace;
-    const verifiers = await this.candidates(model, miner, tier);
+    const verifiers = await this.candidates(model, miner, tier,undefined,undefined,hasImages(request));
     const tokens = Math.min(SPOT_TOKENS, observed.length);
     const fp = this.o.fingerprints.get(model);
     // Known-answer task: grade a verifier against the fingerprint instead of checking the miner.

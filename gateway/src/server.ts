@@ -563,6 +563,7 @@ const deps = { audit400:(row:Rejection,outcome:RejectionOutcome)=>rejectionAudit
 await startMinerBanRefresh(sql, () => hub.enforceBans());
 const server = serve(deps, config.port);
 // Start periodic work after the gateway can accept miners and all callbacks can read deps.
+setInterval(()=>{if(!deps.draining)void hub.probeVision().catch(()=>console.warn('vision_probe_unavailable'));},5000).unref();
 if (hardwareTick) setInterval(hardwareTick, 15_000).unref();
 if (rostersV2) {
   const reconnectUntil = Date.now() + 90_000;

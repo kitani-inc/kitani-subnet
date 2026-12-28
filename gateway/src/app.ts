@@ -1,3 +1,4 @@
+import {grids,prepareImages,hasImages} from './vision';
 import { rejectionDetail, type Rejection, type Outcome } from './rejection-audit';
 import type { RecoveryTicket } from './qualification-controller';
 import { dispatchReason, RetryEvidence } from './route-health';
@@ -184,7 +185,11 @@ export async function chat(deps: AppDeps, request: Request, zdr=false, free=fals
     throw new ApiError(403, 'This model requires paid traffic.');
   const priority = free ? {free:deps.freeEligible ?? (() => undefined)} : 'paid';
   const tiers = tiersFor(request, zdr?'open':deps.defaultTier);
-  const allowLaunch = !free && tiers.has('open') && deps.hub.launchEnabled(body.model) &&
+  for(const m of body.messages)if(Array.isArray(m.content)&&m.content.some(p=>!p||!['text','image_url'].includes(p.type)))
+    throw new ApiError(422,'Unsupported subnet content part.');
+  if(free&&hasImages(body))throw new ApiError(422,'Images require paid inference.');
+  const patches=await prepareImages(body);
+  const allowLaunch = !patches && !free && tiers.has('open') && deps.hub.launchEnabled(body.model) &&
     !!deps.tokenizers?.has(body.model);
   // Prefer the miner with the lowest measured time to first token.
   const fastest = request.headers.get('x-kitani-routing')?.trim().toLowerCase() === 'ttft';
@@ -220,6 +225,10 @@ export async function chat(deps: AppDeps, request: Request, zdr=false, free=fals
       catch {throw unavailable('ZDR approvals are unavailable.');}
       if (!allowed?.size) throw unavailable('No approved ZDR subnet miner is free.');
     }
+    if(patches){
+      allowed=new Set(deps.hub.hotkeys().filter(h=>(!allowed||allowed.has(h))&&deps.hub.visionReady(h,body.model)));
+      if(!allowed.size)throw unavailable('No verified image capacity available.');
+    }
     const linked = deps.hub.linkedHotkeys(avoid);
     if (linked.size && !exclude) deps.metrics?.inc('kitani_subnet_self_linked_skips_total');
     const skip = linked.size ? new Set([...linked, ...(exclude ?? [])]) : exclude;
@@ -244,6 +253,11 @@ export async function chat(deps: AppDeps, request: Request, zdr=false, free=fals
   // code and CJK), refined at the end by the miner's exact count within this band.
   const tk = deps.tokenizers?.get(body.model);
   const band = tk ? promptBand(body, tk) : undefined;
+  if(patches){
+    if(!band)throw unavailable('Image tokenizer unavailable.');
+    band.floor+=patches;
+    band.ceiling+=patches+64;
+  }
   const inputTokens = band ? Math.ceil((band.floor + band.ceiling) / 2) : estimatePrompt(body);
   const reservedHeader = Number(request.headers.get('x-kitani-input-reserved'));
   const reservedInput = Number.isSafeInteger(reservedHeader) && reservedHeader > 0 ? reservedHeader : estimatePrompt(body);
@@ -413,12 +427,14 @@ export async function chat(deps: AppDeps, request: Request, zdr=false, free=fals
       deps.metrics?.inc('kitani_subnet_missing_logprobs_total', { tier });
       await deps.epochs.recordCheck(minerHotkey, 'spot', false, body.model, 'missing_logprobs').catch(e => console.error('record check', e));
       deps.hub.penalize(minerHotkey, body.model, 'missing_logprobs');
-    } else if(!free && !zdr && !(body.model.startsWith('qwen/qwen4-35b-a3b') && inputTokens > 2048)) deps.spot?.maybe(body.model, upstream, minerHotkey, tier, positions);
+    } else if(!free && !zdr && !(body.model.startsWith('qwen/qwen4-35b-a3b') && !patches && inputTokens > 2048)) deps.spot?.maybe(body.model, upstream, minerHotkey, tier, positions);
     // ZDR conversations are never retained for or replayed to spot verifiers/reference workers.
     deps.metrics?.inc('kitani_subnet_completion_tokens_total', { tier }, completion);
     // Never bill above the input api2 reserved for this job (its settlement refuses more); api2 sends that
     // number, and older api2 builds reserved the byte estimate.
-    const exact = band ? Math.min(Math.max(minerPrompt ?? inputTokens, band.floor), band.ceiling) : inputTokens;
+    // Images use only the gateway's normalized patch count and local text floor.
+    // Ignore reported template overhead and cap at any lower positive upstream count.
+    const exact = patches && band ? Math.min(band.floor,minerPrompt??band.floor) : band ? Math.min(Math.max(minerPrompt ?? inputTokens, band.floor), band.ceiling) : inputTokens;
     const prompt = Math.max(1, Math.min(exact, reservedInput));
     const cached = zdr ? 0 : Math.min(minerCached, prompt);
     deps.metrics?.inc('kitani_subnet_cached_tokens_total', { tier, model: body.model }, cached);
@@ -553,6 +569,16 @@ export function serve(deps: AppDeps, port: number) {
           if (deps.limits && !deps.limits.handshakes.take(ip)) return new Response('Too many connections', { status: 429 });
           if (server.upgrade(request, { data: { ip } })) return undefined as unknown as Response;
           return new Response('Expected websocket', { status: 426 });
+        }
+        if(url.pathname==='/internal/vision'&&request.method==='GET'){
+          const token=request.headers.get('authorization')?.match(/^Bearer (.+)$/)?.[1];
+          if(!deps.internalKey||!token||!sameKey(token,deps.internalKey))return new Response(null,{status:404});
+          const approved=await deps.zdrPolicy?.approvedHotkeys(h=>deps.hub.sessionOwner(h),true).catch(()=>undefined);
+          const rows=[...grids.keys()].map(model=>{
+            const ready=deps.hub.hotkeys().filter(h=>deps.hub.visionReady(h,model));
+            return {model,count:ready.length,zdr:ready.filter(k=>approved?.has(k)).length};
+          });
+          return Response.json(deps.draining?[]:rows,{headers:{'cache-control':'no-store'}});
         }
         if (url.pathname === '/health') return Response.json({ ok: !deps.draining, miners: deps.hub.hotkeys().length }, { status: deps.draining ? 503 : 200 });
         if (url.pathname === '/support/miner' && request.method === 'GET') {
