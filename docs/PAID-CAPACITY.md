@@ -756,8 +756,10 @@ cannot qualify. A single missed verifier control is insufficient.
 The miner must have held a seat in the previous term and have a published
 seat in the next term before the earning epoch starts. The hotkey, owner,
 verified identity and GPUs must match across those seats. The incoming seat
-checks and seven-day limit also apply. No active assignment can share those
-identifiers. Every liveness sample must show the current release and owner.
+checks and seven-day limit also apply. The operator cannot already hold
+this model in either tier. A regular seat on a different model is allowed
+only on a distinct hotkey and GPUs. Every liveness sample must show the
+current release and owner.
 
 The live roster marks conditional seats with `temporary` and an exclusive
 `until_epoch`. They expire at activation and confer no incumbency. Units

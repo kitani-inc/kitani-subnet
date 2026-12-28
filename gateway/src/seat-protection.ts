@@ -82,7 +82,10 @@ export async function reviewedVacancies(sql:SQL, active:V2Roster, locked:Locked,
     WHERE c.created_at>=${new Date(prep-DAY)} AND c.created_at<=${new Date(prep)}
       AND NOT c.ok AND c.kind NOT IN ('liveness','admission') AND coalesce(c.detail,'') NOT LIKE 'admission:%'
       AND c.hotkey IN (SELECT jsonb_array_elements_text(${JSON.stringify(keys)}::text::jsonb))`;
-  const busy=new Set(active.members.flatMap(identities));
+  // incoming() already excludes active hotkeys and devices across all
+  // models, and pins a single temporary award across the operator's fleet.
+  // A separate rig on a different model is an ordinary paid assignment.
+  const busy=new Set(active.members.flatMap(m=>[m.hotkey,...m.gpus].map(id=>id.toLowerCase())));
   const seats:VacancySeat[]=[];
   let plan=active;
   for(const h of keys) {
@@ -91,6 +94,7 @@ export async function reviewedVacancies(sql:SQL, active:V2Roster, locked:Locked,
     if(!m || !old || old.owner!==m.owner || old.person!==m.person || old.model!==m.model || old.tier!==m.tier ||
       old.gpus.length!==m.gpus.length || !old.gpus.every(g=>m.gpus.includes(g)) ||
       !(Number(stable.get(h))<=prep) || identities(m).some(id=>busy.has(id))) continue;
+    if(active.members.some(a=>a.model===m.model && (a.owner===m.owner || a.person===m.person))) continue;
     const failed=failures.filter(r=>r.hotkey===h);
     if(!failed.length || failed.some(r=>!reviewed.has(r.id) || r.early || (r.model && r.model!==m.model) ||
       (r.kind==='spot' && r.model!==m.model))) continue;

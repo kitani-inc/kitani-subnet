@@ -1023,6 +1023,19 @@ test('a reviewed gate can fill only a matching published vacancy between two pro
     expect(result.summary).not.toHaveProperty('seat_protection');
     expect(result.weights).toContainEqual({hotkey,weight:.25});
     expect((await tx`SELECT plan FROM subnet_paid_rosters WHERE epoch=${epoch}`)[0].plan).toEqual(current);
+    const other='qwen/qwen4-35b-a3b';
+    const fleetTargets=targets.map(t=>t.model===other && t.tier==='open'?{...t,primary:1}:t);
+    const fleet={...holder,hotkey:'second-host',owner,model:other,gpus:['second-gpu'],provenSlots:4,ceilingUnits:1};
+    const replaceCurrent=async(plan:typeof current)=>{
+      await tx`UPDATE subnet_paid_rosters SET plan=${JSON.stringify(plan)}::text::jsonb WHERE epoch=${epoch}`;
+    };
+    await replaceCurrent(planRosterV2(epoch,fleetTargets,[holder,fleet],{now:start-21*ms}));
+    expect((await fill()).vacancy_fill).toMatchObject({units:4,hotkeys:[hotkey]});
+    await replaceCurrent(planRosterV2(epoch,fleetTargets,[holder,{...fleet,gpus:[gpus[0]]}],{now:start-21*ms}));
+    expect((await fill()).vacancy_fill).toBeUndefined();
+    await replaceCurrent(planRosterV2(epoch,targets,[{...holder,owner}],{now:start-21*ms}));
+    expect((await fill()).vacancy_fill).toBeUndefined();
+    await replaceCurrent(current);
     for(const diff of [{tier:'zdr'},{gpus:['replacement']},{model:'qwen/qwen4-35b-a3b'},{owner:'changed'},{person:'other'}]) {
       const plan={...prior,members:[{...prior.members[0],...diff}]};
       await tx`UPDATE subnet_paid_rosters SET plan=${JSON.stringify(plan)}::text::jsonb WHERE epoch=${epoch-1}`;
