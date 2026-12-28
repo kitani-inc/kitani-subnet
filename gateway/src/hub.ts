@@ -79,6 +79,7 @@ interface Stream {
   socket: Socket;
   rejection?: Detail;
   paidSession?: Session;
+  paidSlot?: ReturnType<Session['models']['get']>;
   unpaid?: { session: Session; until: number };
   generated?: (chunk: unknown) => void;
   hotkey: string; chunks: unknown[]; done: boolean; error?: string;
@@ -414,6 +415,16 @@ export class Hub {
     // This flag is set only by the gateway, before any liveness request is sent.
     if ([...s.models.values()].some(slot => slot.holding)) return 'held' as const;
     const model = [...s.models].find(([, m]) => m.verified)?.[0];
+    // Only defer before dispatch. A miner-supplied busy error is still a failed probe.
+    // Match the exact slot object and session marked by a confirmed gateway write.
+    const slot = model ? s.models.get(model) : undefined;
+    if (slot && slot.max > 0 && slot.active === slot.max) {
+      let paid = 0;
+      for (const stream of this.streams.values()) {
+        if (stream.paidSession === s && stream.paidSlot === slot && !stream.done) paid++;
+      }
+      if (paid === slot.active) return 'held' as const;
+    }
     let ok = false;
     let firstMs: number | undefined;
     if (model) {
@@ -1138,7 +1149,7 @@ export class Hub {
         const confirmed = typeof sentBytes === 'number' && Number.isFinite(sentBytes) && sentBytes > 0 &&
           !st.done && !signal?.aborted && s.state === 'serving' && !s.draining && slot.verified && this.byHotkey.get(st.hotkey) === s;
         // Never extend this window on miner chunks. A stalled stream cannot shelter future samples.
-        if (confirmed && paid) st.paidSession = s;
+        if (confirmed && paid) { st.paidSession = s; st.paidSlot = slot; }
         if (confirmed && unpaid) st.unpaid = {session: s, until: this.now() + Math.min(timeout, 15_000)};
         this.o.gpuWorkPilot?.interrupt(s.socket, paid && confirmed, unpaid && confirmed);
       }

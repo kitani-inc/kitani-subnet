@@ -328,8 +328,8 @@ test('a gateway load-test hold defers the real probe, then records exactly one r
   expect(await checks()).toEqual([{ok: true}]);
 });
 
-test('a miner error claiming a hold still fails the probe and cannot earn a retry', async () => {
-  const b = { ...honest, connectorError: 'held' };
+for (const reason of ['held','miner_busy']) test('a miner error claiming '+reason+' still fails the probe and cannot earn a retry', async () => {
+  const b = { ...honest, connectorError: reason };
   const { m } = await join_(b);
   const { tick, checks } = livenessClock(m.hotkey);
   await tick(0);

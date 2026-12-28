@@ -4,13 +4,15 @@ import {u8aToHex} from '@polkadot/util';
 import {GpuWorkPilot, configureGpuWork, summarizeGpuWork, type GpuRoundReport} from '../src/gpu-work-pilot';
 import {GPU_WORK_BATCH, GPU_WORK_MAX_PRODUCTS} from '../src/gpu-work';
 import {ready, verifyHello, helloMessage, type Hello} from '../src/identity';
+import {LivenessSchedule} from '../src/liveness-schedule';
 import {Hub,OPEN} from '../src/hub';
 
 function rig() {
+  const checks: boolean[] = [];
   const reports: GpuRoundReport[] = [];
   const pilot = new GpuWorkPilot('m', r => reports.push(r));
   const hub = new Hub({gpuWorkPilot: pilot, attestor: null, fingerprints: new Map(), attestationTtlMs: 1000,
-    isRegistered: () => true, events: {check() {}}});
+    isRegistered: () => true, events: {check(_,kind,ok) { if (kind === 'liveness') checks.push(ok); }}});
   function session(hotkey: string, opts = true, active = 0, version = '0.2.5') {
     const frames: Record<string, any>[] = [];
     const socket = {send(data: string) {frames.push(JSON.parse(data)); return data.length;}, close() {}};
@@ -24,7 +26,7 @@ function rig() {
     hub['byHotkey'].set(hotkey, s);
     return {socket, frames};
   }
-  return {hub,pilot,reports,session};
+  return {hub,pilot,reports,session,checks};
 }
 
 for (const release of ['0.2.6','0.2.7']) test(release+' miners participate alongside 0.2.5 without accepting unknown versions', () => {
@@ -406,5 +408,59 @@ test('failed or backpressured paid writes cannot excuse a round',async()=>{
       await pending;
     }
     expect(calls).toEqual(result===0?[]:[result>0]);
+  }
+});
+
+test('confirmed paid saturation defers until a real liveness probe fits in the same slot', async () => {
+  const {hub,session,checks}=rig();
+  const {socket,frames}=session('peer');
+  const timing={promptTokens:1,first(){},draining:()=>false};
+  const requests=Array.from({length:4},()=>hub.serve('peer',{model:'m'},undefined,timing,'paid').next());
+  const ids=frames.filter(f=>f.type==='serve').map(f=>f.id);
+  expect(ids).toHaveLength(4);
+  let now=0;
+  const schedule=new LivenessSchedule(300_000,()=>now,()=>0);
+  let pending:ReturnType<Hub['liveness']>|undefined;
+  const tick=()=>schedule.tick(()=>['peer'],async()=>[],key=>pending=hub.liveness(key));
+  await tick();
+  expect(await pending).toBe('held');
+  expect(checks).toEqual([]);
+  expect(frames.filter(f=>f.type==='serve')).toHaveLength(4);
+  const finish=(id:string)=>hub.message(socket,JSON.stringify({type:'done',id}));
+  await finish(ids[0]); await requests[0];
+  now=10_000;
+  await tick();
+  const probe=frames.at(-1)!;
+  expect(ids).not.toContain(probe.id);
+  await hub.message(socket,JSON.stringify({type:'chunk',id:probe.id,data:{choices:[{delta:{content:'ok'}}]}}));
+  await pending;
+  now=15_000;
+  await tick();
+  expect(checks).toEqual([true]);
+  expect(frames.filter(f=>f.type==='serve')).toHaveLength(5);
+  for (const id of ids.slice(1)) await finish(id);
+  await Promise.all(requests);
+});
+
+test('unpaid, queued, untimed and other-model streams cannot qualify a full slot for paid deferral', async () => {
+  for (const mode of ['free','queued','untimed','other']) {
+    const {hub,session,checks}=rig();
+    const {socket,frames}=session('peer');
+    const s=hub['sessions'].get(socket)!;
+    s.models.get('m')!.max=2;
+    const timing={promptTokens:1,first(){},draining:()=>false};
+    const first=hub.serve('peer',{model:'m'},undefined,timing,'paid').next();
+    if (mode==='queued') socket.send=data=>{frames.push(JSON.parse(data));return -1;};
+    const second=hub.serve('peer',{model:'m'},undefined,mode==='untimed'?undefined:timing,
+      mode==='free'||mode==='other'?{free:()=>true}:'paid').next();
+    const all=[first,second];
+    if (mode==='other') {
+      s.models.set('other',{max:1,active:0,verified:true});
+      all.push(hub.serve('peer',{model:'other'},undefined,timing,'paid').next());
+    }
+    expect(await hub.liveness('peer')).toBe('recorded');
+    expect(checks).toEqual([false]);
+    for (const f of frames.filter(f=>f.type==='serve')) await hub.message(socket,JSON.stringify({type:'done',id:f.id}));
+    await Promise.all(all);
   }
 });
