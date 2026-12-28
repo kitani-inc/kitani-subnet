@@ -14,6 +14,11 @@
  * patched driver, kernel or interpreter, or a container boundary can hide processes or forge answers.
  * Passing raises the cost of cheating; it does not prove honesty.
  */
+import { GPU_UUID, failed, pickSamples, type Floors, type Verdict, type Sample } from './hardware-report';
+import { checkReport, WorkerUnavailable } from './hardware-worker';
+import { RateLimiter } from './limits';
+export { MATMUL_N, GPU_CLASSES, classOf, DEFAULT_FLOORS, evaluate, expectedEntry, fillValue, pickSamples, seedsOf,
+  type Floors, type Verdict, type Sample } from './hardware-report';
 import type { SQL } from 'bun';
 import { createHash, randomBytes } from 'node:crypto';
 import { lookup } from 'node:dns/promises';
@@ -26,7 +31,6 @@ import { ready, validHotkey } from './identity';
 
 export type HardwareMode = 'off' | 'shadow' | 'active';
 export const CHECKER_PATH = join(import.meta.dir, '../hwcheck/kitani_hwcheck.py');
-export const MATMUL_N = 4096;
 const REGISTRATION_TTL_MS = 10 * 60_000;
 /** A GPU claim lapses after this long without a check from its hotkey, so hardware can move. */
 export const CLAIM_IDLE_DAYS = 7;
@@ -48,7 +52,6 @@ export const registrationMessage = (r: Omit<Registration, 'signature'>) =>
 
 const HOSTNAME = /^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/i;
 const USER = /^[a-z_][a-z0-9_-]{0,31}$/;
-const GPU_UUID = /^GPU-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 export class RegistrationError extends Error {}
 
@@ -126,167 +129,12 @@ export function remoteCommand(checker: Buffer, args: string[]) {
 }
 
 // ------------------------------------------------------------------------------------------------
-// Judging a report
-
-/** kfill from the checker: the GPU's input values, recomputed here to check sampled outputs. */
-export function fillValue(seed: number, index: number) {
-  let x = (Math.imul(index, 0x9E3779B1) ^ seed) >>> 0;
-  x = (x ^ (x >>> 16)) >>> 0;
-  x = Math.imul(x, 0x7FEB352D) >>> 0;
-  x = (x ^ (x >>> 15)) >>> 0;
-  x = Math.imul(x, 0x846CA68B) >>> 0;
-  x = (x ^ (x >>> 16)) >>> 0;
-  return (x % 5) - 2;
-}
-export const seedsOf = (nonce: string) => [Buffer.from(nonce, 'hex').readUInt32LE(0), Buffer.from(nonce, 'hex').readUInt32LE(4)] as const;
-/** C[row][col] of the checker's multiply: exact, since every term and partial sum is a small integer. */
-export function expectedEntry(nonce: string, row: number, col: number, n = MATMUL_N) {
-  const [a, b] = seedsOf(nonce);
-  let sum = 0;
-  for (let k = 0; k < n; k++) sum += fillValue(a, row * n + k) * fillValue(b, k * n + col);
-  return sum;
-}
-
-interface GpuClass { name: string; match: RegExp; memoryGiB: number[] }
-/** Marketed memory sizes per class. The reported total must be within 8% of one of them. */
-export const GPU_CLASSES: GpuClass[] = [
-  { name: 'b300', match: /\bb300\b/, memoryGiB: [268, 288] },
-  { name: 'b200', match: /\bb200\b/, memoryGiB: [180, 192] },
-  { name: 'h200', match: /\bh200\b/, memoryGiB: [141] },
-  { name: 'h100', match: /\bh100\b/, memoryGiB: [80, 94, 96] },
-  { name: 'gh200', match: /\bgh200\b/, memoryGiB: [96, 144] },
-  { name: 'a100', match: /\ba100\b/, memoryGiB: [40, 80] },
-  { name: 'rtxpro6000', match: /rtx pro 6000/, memoryGiB: [96] },
-  // RTX PRO 5000 Blackwell: 48 GB and 72 GB editions ("NVIDIA RTX PRO 5000 Blackwell", "NVIDIA RTX PRO 5000 72GB Blackwell").
-  { name: 'rtxpro5000', match: /rtx pro 5000/, memoryGiB: [48, 72] },
-  { name: 'rtx6000ada', match: /rtx 6000 ada/, memoryGiB: [48] },
-  { name: 'l40s', match: /\bl40s?\b/, memoryGiB: [48] },
-  { name: 'a6000', match: /\ba6000\b/, memoryGiB: [48] },
-  { name: 'rtx5090', match: /\b5090\b/, memoryGiB: [32] },
-  { name: 'rtx4090', match: /\b4090\b/, memoryGiB: [24] },
-  { name: 'rtx3090', match: /\b3090\b/, memoryGiB: [24] },
-  { name: 'l4', match: /\bl4\b/, memoryGiB: [24] },
-  { name: 'a10', match: /\ba10g?\b/, memoryGiB: [24] },
-];
-export const classOf = (name: string) => GPU_CLASSES.find(c => c.match.test(name.toLowerCase()));
-
-/** Minimum multiply speed (TFLOP/s of the checker's simple kernel) per class. Calibrate from shadow
- *  results before activation; `*` applies to every class without its own floor. */
-export type Floors = Record<string, number>;
-export const DEFAULT_FLOORS: Floors = { '*': 0.2 };
-
-export interface Sample { uuid: string; row: number; col: number }
-// Operator logs only. Never persist process names in public GPU results or
-// include paths, command lines, environment variables or process IDs.
-function processLabel(name: unknown): string {
-  return typeof name === 'string' && /^[A-Za-z0-9_][A-Za-z0-9_.:+-]{0,62}$/.test(name) ? name : 'unknown';
-}
-
-export interface Verdict {
-  foreignProcesses?: string[];
-  ok: boolean; failures: string[]; warnings: string[]; zdrFailures: string[];
-  gpus: { uuid: string; name: string; class: string | null; memory_gib: number; tflops: number | null; fill_gbps: number | null }[];
-}
-
-// The gateway, not a miner-supplied severity, decides whether a finding is actionable.
-// A proxy or listening socket may be required for serving; neither proves content capture.
-const ZDR_REVIEW_CODES = new Set(['proxy_process', 'extra_listener']);
-const ZDR_INFORMATION_CODES = new Set(['inference_env_unreadable', 'process_traced']);
-
-export function evaluate(report: any, ctx: {
-  nonce: string; zdr: boolean; idle: boolean; claimed: string[]; declaredDevices?: number;
-  samples: Sample[]; values: unknown[]; floors?: Floors;
-}): Verdict {
-  const failures = new Set<string>(), warnings = new Set<string>(), zdr = new Set<string>();
-  const gpus: Verdict['gpus'] = [];
-  const foreign = new Set<string>();
-  const done = () => ({ ok: failures.size === 0 && (!ctx.zdr || zdr.size === 0), failures: [...failures, ...(ctx.zdr ? [...zdr].map(z => 'zdr:' + z) : [])],
-    warnings: [...warnings], zdrFailures: [...zdr], gpus,
-    ...(foreign.size ? { foreignProcesses: [...foreign] } : {}) });
-  if (!report || report.type !== 'report' || report.nonce !== ctx.nonce) { failures.add('bad_report'); return done(); }
-  const nvml: any[] = Array.isArray(report.nvml) ? report.nvml : [], procfs: any[] = Array.isArray(report.procfs) ? report.procfs : [];
-  const cuda: any[] = Array.isArray(report.cuda) ? report.cuda : [], proofs: any[] = Array.isArray(report.proofs) ? report.proofs : [];
-  if (!nvml.length) failures.add('nvml_unavailable');
-  if (!procfs.length) failures.add('procfs_unavailable');
-  if (!cuda.length) failures.add('cuda_unavailable');
-  if (failures.size) return done();
-  const claimed = ctx.claimed.length ? ctx.claimed : nvml.map(g => String(g.uuid));
-  if (new Set(claimed).size !== claimed.length) failures.add('duplicate_gpu');
-  if (ctx.declaredDevices !== undefined && claimed.length < ctx.declaredDevices) failures.add('fewer_gpus_than_declared');
-  const samplesOk = ctx.samples.every((s, i) => !claimed.includes(s.uuid) || ctx.values[i] === expectedEntry(ctx.nonce, s.row, s.col));
-  if (!samplesOk) failures.add('matmul_wrong');
-  const floors = { ...DEFAULT_FLOORS, ...ctx.floors };
-  for (const uuid of claimed) {
-    // Containers may expose one GPU through NVML/CUDA but host-wide /proc entries. Only
-    // claimed devices must agree, and no other entry may contradict their UUID or bus.
-    const matches = nvml.filter(x => x?.uuid === uuid);
-    if (!matches.length) { failures.add('claimed_gpu_missing'); continue; }
-    if (matches.length !== 1) { failures.add('duplicate_gpu'); continue; }
-    const g = matches[0];
-    if (!GPU_UUID.test(uuid) || typeof g.bus !== 'string' || !/^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$/.test(g.bus)) {
-      failures.add('gpu_identity_invalid'); continue;
-    }
-    if (nvml.filter(x => x?.bus === g.bus).length !== 1) failures.add('duplicate_gpu');
-    const kernel = procfs.filter(x => x?.uuid === uuid || x?.bus === g.bus);
-    const device = cuda.filter(x => x?.uuid === uuid || x?.bus === g.bus);
-    if (kernel.length !== 1 || kernel[0].uuid !== uuid || kernel[0].bus !== g.bus || kernel[0].model !== g.name)
-      failures.add('procfs_nvml_mismatch');
-    if (device.length !== 1 || device[0].uuid !== uuid || device[0].bus !== g.bus)
-      failures.add('cuda_nvml_mismatch');
-    if (g.mig || g.mig_pending) failures.add('mig_enabled');
-    const cls = classOf(String(g.name)), gib = Number(g.memory_total) / 2 ** 30;
-    if (!cls) warnings.add('unknown_class');
-    else if (!cls.memoryGiB.some(m => Math.abs(gib - m) / m <= 0.08)) failures.add('memory_mismatch');
-    const procs: any[] = Array.isArray(g.processes) ? g.processes : [];
-    const kinds = procs.map(p => (report.gpu_processes ?? []).find((q: any) => q.pid === p.pid));
-    if (kinds.filter(k => k?.inference).length > 1) failures.add('gpu_shared');
-    for (const k of kinds) {
-      if (!k || k.inference || k.miner === true) continue;
-      warnings.add('foreign_gpu_process');
-      zdr.add('foreign_gpu_process');
-      if (foreign.size < 8) foreign.add(processLabel(k.name));
-    }
-    if (procs.length && procs.every(p => Number.isFinite(p.used))) {
-      const unaccounted = Number(g.memory_used) - procs.reduce((a, p) => a + Number(p.used), 0);
-      if (unaccounted > Math.max(2 * 2 ** 30, 0.05 * Number(g.memory_total))) { warnings.add('unaccounted_vram'); zdr.add('unaccounted_vram'); }
-    }
-    const matchingProofs = proofs.filter(p => p?.uuid === uuid);
-    if (matchingProofs.length > 1) failures.add('duplicate_gpu_proof');
-    const proof = matchingProofs[0];
-    let tflops: number | null = null, fill: number | null = null;
-    if (!proof || proof.error || !(proof.matmul_seconds > 0) || proof.n !== MATMUL_N) failures.add('proof_failed' + (proof?.error ? ':' + String(proof.error).replace(/[^a-z_]/g, '').slice(0, 40) : ''));
-    else {
-      tflops = 2 * MATMUL_N ** 3 / proof.matmul_seconds / 1e12;
-      fill = proof.fill_seconds > 0 ? proof.filled / proof.fill_seconds / 1e9 : null;
-      if (!ctx.samples.some(s => s.uuid === uuid)) failures.add('matmul_unsampled');
-      const floor = (cls && floors[cls.name]) ?? floors['*'] ?? 0;
-      if (!ctx.idle) warnings.add('busy_timing');
-      else if (tflops < floor) failures.add('below_class');
-    }
-    gpus.push({ uuid, name: String(g.name), class: cls?.name ?? null, memory_gib: Math.round(gib * 10) / 10, tflops, fill_gbps: fill });
-  }
-  if (ctx.zdr) {
-    if (!Array.isArray(report.zdr)) zdr.add('zdr_scan_missing');
-    for (const f of Array.isArray(report.zdr) ? report.zdr : []) {
-      const code = f?.code;
-      if (typeof code !== 'string' || !/^[a-z_]{1,64}$/.test(code)) { zdr.add('invalid_zdr_finding'); continue; }
-      if (code === 'foreign_gpu_process' && foreign.size < 8) foreign.add(processLabel(f.tool));
-      if (ZDR_REVIEW_CODES.has(code) || ZDR_INFORMATION_CODES.has(code)) warnings.add(code);
-      else zdr.add(code); // Capture, logging and other failures cannot be downgraded by severity.
-    }
-  }
-  return done();
-}
-
-/** Output entries to check: chosen after the multiply, several per proven GPU. */
-export function pickSamples(uuids: string[], perGpu = 8, random = Math.random): Sample[] {
-  return uuids.flatMap(uuid => Array.from({ length: perGpu }, () => ({ uuid, row: Math.floor(random() * MATMUL_N), col: Math.floor(random() * MATMUL_N) })));
-}
-
-// ------------------------------------------------------------------------------------------------
 // Database
 
 export class HardwareStore {
+  // Allow a registration and an immediate correction. Throttle subsequent
+  // signed changes before they can replace a host or invalidate its SSH pin.
+  readonly registrations = new RateLimiter(1, 2);
   constructor(private sql: SQL) {}
 
   async register(r: Registration) {
@@ -361,9 +209,10 @@ export class HardwareStore {
 // Transport
 
 export interface Target { ip: string; port: number; user: string; hotkey: string }
+type Reply = (line: string) => string | undefined | Promise<string | undefined>;
 export interface Runner {
   /** Run `command` on the target. `reply` sees each stdout line and may return one line for stdin. */
-  run(target: Target, command: string, reply: (line: string) => string | undefined, timeoutMs: number): Promise<string[]>;
+  run(target: Target, command: string, reply: Reply, timeoutMs: number): Promise<string[]>;
 }
 
 /** The system OpenSSH client: key-only, no agent, no forwarding, no pty, host key pinned per hotkey on
@@ -372,7 +221,7 @@ export class SshRunner implements Runner {
   constructor(private keyFile: string, private stateDir: string) { mkdirSync(stateDir, { recursive: true, mode: 0o700 }); }
   knownHosts(hotkey: string) { return join(this.stateDir, hotkey + '.known_hosts'); }
   forget(hotkey: string) { rmSync(this.knownHosts(hotkey), { force: true }); }
-  async run(t: Target, command: string, reply: (line: string) => string | undefined, timeoutMs: number) {
+  async run(t: Target, command: string, reply: Reply, timeoutMs: number) {
     const proc = Bun.spawn(['ssh', '-i', this.keyFile, '-p', String(t.port), '-T', '-F', '/dev/null',
       '-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes', '-o', 'IdentityAgent=none', '-o', 'ForwardAgent=no', '-o', 'ClearAllForwardings=yes',
       '-o', 'StrictHostKeyChecking=accept-new', '-o', `UserKnownHostsFile=${this.knownHosts(t.hotkey)}`, '-o', 'ConnectTimeout=10',
@@ -383,24 +232,42 @@ export class SshRunner implements Runner {
   }
 }
 
-export async function collect(proc: { stdout: ReadableStream<Uint8Array>; stdin: any; exited: Promise<number> },
-  reply: (line: string) => string | undefined) {
+// Enforce a cumulative wire limit, including newlines and any trailing data.
+// Scan each byte once even when a line arrives in many small SSH chunks.
+export const MAX_CHECK_BYTES = 1024 * 1024;
+class ReportLimit extends Error {}
+
+export async function collect(proc: { stdout: ReadableStream<Uint8Array>; stdin: any; exited: Promise<number>; kill?(): void },
+  reply: Reply) {
   const lines: string[] = [];
-  const decoder = new TextDecoder();
-  let buffer = '';
-  for await (const chunk of proc.stdout) {
-    buffer += decoder.decode(chunk, { stream: true });
-    if (buffer.length > 4 << 20) break;
-    let i: number;
-    while ((i = buffer.indexOf('\n')) >= 0) {
-      const line = buffer.slice(0, i); buffer = buffer.slice(i + 1);
-      lines.push(line);
-      const answer = reply(line);
-      if (answer !== undefined) { proc.stdin.write(answer + '\n'); await proc.stdin.flush?.(); }
+  const bytes = Buffer.allocUnsafe(MAX_CHECK_BYTES);
+  let start = 0, size = 0, status: number;
+  try {
+    for await (const chunk of proc.stdout) {
+      if (chunk.length > MAX_CHECK_BYTES - size) throw new ReportLimit();
+      bytes.set(chunk, size);
+      const offset = size;
+      size += chunk.length;
+      let i = -1;
+      while ((i = chunk.indexOf(10, i + 1)) !== -1) {
+        if (lines.length >= 3) throw new ReportLimit();
+        const end = offset + i;
+        const line = bytes.toString('utf8', start, end);
+        start = end + 1;
+        lines.push(line);
+        const answer = await reply(line);
+        if (answer !== undefined) { proc.stdin.write(answer + '\n'); await proc.stdin.flush?.(); }
+      }
     }
+    if (size !== start) throw new Error('incomplete hardware output');
+  } catch (error) {
+    proc.kill?.();
+    throw error;
+  } finally {
+    try { proc.stdin.end(); } catch {}
+    status = await proc.exited;
   }
-  try { proc.stdin.end(); } catch {}
-  await proc.exited;
+  if (status !== 0) throw new Error('SSH checker failed');
   return lines;
 }
 
@@ -423,6 +290,7 @@ export class HardwareVerifier {
   private next = new Map<string, number>();
   private checked = new Map<string, string>();   // hotkey -> registration|capacity it was last checked with
   private running = new Set<string>();
+  private oversizedUntil = new Map<string, number>();
   constructor(private o: {
     mode: HardwareMode; store: HardwareStore; runner: Runner; hooks: HardwareHooks; checker: { bytes: Buffer; sha256: string };
     currentEpoch: () => number; requiredFrom?: number;
@@ -453,12 +321,23 @@ export class HardwareVerifier {
       const previous = this.checked.get(m.hotkey);
       const trigger = previous === undefined ? 'first' : previous !== signature ? 'changed' : (this.next.get(m.hotkey) ?? 0) <= this.now() ? 'random' : undefined;
       if (!trigger) continue;
+      // Only a rejected oversized report incurs backoff. Leave the changed
+      // signature pending, and never delay an independently due random check.
+      if (trigger === 'changed' && (this.oversizedUntil.get(m.hotkey) ?? 0) > this.now()
+          && (this.next.get(m.hotkey) ?? 0) > this.now()) continue;
+      this.oversizedUntil.delete(m.hotkey);
       if (previous !== undefined && previous.split('|').slice(0, 5).join('|') !== signature.split('|').slice(0, 5).join('|')) this.o.forget?.(m.hotkey);
       this.checked.set(m.hotkey, signature);
       this.running.add(m.hotkey);
-      work.push(this.check(m, h, trigger).then(() => {}, (e: any) => console.error('hardware_check_crashed', m.hotkey, e?.message)).finally(() => {
-        this.running.delete(m.hotkey); this.schedule(m.hotkey);
-      }));
+      work.push(this.check(m, h, trigger).then(v => {
+        if (v.failures.includes('report_too_large')) this.oversizedUntil.set(m.hotkey, this.now() + 60_000);
+        this.schedule(m.hotkey);
+      }, (e: any) => {
+        // A gateway worker error is neither a pass nor evidence against a miner.
+        // Retry on the next tick without erasing the host-key pin.
+        this.next.set(m.hotkey, this.now());
+        console.error('hardware_check_crashed', m.hotkey, e?.message);
+      }).finally(() => { this.running.delete(m.hotkey); }));
     }
     await Promise.all(work);
   }
@@ -487,37 +366,52 @@ export class HardwareVerifier {
     const nonce = randomBytes(32).toString('hex');
     const args = ['--nonce', nonce, ...(h.gpus.length ? ['--gpus', h.gpus.join(',')] : []),
       ...(m.zdr ? ['--zdr', '--ssh-port', String(h.port), ...(h.inference_port ? ['--inference-port', String(h.inference_port)] : [])] : [])];
-    let samples: Sample[] = [], values: unknown[] = [], report: any, hash = '';
+    let samples: Sample[] = [], report: string | undefined, answer: string | undefined;
+    let hash: string | undefined, rejected: Verdict | undefined;
     let verdict: Verdict;
     const hold = await this.o.hooks.hold(m.hotkey, this.o.holdMs ?? 60_000);
     try {
       const ip = await (this.o.resolve ?? resolvePublic)(h.host);
-      const lines = await this.o.runner.run({ ip, port: h.port, user: h.login, hotkey: m.hotkey }, remoteCommand(this.o.checker.bytes, args), line => {
-        if (!hash) { hash = line.trim(); return undefined; }
-        let msg: any; try { msg = JSON.parse(line); } catch { return undefined; }
-        if (msg?.type === 'report' && !report) {
-          report = msg;
-          // A wrong hash means another program ran: ask for nothing and judge it failed below.
-          if (hash !== this.o.checker.sha256) return JSON.stringify({ samples: [] });
-          const proven = (Array.isArray(msg.proofs) ? msg.proofs : []).filter((p: any) => !p.error).map((p: any) => String(p.uuid));
-          samples = pickSamples(proven, 8, () => this.random());
+      await this.o.runner.run({ ip, port: h.port, user: h.login, hotkey: m.hotkey }, remoteCommand(this.o.checker.bytes, args), async line => {
+        if (hash === undefined) { hash = line.trim(); return; }
+        if (report === undefined) {
+          report = line;
+          if (hash !== this.o.checker.sha256) rejected = failed('checker_hash_mismatch');
+          else {
+            const checked = await checkReport({ phase: 'challenge', report, nonce });
+            if ('devices' in checked) samples = pickSamples(checked.devices, 8, () => this.random());
+            else rejected = checked;
+          }
           return JSON.stringify({ samples: samples.map(s => [s.uuid, s.row, s.col]) });
         }
-        if (msg?.type === 'samples') values = Array.isArray(msg.values) ? msg.values : [];
-        return undefined;
+        if (answer !== undefined) throw new ReportLimit();
+        answer = line;
       }, this.o.timeoutMs ?? 180_000);
-      if (!lines.length) throw new Error('ssh_failed');
-      verdict = hash !== this.o.checker.sha256 ? failed('checker_hash_mismatch')
-        : evaluate(report, { nonce, zdr: m.zdr, idle: hold.idle, claimed: h.gpus, declaredDevices: m.declaredDevices, samples, values, floors: this.o.floors });
-    } catch (e: any) {
-      verdict = failed(e?.message === 'not_public' ? 'host_not_public' : 'ssh_failed');
-    } finally { hold.release(); }
-    if (verdict.ok || !verdict.failures.some(f => f.startsWith('ssh_') || f === 'host_not_public')) {
-      const uuids = verdict.gpus.map(g => g.uuid);
-      if (verdict.ok && uuids.length) {
-        const held = await this.o.store.claim(m.hotkey, uuids, this.o.mode === 'active');
-        if (held.length) verdict = { ...verdict, ok: false, failures: [...verdict.failures, 'gpu_claimed_by_another_hotkey'] };
+      if (rejected) verdict = rejected;
+      else if (report === undefined) verdict = failed('ssh_failed');
+      else if (answer === undefined) verdict = failed('incomplete_proof');
+      else {
+        const result = await checkReport({ phase: 'verify', report, answer,
+          context: { nonce, zdr: m.zdr, idle: hold.idle, claimed: h.gpus, declaredDevices: m.declaredDevices, samples, floors: this.o.floors } });
+        if ('devices' in result) throw new WorkerUnavailable('unexpected hardware result');
+        verdict = result;
       }
+    } catch (e: any) {
+      if (e instanceof WorkerUnavailable) throw e;
+      // A disconnect after rejection must not turn a failed proof into an
+      // excusable connection failure. Never accept a partial transcript.
+      verdict = rejected ?? failed(e instanceof ReportLimit ? 'report_too_large'
+        : e?.message === 'not_public' ? 'host_not_public' : report !== undefined ? 'incomplete_proof' : 'ssh_failed');
+    } finally { hold.release(); }
+    // Never silently retain ZDR privileges when the report itself is
+    // malformed or exceeds the bounds for an auditable integrity scan.
+    if (m.zdr && verdict.failures.some(f => f === 'report_too_large' || f === 'bad_report')) {
+      verdict.zdrFailures.push('zdr_scan_missing');
+      verdict.failures.push('zdr:zdr_scan_missing');
+    }
+    if (verdict.ok && verdict.gpus.length) {
+      const held = await this.o.store.claim(m.hotkey, verdict.gpus.map(g => g.uuid), this.o.mode === 'active');
+      if (held.length) verdict = { ...verdict, ok: false, failures: [...verdict.failures, 'gpu_claimed_by_another_hotkey'] };
     }
     await this.o.store.record(m.hotkey, this.o.mode, verdict, trigger);
     console.info(JSON.stringify({ event: 'hardware_check', hotkey: m.hotkey, mode: this.o.mode, trigger, ok: verdict.ok,
@@ -529,8 +423,6 @@ export class HardwareVerifier {
     return verdict;
   }
 }
-
-const failed = (code: string): Verdict => ({ ok: false, failures: [code], warnings: [], zdrFailures: [], gpus: [] });
 
 // ------------------------------------------------------------------------------------------------
 // Configuration and HTTP
@@ -625,6 +517,11 @@ export async function hardwareRoutes(request: Request, url: URL, d: {
     } catch (e) {
       if (e instanceof RegistrationError) return json({ error: { message: e.message, type: 'invalid_request_error' } }, 422);
       throw e;
+    }
+    if (!d.store.registrations.take(r.hotkey)) {
+      const response = json({ error: { message: 'Too many hardware registrations. Retry shortly.', type: 'rate_limited' } }, 429);
+      response.headers.set('retry-after', String(d.store.registrations.retryAfter(r.hotkey)));
+      return response;
     }
     const stored = await d.store.register(r);
     if (!stored) return json({ error: { message: 'a newer registration is already stored', type: 'conflict' } }, 409);

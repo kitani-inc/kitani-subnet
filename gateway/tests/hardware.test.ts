@@ -2,10 +2,11 @@ import { afterAll, beforeEach, expect, test } from 'bun:test';
 import { cryptoWaitReady, encodeAddress, sr25519PairFromSeed, sr25519Sign } from '@polkadot/util-crypto';
 import { u8aToHex } from '@polkadot/util';
 import {
-  authorizedKeysLine, parseCheckerSources, expectedEntry, evaluate, fillValue, hardwareConfig, hardwareRoutes, HardwareStore, HardwareVerifier,
+  collect, MAX_CHECK_BYTES, authorizedKeysLine, parseCheckerSources, expectedEntry, evaluate, fillValue, hardwareConfig, hardwareRoutes, HardwareStore, HardwareVerifier,
   loadChecker, MATMUL_N, pickSamples, publicAddress, registrationMessage, remoteCommand, verifyRegistration,
   type MinerView, type Runner, type Target,
 } from '../src/hardware';
+import { checkReport, WorkerUnavailable } from '../src/hardware-worker';
 import { Epochs } from '../src/scoring';
 import { enableZdr, initializeTestDatabase, testDatabase } from './db';
 
@@ -213,19 +214,21 @@ test('a registration replaces an older one but never a newer one', async () => {
 // Verifier with a simulated box
 
 class FakeBox implements Runner {
+  sampleCounts: number[] = [];
   calls: { target: Target; command: string }[] = [];
   constructor(public build: (nonce: string) => any = n => report(n), public hash?: string, public wrong = false) {}
-  async run(target: Target, command: string, reply: (line: string) => string | undefined) {
+  async run(target: Target, command: string, reply: Parameters<Runner["run"]>[2]) {
     this.calls.push({ target, command });
     const nonce = /--nonce ([0-9a-f]{64})/.exec(command)![1]!;
     const lines = [this.hash ?? new Bun.CryptoHasher('sha256').update(Buffer.from(/'([A-Za-z0-9+/=]+)' \| base64 -d/.exec(command)![1]!, 'base64')).digest('hex')];
-    reply(lines[0]!);
+    await reply(lines[0]!);
     const r = JSON.stringify(this.build(nonce));
     lines.push(r);
-    const asked = JSON.parse(reply(r) ?? '{"samples":[]}').samples as [string, number, number][];
+    const asked = JSON.parse(await reply(r) ?? '{"samples":[]}').samples as [string, number, number][];
+    this.sampleCounts.push(asked.length);
     const values = asked.map(([, row, col]) => expectedEntry(nonce, row, col) + (this.wrong ? 1 : 0));
     const answer = JSON.stringify({ type: 'samples', values });
-    lines.push(answer); reply(answer);
+    lines.push(answer); await reply(answer);
     return lines;
   }
 }
@@ -667,4 +670,169 @@ test('1214 provisional candidate receives an active SSH tick, then launch-only a
   await sql`UPDATE subnet_hardware_hosts SET registered_at=now()-interval '26 hours' WHERE hotkey=${A}`;
   await sync();
   expect(hub.pickLaunch(DS1214,1)).toBeNull();
+});
+
+// Report limits and worker isolation
+
+test('each evidence channel has a closed upper bound, even when a valid claim is first', () => {
+  for (const [channel, limit] of Object.entries({ nvml: 64, procfs: 64, cuda: 64, proofs: 64, gpu_processes: 4096, zdr: 1024 })) {
+    const r: any = report(NONCE);
+    r[channel] = Array(limit + 1).fill(r[channel][0] ?? { code: 'extra_listener' });
+    expect(judge(r, { claimed: [UUID1], samples: [] })).toMatchObject({
+      ok: false, failures: ['report_too_large'], gpus: [],
+    });
+  }
+  const nested = report(NONCE);
+  nested.nvml[0]!.processes = Array(129).fill({ pid: 100, used: 1 });
+  expect(judge(nested).failures).toEqual(['report_too_large']);
+  const duplicate = report(NONCE);
+  duplicate.gpu_processes.push({ pid: 100, name: 'other', inference: false });
+  expect(judge(duplicate, { zdr: true }).ok).toBe(false);
+  expect(judge(report(NONCE), { values: Array(513).fill(0) }).ok).toBe(false);
+});
+
+test('a supported multi-GPU miner can see extra host devices, but a conflicting last row still fails', async () => {
+  const cards = Array.from({ length: 8 }, (_, i) => gpu(UUID1.slice(0, -1) + i, '0000:0' + (i + 1) + ':00.0'));
+  const box = new FakeBox(nonce => {
+    const r = report(nonce, cards);
+    for (let i = 8; i < 64; i++) r.procfs.push({ uuid: UUID2.slice(0, -2) + i.toString(16).padStart(2, '0'),
+      model: 'Host GPU', bus: '0000:' + (i + 1).toString(16).padStart(2, '0') + ':00.0' });
+    return r;
+  });
+  const { store, verifier, recorded } = await setup({ box, miners: [{ hotkey: A, capacity: 'm=8', declaredDevices: 8, zdr: true }] });
+  await store.register(await verifyRegistration(await signed(1, { gpus: [], issued_at: Date.now() + 1000 })));
+  await verifier.tick();
+  expect(recorded).toEqual([[A, true, 'hardware:pass']]);
+  expect(box.sampleCounts).toEqual([64]);
+  expect((await store.latest(A))!.gpus).toHaveLength(8);
+  const r = box.build(NONCE);
+  r.procfs[63].bus = cards[0]!.bus;
+  expect(judge(r).failures).toContain('procfs_nvml_mismatch');
+});
+
+test('oversize rejection precedes sampling, gates the miner and defers only its own rapid repeats', async () => {
+  let clock = Date.now();
+  const box = new FakeBox(n => report(n, undefined, { proofs: Array(65).fill({ uuid: UUID1 }) }));
+  const { verifier, store, recorded, setMiners } = await setup({ box, now: () => clock });
+  await verifier.tick();
+  expect(recorded).toEqual([[A, false, 'hardware:report_too_large']]);
+  expect(box.sampleCounts).toEqual([0]);
+  expect((await store.latest(A))!.gpus).toEqual([]);
+  expect(await sql`SELECT 1 FROM subnet_gpu_claims`).toHaveLength(0);
+  await store.register(await verifyRegistration(await signed(1, { issued_at: Date.now() + 1000 })));
+  await store.register(await verifyRegistration(await signed(2, { gpus: [UUID2] })));
+  setMiners([{ hotkey: A, capacity: 'm=8', zdr: false }, { hotkey: B, capacity: 'm=4', zdr: false }]);
+  box.build = n => report(n, [gpu(UUID2, '0000:02:00.0')]);
+  clock += 59_999;
+  await verifier.tick();
+  expect(recorded[1]).toEqual([B, true, 'hardware:pass']);
+  expect(box.calls).toHaveLength(2);
+  clock++;
+  box.build = n => report(n);
+  await verifier.tick();
+  expect(recorded[2]).toEqual([A, true, 'hardware:pass']);
+  expect(box.sampleCounts).toEqual([0, 8, 8]);
+});
+
+test('signed registration bursts cannot invalidate another hotkey or replace the stored host on rejection', async () => {
+  const config = hardwareConfig({ KITANI_HARDWARE_MODE: 'active', KITANI_HARDWARE_SSH_PUBLIC_KEY: KEY, KITANI_HARDWARE_CHECKER_SOURCES: '198.51.100.1' })!;
+  const store = new HardwareStore(sql), url = new URL('http://local/v1/subnet/hardware/register');
+  const checker = await loadChecker(), callbacks: string[] = [];
+  const post = async (id: number, port: number) => {
+    const body = await signed(id, { port, issued_at: Date.now() + port });
+    const request = new Request(url, { method: 'POST', body: JSON.stringify(body) });
+    return (await hardwareRoutes(request, url, { store, checker, config, resolve: async h => h,
+      onRegistered: h => callbacks.push(h) }))!;
+  };
+  expect((await post(1, 2221)).status).toBe(200);
+  expect((await post(1, 2222)).status).toBe(200);
+  const blocked = await post(1, 2223);
+  expect(blocked.status).toBe(429);
+  expect(Number(blocked.headers.get('retry-after'))).toBeGreaterThan(0);
+  expect((await store.hosts())[0]!.port).toBe(2222);
+  expect((await post(2, 2224)).status).toBe(200);
+  expect(callbacks).toEqual([A, A, B]);
+});
+
+function transcript(chunks: Uint8Array[], status = 0) {
+  const writes: string[] = [];
+  const proc = {
+    killed: false, closed: false, writes,
+    stdout: new ReadableStream<Uint8Array>({ start(c) { for (const chunk of chunks) c.enqueue(chunk); c.close(); } }),
+    stdin: { write(s: string) { writes.push(s); }, end() { proc.closed = true; } },
+    exited: Promise.resolve(status), kill() { this.killed = true; },
+  };
+  return proc;
+}
+
+test('SSH transcript limits are cumulative, byte accurate, and abort instead of accepting a prefix', async () => {
+  const bytes = Buffer.from('hash\nGPU ü\nanswer\n');
+  const ok = transcript([bytes.subarray(0, 10), bytes.subarray(10)]);
+  expect(await collect(ok, async l => l === 'GPU ü' ? 'challenge' : undefined)).toEqual(['hash', 'GPU ü', 'answer']);
+  expect(ok.writes).toEqual(['challenge\n']);
+  expect(ok.closed).toBe(true);
+  const half = Buffer.alloc(MAX_CHECK_BYTES / 2, 97);
+  half[half.length - 1] = 10;
+  expect(await collect(transcript([half, half]), () => undefined)).toHaveLength(2);
+  for (const chunks of [[half, half, Buffer.from('\n')], [Buffer.from('a\nb\nc\nd\n')], [Buffer.from('a\nb\nc\ntail')]]) {
+    const bad = transcript(chunks);
+    await expect(collect(bad, () => undefined)).rejects.toThrow();
+    expect(bad.closed && bad.killed).toBe(true);
+  }
+  await expect(collect(transcript([bytes], 1), () => undefined)).rejects.toThrow();
+});
+
+test('worker separates concurrent reports, rejects malformed evidence and never skips a proof', async () => {
+  const good = JSON.stringify(report(NONCE));
+  const prepared = await Promise.all(Array.from({length: 16}, (_, i) =>
+    checkReport({ phase: 'challenge', report: i % 2 ? good : '{', nonce: NONCE })));
+  for (const [i, result] of prepared.entries()) {
+    expect(result).toMatchObject(i % 2 ? { devices: [UUID1] } : { ok: false, failures: ['bad_report'] });
+  }
+  const context = { nonce: NONCE, claimed: [UUID1], idle: true, zdr: false, samples: pickSamples([UUID1]) };
+  for (const values of [[], Array(513).fill(0)]) {
+    const answer = JSON.stringify({ type: 'samples', values });
+    expect(await checkReport({ phase: 'verify', report: good, answer, context })).toMatchObject({ok: false});
+  }
+});
+
+test('a rejected report stays a failed gate and cannot retain ZDR by closing SSH early', async () => {
+  await enableZdr(sql, A, hotkeyOf(9));
+  const box = new FakeBox(n => report(n, undefined, { zdr: Array(1025).fill({ code: 'extra_listener' }) }));
+  const run = box.run.bind(box);
+  box.run = async (...args) => { await run(...args); throw new Error('interrupted'); };
+  const { verifier, recorded } = await setup({ box, miners: [{ hotkey: A, capacity: 'm=4', zdr: true }] });
+  await verifier.tick();
+  expect(box.sampleCounts).toEqual([0]);
+  expect(recorded[0]).toEqual([A, false, 'hardware:report_too_large,zdr:zdr_scan_missing']);
+  expect((await sql`SELECT enabled,operator_blocked FROM subnet_zdr_providers WHERE hotkey=${A}`)[0])
+    .toEqual({ enabled: false, operator_blocked: true });
+  expect(await sql`SELECT 1 FROM subnet_gpu_claims`).toHaveLength(0);
+});
+
+test('an ordinary transport failure during proof delivery grants no credit and is not a ZDR finding', async () => {
+  await enableZdr(sql, A, hotkeyOf(9));
+  const box = new FakeBox();
+  const run = box.run.bind(box);
+  box.run = async (...args) => { await run(...args); throw new Error('interrupted'); };
+  const { verifier, recorded } = await setup({ box, miners: [{ hotkey: A, capacity: 'm=4', zdr: true }] });
+  await verifier.tick();
+  expect(recorded[0]).toEqual([A, false, 'hardware:incomplete_proof']);
+  expect((await sql`SELECT enabled,operator_blocked FROM subnet_zdr_providers WHERE hotkey=${A}`)[0])
+    .toEqual({ enabled: true, operator_blocked: false });
+  expect(await sql`SELECT 1 FROM subnet_gpu_claims`).toHaveLength(0);
+});
+
+test('a local worker outage retries promptly without issuing a pass, a penalty or a GPU claim', async () => {
+  const box = new FakeBox();
+  const run = box.run.bind(box);
+  box.run = async () => { throw new WorkerUnavailable('simulated worker outage'); };
+  const { verifier, recorded, store } = await setup({ box });
+  await verifier.tick();
+  expect(recorded).toEqual([]);
+  expect(await store.latest(A)).toBeNull();
+  expect(await sql`SELECT 1 FROM subnet_gpu_claims`).toHaveLength(0);
+  box.run = run;
+  await verifier.tick();
+  expect(recorded).toEqual([[A, true, 'hardware:pass']]);
 });

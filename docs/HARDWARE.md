@@ -79,6 +79,16 @@ once when your registration (address, port, login, GPUs) or your advertised capa
 requests and waits up to 60 s for in-flight ones to finish, so the timing runs on an idle GPU. If the
 GPU never goes idle, a slow time is only a warning (`busy_timing`).
 
+The gateway checks the entire report in a separate worker. It rejects oversized reports before
+requesting samples, and never accepts a truncated list of GPUs. The SSH transcript must fit in
+1 MiB. Each GPU inventory and the proof list can include up to 64 entries to accommodate shared
+hosts. The signed registration limit remains 16 GPUs.
+
+You can register and immediately correct your settings. Additional registrations for the same
+hotkey are limited to one per minute. A rate-limited request returns HTTP 429 with a
+`Retry-After` header and leaves your current registration intact. After an oversized report,
+the gateway waits up to one minute before retrying a changed configuration.
+
 ### Extra checks for ZDR miners
 
 A miner that serves zero-data-retention traffic also gets a scan of what its login can see. From
