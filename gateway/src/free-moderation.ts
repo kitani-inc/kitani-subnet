@@ -2,7 +2,7 @@ import {ApiError} from './lib/errors';
 
 const prohibited = ['sexual/minors','illicit','illicit/violent','self-harm/instructions','harassment/threatening','hate/threatening'] as const;
 
-export async function moderateFreeBatch(input: string[], signal: AbortSignal, key: string, fetcher: typeof fetch = fetch): Promise<boolean[]> {
+export async function moderateFreeBatch(input: string[] | {type:"image_url";image_url:{url:string}}[], signal: AbortSignal, key: string, fetcher: typeof fetch = fetch): Promise<boolean[]> {
   try {
     const response = await fetcher('https://api.openai.com/v1/moderations', {
       method: 'POST', redirect: 'error', signal: AbortSignal.any([signal, AbortSignal.timeout(8000)]),

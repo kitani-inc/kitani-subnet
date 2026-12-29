@@ -10,7 +10,7 @@ export function hasImages(body:any):boolean{
   return body.messages?.some?.((m:any)=>Array.isArray(m.content)&&m.content.some((p:any)=>p?.type==='image_url'))??false;
 }
 let decoding=0;
-export async function prepareImages(body:any){
+export async function prepareImages(body:any,free=false){
   if(!hasImages(body))return 0;
   const grid=grids.get(body.model);
   if(!grid)throw new ApiError(422,'This model does not support images.');
@@ -23,15 +23,16 @@ export async function prepareImages(body:any){
       for(const [i,p] of m.content.entries()){
         if(p?.type==='text'&&typeof p.text==='string'){m.content[i]={type:'text',text:p.text};continue;}
         const url=p?.image_url?.url;
-        if(m.role!=='user'||p?.type!=='image_url'||++count>4||typeof url!=='string'||url.length>8388700)throw Error();
+        if(m.role!=='user'||p?.type!=='image_url'||++count>(free?1:4)||typeof url!=='string'||url.length>8388700)throw Error();
         const match=/^data:image\/(png|jpeg|webp);base64,([a-zA-Z0-9+/]+={0,2})$/.exec(url);
         if(!match||match[2].length%4)throw Error();
         const data=Buffer.from(match[2],'base64');
-        if((bytes+=data.length)>6291456)throw Error();
-        const image=new Bun.Image(data,{maxPixels:16777216});
+        if((bytes+=data.length)>(free?1048576:6291456))throw Error();
+        const maxPixels=free?4194304:16777216;
+        const image=new Bun.Image(data,{maxPixels});
         const {width,height,format}=await image.metadata();
-        if(format!==match[1]||!width||!height||width*height>16777216||Math.max(width,height)>16*Math.min(width,height))throw Error();
-        const scale=Math.min(1,896/Math.max(width,height));
+        if(format!==match[1]||!width||!height||width*height>maxPixels||Math.max(width,height)>16*Math.min(width,height))throw Error();
+        const scale=Math.min(1,(free?672:896)/Math.max(width,height));
         const units=(n:number)=>Math.max(2,Math.round(n*scale/grid));
         const w=units(width),h=units(height);
         const jpeg=await image.resize(w*grid,h*grid).jpeg({quality:90}).buffer();
@@ -41,7 +42,7 @@ export async function prepareImages(body:any){
     }
     if(Buffer.byteLength(JSON.stringify(body))>3500000)throw Error();
     return tokens;
-  }catch{throw new ApiError(422,'Send up to four inline PNG, JPEG or WebP images within the size limits.');}
+  }catch{throw new ApiError(422,free?'Send one inline PNG, JPEG or WebP up to 1 MiB and 4 MP.':'Send up to four inline PNG, JPEG or WebP images within the size limits.');}
   finally{decoding--;}
 }
 

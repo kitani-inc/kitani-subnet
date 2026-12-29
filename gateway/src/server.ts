@@ -558,7 +558,8 @@ if (loadTable?.ok && process.env.KITANI_LOAD_TESTS !== 'off') {
   console.info(JSON.stringify({event:'load_tests',ceilings,floors,max_groups:LOAD.maxGroups,max_streams:LOAD.maxStreams}));
 }
 
-const deps = { audit400:(row:Rejection,outcome:RejectionOutcome)=>rejectionAudit?.record(row,outcome), moderateFreeBatch: moderationKey ? (input:string[],signal:AbortSignal)=>moderateFreeBatch(input,signal,moderationKey) : undefined, freeEligible:(hotkey:string,model:string)=>loadTester?.freeEligible(hotkey,model), paidRosters, rostersV2, hardware, minerUids, zdrPolicy, context, hub, epochs, spot, tokenizers, metrics, metricsToken: config.metricsToken, draining: false, trustProxy: config.trustProxy, defaultTier: config.defaultTier,
+const deps = { moderateFreeImage: moderationKey ? async (url:string,signal:AbortSignal) =>
+    (await moderateFreeBatch([{type:'image_url',image_url:{url}}],signal,moderationKey))[0] : undefined, audit400:(row:Rejection,outcome:RejectionOutcome)=>rejectionAudit?.record(row,outcome), moderateFreeBatch: moderationKey ? (input:string[],signal:AbortSignal)=>moderateFreeBatch(input,signal,moderationKey) : undefined, freeEligible:(hotkey:string,model:string)=>loadTester?.freeEligible(hotkey,model), paidRosters, rostersV2, hardware, minerUids, zdrPolicy, context, hub, epochs, spot, tokenizers, metrics, metricsToken: config.metricsToken, draining: false, trustProxy: config.trustProxy, defaultTier: config.defaultTier,
   limits: { handshakes: new RateLimiter(30, 30) }, supportToken:process.env.KITANI_SUPPORT_GATEWAY_TOKEN, internalKey: config.internalKey };
 await startMinerBanRefresh(sql, () => hub.enforceBans());
 const server = serve(deps, config.port);

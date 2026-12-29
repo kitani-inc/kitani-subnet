@@ -43,6 +43,19 @@ test('image billing clamps forged usage and dispatch intersects ZDR with session
  const req=new Request('http://localhost/internal/v1/zdr/chat/completions',{method:'POST',
    headers:{authorization:'Bearer test','x-kitani-job-id':'test','x-kitani-input-reserved':'10000'},
    body:JSON.stringify({model,messages:challenges()[0].messages,max_tokens:32})});
+ const freeRequest=()=>new Request('http://localhost/internal/v1/free/zdr/chat/completions',{method:'POST',
+   headers:{authorization:'Bearer test','x-kitani-job-id':'test','x-kitani-input-reserved':'10000'},
+   body:JSON.stringify({model,messages:challenges()[0].messages,max_tokens:32})});
+ await expect(chat(deps as any,freeRequest(),true,true)).rejects.toMatchObject({status:503});
+ await expect(chat({...deps,moderateFreeImage:async()=>true} as any,freeRequest(),true,true)).rejects.toMatchObject({status:403});
+ expect(candidates).toEqual([]);
+ const freeResponse=await chat({...deps,moderateFreeImage:async(url:string)=>{
+   expect(url.startsWith('data:image/jpeg;base64,')).toBe(true);
+   return false;
+ },epochs:{recordServed:()=>{throw Error('Free requests cannot earn rewards')}}} as any,freeRequest(),true,true);
+ expect(freeResponse.status).toBe(200);
+ expect(candidates).toEqual(['a']);
+ await freeResponse.text();
  const res=await chat(deps as any,req,true);
  expect(candidates).toEqual(['a']);
  expect((await res.json() as any).usage.prompt_tokens).toBe(56);
@@ -72,4 +85,11 @@ test('GLM uses supported low effort with bounded headroom and fails closed on a 
  expect(request).toMatchObject({model:glm,reasoning_effort:'low',max_tokens:256,logprobs:true,temperature:0});
  expect(hub.visionReady('test',glm)).toBe(false);
  expect(slot.verified).toBe(true);
+});
+
+test('free images enforce the smaller budget across the entire conversation',async()=>{
+  const messages=challenges()[0].messages;
+  await expect(prepareImages({model,messages:[...messages,...challenges()[1].messages]},true)).rejects.toMatchObject({status:422});
+  const big='data:image/png;base64,'+Buffer.alloc(1048577).toString('base64');
+  await expect(prepareImages({model,messages:[{role:'user',content:[{type:'image_url',image_url:{url:big}}]}]},true)).rejects.toMatchObject({status:422});
 });

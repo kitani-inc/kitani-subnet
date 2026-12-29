@@ -1,4 +1,4 @@
-import {grids,prepareImages,hasImages} from './vision';
+import {grids,prepareImages} from './vision';
 import { rejectionDetail, type Rejection, type Outcome } from './rejection-audit';
 import type { RecoveryTicket } from './qualification-controller';
 import { dispatchReason, RetryEvidence } from './route-health';
@@ -41,6 +41,7 @@ export interface AppDeps {
   limits?: { handshakes: RateLimiter };
   /** Shared secret api2 presents on /internal/*; unset = no traffic is accepted. */
   internalKey?: string;
+  moderateFreeImage?: (url:string, signal:AbortSignal) => Promise<boolean>;
   moderateFreeBatch?: (input: string[], signal: AbortSignal) => Promise<boolean[]>;
   metrics?: Metrics;
   /** Bearer token for GET /metrics; unset = metrics not served. */
@@ -187,8 +188,14 @@ export async function chat(deps: AppDeps, request: Request, zdr=false, free=fals
   const tiers = tiersFor(request, zdr?'open':deps.defaultTier);
   for(const m of body.messages)if(Array.isArray(m.content)&&m.content.some(p=>!p||!['text','image_url'].includes(p.type)))
     throw new ApiError(422,'Unsupported subnet content part.');
-  if(free&&hasImages(body))throw new ApiError(422,'Images require paid inference.');
-  const patches=await prepareImages(body);
+  const patches=await prepareImages(body,free);
+  if(free && patches){
+    // Only the re-encoded image may leave this gateway for the free policy check.
+    const image=body.messages.flatMap(m=>Array.isArray(m.content)?m.content:[]).find(p=>p.type==='image_url');
+    if(!deps.moderateFreeImage || !image)throw new ApiError(503,'Image moderation unavailable.');
+    const blocked=await deps.moderateFreeImage(image.image_url.url,request.signal);
+    if(blocked!==false)throw new ApiError(403,'Image rejected by the free content policy.');
+  }
   const allowLaunch = !patches && !free && tiers.has('open') && deps.hub.launchEnabled(body.model) &&
     !!deps.tokenizers?.has(body.model);
   // Prefer the miner with the lowest measured time to first token.
