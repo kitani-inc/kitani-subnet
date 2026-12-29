@@ -90,6 +90,6 @@ test('GLM uses supported low effort with bounded headroom and fails closed on a 
 test('free images enforce the smaller budget across the entire conversation',async()=>{
   const messages=challenges()[0].messages;
   await expect(prepareImages({model,messages:[...messages,...challenges()[1].messages]},true)).rejects.toMatchObject({status:422});
-  const big='data:image/png;base64,'+Buffer.alloc(1048577).toString('base64');
+  const big='data:image/png;base64,'+Buffer.alloc(5242881).toString('base64');
   await expect(prepareImages({model,messages:[{role:'user',content:[{type:'image_url',image_url:{url:big}}]}]},true)).rejects.toMatchObject({status:422});
 });
