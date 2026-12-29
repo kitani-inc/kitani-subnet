@@ -1,3 +1,4 @@
+import {ModerationOutage} from './free-moderation';
 import {grids,prepareImages} from './vision';
 import { rejectionDetail, type Rejection, type Outcome } from './rejection-audit';
 import type { RecoveryTicket } from './qualification-controller';
@@ -26,6 +27,15 @@ import { hardwareRoutes, type HardwareConfig, type HardwareStore } from './hardw
 
 const MAX_OUTPUT = 32_768;
 const DEFAULT_OUTPUT = 4_096;
+
+// Keep the internal blocked[] contract. A skipped check is logged separately
+// from a clean classification. Never retry, retain or log customer content.
+function skipOutage(deps:AppDeps,signal:AbortSignal,kind:'image'|'text',error:unknown){
+  signal.throwIfAborted();
+  if(!(error instanceof ModerationOutage))throw error;
+  deps.metrics?.inc('kitani_free_moderation_skipped_total',{kind,reason:error.reason});
+  console.warn(JSON.stringify({event:'free_moderation_skipped',kind,reason:error.reason}));
+}
 
 export interface AppDeps {
   audit400?: (row:Rejection, outcome:Outcome)=>void;
@@ -193,7 +203,10 @@ export async function chat(deps: AppDeps, request: Request, zdr=false, free=fals
     // Only the re-encoded image may leave this gateway for the free policy check.
     const image=body.messages.flatMap(m=>Array.isArray(m.content)?m.content:[]).find(p=>p.type==='image_url');
     if(!deps.moderateFreeImage || !image)throw new ApiError(503,'Image moderation unavailable.');
-    const blocked=await deps.moderateFreeImage(image.image_url.url,request.signal);
+    const blocked=await deps.moderateFreeImage(image.image_url.url,request.signal).catch(error=>{
+      skipOutage(deps,request.signal,'image',error);
+      return false;
+    });
     if(blocked!==false)throw new ApiError(403,'Image rejected by the free content policy.');
   }
   const allowLaunch = !patches && !free && tiers.has('open') && deps.hub.launchEnabled(body.model) &&
@@ -643,7 +656,12 @@ export function serve(deps: AppDeps, port: number) {
           if (!Array.isArray(input) || !input.length || input.length > 8 ||
               input.some(text => typeof text !== 'string' || text.length > 6000)) throw new ApiError(422, 'Invalid moderation batch.');
           if (!deps.moderateFreeBatch) throw new ApiError(503, 'Moderation unavailable.');
-          const blocked = await deps.moderateFreeBatch(input, request.signal);
+          let blocked:boolean[];
+          try { blocked=await deps.moderateFreeBatch(input,request.signal); }
+          catch(error){
+            skipOutage(deps,request.signal,'text',error);
+            return Response.json({blocked:input.map(()=>false),skipped:true},{headers:{'cache-control':'no-store'}});
+          }
           return Response.json({blocked}, {headers:{'cache-control':'no-store'}});
         }
         if (url.pathname === '/internal/v1/free/chat/completions' && request.method === 'POST') return await chat(deps, request, false, true);

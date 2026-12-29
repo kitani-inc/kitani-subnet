@@ -1,3 +1,4 @@
+import {ModerationOutage} from '../src/free-moderation';
 import { LivenessSchedule } from '../src/liveness-schedule';
 import {PaidRosters,planRoster} from '../src/paid-roster';
 import { afterAll, beforeAll, beforeEach, expect, spyOn, test } from 'bun:test';
@@ -1309,6 +1310,10 @@ test('moderation is internal, bounded and returns only a decision for each suppl
     expect((await send(['x'.repeat(6001)])).status).toBe(422);
     const ok=await send(['hello']);
     expect(ok.status).toBe(200);expect(await ok.json()).toEqual({blocked:[false]});expect(calls).toBe(1);
+    deps.moderateFreeBatch=async()=>{throw new ModerationOutage('quota')};
+    expect(await (await send(['a','b'])).json()).toEqual({blocked:[false,false],skipped:true});
+    deps.moderateFreeBatch=async()=>[true];
+    expect(await (await send(['a'])).json()).toEqual({blocked:[true]});
   }finally{deps.moderateFreeBatch=undefined;}
 });
 

@@ -13,3 +13,12 @@ test('only the free moderation endpoint receives text, with complete per-input d
   await expect(run({results:[]})).rejects.toMatchObject({status:503});
   await expect(run({results:[{categories:{}}]})).rejects.toMatchObject({status:503});
 });
+
+test('quota and provider outages are distinct from auth failures, invalid input and cancellation',async()=>{
+  const run=(status:number,signal=new AbortController().signal)=>moderateFreeBatch(['test'],signal,'fixture',
+    (async()=>new Response(null,{status})) as unknown as typeof fetch);
+  await expect(run(429)).rejects.toMatchObject({reason:'quota'});
+  await expect(run(502)).rejects.toMatchObject({reason:'upstream'});
+  for(const status of [400,401,403,422])await expect(run(status)).rejects.toMatchObject({status:503});
+  await expect(run(429,AbortSignal.abort(new Error('cancelled')))).rejects.toThrow('cancelled');
+});
