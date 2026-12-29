@@ -33,3 +33,37 @@ export async function moderateFreeBatch(input: string[] | {type:"image_url";imag
     throw new ApiError(503, 'Free moderation unavailable.');
   }
 }
+
+// Keep the original overlapping windows intact. Cache only validated, explicit
+// clears, below the gateway outage handler. No prompt or persistent identifier
+// survives in the cache, and every restart (including a policy change) resets it.
+export function cachedTextChecks(
+  check:(input:string[],signal:AbortSignal)=>Promise<boolean[]>,
+  now=()=>performance.now(), capacity=16384,
+){
+  const secret=crypto.getRandomValues(new Uint8Array(32));
+  const cleared=new Map<string,number>();
+  return async (input:string[],signal:AbortSignal)=>{
+    signal.throwIfAborted();
+    // JSON escapes unpaired surrogates at window edges before UTF-8 encoding.
+    const keys=input.map(text=>new Bun.CryptoHasher('sha256',secret).update(JSON.stringify(text)).digest('hex'));
+    const time=now();
+    const missing=keys.flatMap((key,i)=>(cleared.get(key)??0)>time ? [] : [i]);
+    const blocked=input.map(()=>false);
+    if(!missing.length)return blocked;
+    const results=await check(missing.map(i=>input[i]),signal);
+    signal.throwIfAborted();
+    if(results.length!==missing.length || missing.some((_,j)=>typeof results[j]!=='boolean'))
+      throw new ApiError(503,'Free moderation unavailable.');
+    missing.forEach((i,j)=>{blocked[i]=results[j];});
+    if(!results.includes(true)){
+      const expires=now()+15*60_000;
+      for(const i of missing){
+        cleared.delete(keys[i]);
+        cleared.set(keys[i],expires);
+        if(cleared.size>capacity)cleared.delete(cleared.keys().next().value!);
+      }
+    }
+    return blocked;
+  };
+}

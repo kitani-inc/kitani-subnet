@@ -4,7 +4,7 @@ import { scheduleLiveness } from './liveness-schedule';
 import { SpotAudit } from './spot-audit';
 import {startLaunchWindows} from './launch';
 import { DS1214, validClass, startDeepSeekChecks } from './deepseek1214';
-import {moderateFreeBatch} from './free-moderation';
+import {cachedTextChecks,moderateFreeBatch} from './free-moderation';
 import { CLASS_UNITS, DECODE_FLOORS, LOAD, LoadTester, independentPair, crossClassReplay, comparableWitness, corroboratePeer, supportsPositiveVerdict, alignLoadReplay, replayLoadBatch, hardwareKey, parseTable, type Referee } from './load-test';
 import { PaidRosters } from './paid-roster';
 import { SN132_TRIAL_EPOCH } from './qualification-controller';
@@ -559,7 +559,7 @@ if (loadTable?.ok && process.env.KITANI_LOAD_TESTS !== 'off') {
 }
 
 const deps = { moderateFreeImage: moderationKey ? async (url:string,signal:AbortSignal) =>
-    (await moderateFreeBatch([{type:'image_url',image_url:{url}}],signal,moderationKey))[0] : undefined, audit400:(row:Rejection,outcome:RejectionOutcome)=>rejectionAudit?.record(row,outcome), moderateFreeBatch: moderationKey ? (input:string[],signal:AbortSignal)=>moderateFreeBatch(input,signal,moderationKey) : undefined, freeEligible:(hotkey:string,model:string)=>loadTester?.freeEligible(hotkey,model), paidRosters, rostersV2, hardware, minerUids, zdrPolicy, context, hub, epochs, spot, tokenizers, metrics, metricsToken: config.metricsToken, draining: false, trustProxy: config.trustProxy, defaultTier: config.defaultTier,
+    (await moderateFreeBatch([{type:'image_url',image_url:{url}}],signal,moderationKey))[0] : undefined, audit400:(row:Rejection,outcome:RejectionOutcome)=>rejectionAudit?.record(row,outcome), moderateFreeBatch: moderationKey ? cachedTextChecks((input,signal)=>moderateFreeBatch(input,signal,moderationKey)) : undefined, freeEligible:(hotkey:string,model:string)=>loadTester?.freeEligible(hotkey,model), paidRosters, rostersV2, hardware, minerUids, zdrPolicy, context, hub, epochs, spot, tokenizers, metrics, metricsToken: config.metricsToken, draining: false, trustProxy: config.trustProxy, defaultTier: config.defaultTier,
   limits: { handshakes: new RateLimiter(30, 30) }, supportToken:process.env.KITANI_SUPPORT_GATEWAY_TOKEN, internalKey: config.internalKey };
 await startMinerBanRefresh(sql, () => hub.enforceBans());
 const server = serve(deps, config.port);
