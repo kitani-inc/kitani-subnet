@@ -84,3 +84,26 @@ def test_private_owner_snapshot_reports_its_subnet_and_refuses_stale_evidence(mo
         finally:
             server.shutdown()
             worker.join()
+
+
+def test_sync_watchdog_cancels_on_success_and_error(monkeypatch):
+    from kitani_validator import registry
+    timer = Mock()
+    monkeypatch.setattr(registry.threading, "Timer", timer)
+    reg = Mock()
+    registry._bounded_sync(reg)
+    timer.assert_called_once_with(240, registry._restart_stalled_registry)
+    timer.return_value.start.assert_called_once()
+    timer.return_value.cancel.assert_called_once()
+    reg.sync.side_effect = TimeoutError()
+    with pytest.raises(TimeoutError):
+        registry._bounded_sync(reg)
+    assert timer.return_value.cancel.call_count == 2
+
+
+def test_stalled_refresh_exits_for_supervised_restart(monkeypatch):
+    from kitani_validator import registry
+    exit_process = Mock()
+    monkeypatch.setattr(registry.os, "_exit", exit_process)
+    registry._restart_stalled_registry()
+    exit_process.assert_called_once_with(1)

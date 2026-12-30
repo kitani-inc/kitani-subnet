@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import threading
 import time
 from dataclasses import dataclass, field
@@ -95,6 +96,24 @@ def handler(registry: Registry):
     return H
 
 
+def _restart_stalled_registry():
+    # The SDK may leave a thread blocked after a failed WebSocket reconnect.
+    # Exit the whole process so the supervisor starts a fresh client. No stale
+    # snapshot or abandoned writer can survive the restart.
+    print("registry sync timed out, restarting", flush=True)
+    os._exit(1)
+
+
+def _bounded_sync(reg):
+    watchdog = threading.Timer(240, _restart_stalled_registry)
+    watchdog.daemon = True
+    watchdog.start()
+    try:
+        reg.sync()
+    finally:
+        watchdog.cancel()
+
+
 def main():
     import bittensor as bt
     a = argparse.ArgumentParser()
@@ -104,13 +123,13 @@ def main():
     a.add_argument("--host", default="127.0.0.1", help="0.0.0.0 only inside a private container network")
     args = a.parse_args()
     reg = Registry(bt.Subtensor(args.network), args.netuid)
-    reg.sync()
+    _bounded_sync(reg)
 
     def loop():
         while True:
             time.sleep(60)
             try:
-                reg.sync()
+                _bounded_sync(reg)
             except Exception as e:
                 print("sync failed:", e, flush=True)
     threading.Thread(target=loop, daemon=True).start()
