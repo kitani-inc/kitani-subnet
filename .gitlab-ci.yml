@@ -6,9 +6,15 @@ workflow:
     - if: '$CI_PIPELINE_SOURCE == "web"'
 default:
   interruptible: true
+security:
+  stage: test
+  image: python:3.12-slim-bookworm@sha256:632b142d1919e68b62ff253ce73cec78dc0ea7ae7809f096f50e36311ac3d0b2
+  script:
+    - python ci/test_security.py
+    - python ci/security-check.py
 gateway:
   stage: test
-  image: oven/bun:1.4.2
+  image: oven/bun:1.4.5@sha256:3aa040e5445efa09d75bb428a64ba50db13e2b3ac9b6b0c7f145615f62b2ee18
   services:
     - name: postgres:17-bookworm
       alias: postgres
@@ -34,8 +40,8 @@ validator:
   image: python:3.12-bookworm
   script:
     - pip install -q uv==0.13.12
-    - cd validator && uv venv && uv pip install -e '.[test]' -e ../miner && .venv/bin/python -m pytest -q
-    - cd ../miner && ../validator/.venv/bin/python -m pytest -q
+    - cd validator && uv venv && uv pip install -e '.[test]' && .venv/bin/python -m pytest -q
+    - cd ../miner && uv venv && uv pip install -e '.[test]' && .venv/bin/python -m pytest -q
 
 images:
   stage: build
@@ -53,5 +59,8 @@ images:
     - docker build -t kitani-subnet-attest attest
     - docker build -t kitani-subnet-validator validator
     - docker build -t kitani-subnet-miner miner
+    - docker build -t kitani-subnet-provider provider
+    - docker build -t kitani-subnet-caddy deploy/caddy
+    - sh ci/image-check.sh kitani-subnet-gateway kitani-subnet-provider kitani-subnet-caddy kitani-subnet-attest kitani-subnet-validator kitani-subnet-miner
     - docker run --rm kitani-subnet-validator kitani-validator --help
     - docker run --rm kitani-subnet-miner --help

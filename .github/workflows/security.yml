@@ -1,0 +1,26 @@
+name: Dependency and image security
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '17 6 * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  dependencies:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - run: python3 ci/test_security.py && python3 ci/security-check.py
+  images:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        context: [gateway, provider, attest, validator, deploy/caddy, miner]
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - run: docker build --pull -t kitani-ci:check "${{ matrix.context }}"
+      - run: sh ci/image-check.sh kitani-ci:check

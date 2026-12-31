@@ -1,3 +1,4 @@
+import { runMigration } from './migration';
 import { afterAll, beforeAll, expect, test } from 'bun:test';
 import { SQL } from 'bun';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
@@ -16,8 +17,8 @@ const address = () => encodeAddress(randomBytes(32),42);
 beforeAll(async () => {
   for (const path of ['gateway/schema/100-subnet.sql','gateway/schema/101-subnet-zdr.sql','provider/schema/103-provider.sql',
     'gateway/schema/104-coldkey-zdr.sql','provider/schema/104-provider-coldkeys.sql','provider/schema/105-sumsub.sql'])
-    await sql.unsafe(schema(path));
-  await sql.unsafe(legacyMigration);
+    await runMigration(sql, schema(path));
+  await runMigration(sql, legacyMigration);
 });
 afterAll(async () => { await sql.close(); });
 

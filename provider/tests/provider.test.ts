@@ -1,3 +1,4 @@
+import { runMigration } from './migration';
 import { SQL } from 'bun';
 import { beforeAll, beforeEach, expect, test } from 'bun:test';
 import { randomBytes } from 'node:crypto';
@@ -19,23 +20,23 @@ let app: ReturnType<typeof createApp>, deps: Deps, pair: any, hotkey: string, co
 const owners = new Map<string,string>();
 const leaderboard = { epoch: { current: 10, last_closed: 9 }, miners: [] as any[] };
 beforeAll(async () => {
-  await sql.unsafe(readFileSync(join(root, '../gateway/schema/114-roster-preferences.sql'), 'utf8').replace(/^(?:BEGIN|COMMIT|GRANT .*);$/gm,''));
+  await runMigration(sql, readFileSync(join(root, '../gateway/schema/114-roster-preferences.sql'), 'utf8').replace(/^(?:BEGIN|COMMIT|GRANT .*);$/gm,''));
   await cryptoWaitReady();
   coldPair = sr25519PairFromSeed(randomBytes(32)); coldkey = encodeAddress(coldPair.publicKey, 42);
   sibling = encodeAddress(randomBytes(32),42);
   pair = sr25519PairFromSeed(randomBytes(32)); hotkey = encodeAddress(pair.publicKey, 42);
-  await sql.unsafe(readFileSync(join(root, '../gateway/schema/100-subnet.sql'), 'utf8'));
-  await sql.unsafe(readFileSync(join(root, '../gateway/schema/101-subnet-zdr.sql'), 'utf8'));
-  await sql.unsafe(readFileSync(join(root, 'schema/103-provider.sql'), 'utf8'));
-  await sql.unsafe(readFileSync(join(root, '../gateway/schema/104-coldkey-zdr.sql'), 'utf8'));
-  await sql.unsafe(readFileSync(join(root, 'schema/104-provider-coldkeys.sql'), 'utf8'));
-  await sql.unsafe(readFileSync(join(root, 'schema/105-sumsub.sql'), 'utf8'));
-  await sql.unsafe(readFileSync(join(root, '../gateway/schema/106-verified-capacity.sql'), 'utf8'));
-  await sql.unsafe(readFileSync(join(root, 'schema/107-legacy-identity.sql'), 'utf8'));
-  await sql.unsafe(readFileSync(join(root, 'schema/108-kyc-sessions.sql'), 'utf8'));
-  await sql.unsafe(readFileSync(join(root, 'schema/110-kyc-handoffs.sql'), 'utf8'));
-  await sql.unsafe(readFileSync(join(root, 'schema/111-fraud-events.sql'), 'utf8'));
-  await sql.unsafe(readFileSync(join(root, 'schema/113-manual-zdr.sql'), 'utf8'));
+  await runMigration(sql, readFileSync(join(root, '../gateway/schema/100-subnet.sql'), 'utf8'));
+  await runMigration(sql, readFileSync(join(root, '../gateway/schema/101-subnet-zdr.sql'), 'utf8'));
+  await runMigration(sql, readFileSync(join(root, 'schema/103-provider.sql'), 'utf8'));
+  await runMigration(sql, readFileSync(join(root, '../gateway/schema/104-coldkey-zdr.sql'), 'utf8'));
+  await runMigration(sql, readFileSync(join(root, 'schema/104-provider-coldkeys.sql'), 'utf8'));
+  await runMigration(sql, readFileSync(join(root, 'schema/105-sumsub.sql'), 'utf8'));
+  await runMigration(sql, readFileSync(join(root, '../gateway/schema/106-verified-capacity.sql'), 'utf8'));
+  await runMigration(sql, readFileSync(join(root, 'schema/107-legacy-identity.sql'), 'utf8'));
+  await runMigration(sql, readFileSync(join(root, 'schema/108-kyc-sessions.sql'), 'utf8'));
+  await runMigration(sql, readFileSync(join(root, 'schema/110-kyc-handoffs.sql'), 'utf8'));
+  await runMigration(sql, readFileSync(join(root, 'schema/111-fraud-events.sql'), 'utf8'));
+  await runMigration(sql, readFileSync(join(root, 'schema/113-manual-zdr.sql'), 'utf8'));
   const key = randomBytes(32);
   app = createApp(deps = { sql, agreement: readFileSync(join(root, 'agreement/v3.md'), 'utf8'),
     managementAgreement: readFileSync(join(root,'agreement/coldkey-v1.md'),'utf8'),

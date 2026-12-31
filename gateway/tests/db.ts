@@ -1,5 +1,5 @@
 import { join } from 'node:path';
-import { database } from '../src/lib/database';
+import { runMigration, database } from '../src/lib/database';
 
 /** Test database: must be a dedicated kitani_subnet_test database, never a real one. */
 export function testDatabase() {
@@ -8,7 +8,7 @@ export function testDatabase() {
   return database(url);
 }
 export async function initializeTestDatabase(sql: ReturnType<typeof database>) {
-  for (const f of ['tests/api-schema.sql', 'schema/100-subnet.sql', 'schema/101-subnet-zdr.sql', 'schema/104-coldkey-zdr.sql', '../provider/schema/103-provider.sql', '../provider/schema/104-provider-coldkeys.sql', '../provider/schema/105-sumsub.sql', 'schema/106-verified-capacity.sql', 'schema/106-hardware.sql', '../provider/schema/107-legacy-identity.sql']) await sql.unsafe(await Bun.file(join(import.meta.dir, '..', f)).text());
+  for (const f of ['tests/api-schema.sql', 'schema/100-subnet.sql', 'schema/101-subnet-zdr.sql', 'schema/104-coldkey-zdr.sql', '../provider/schema/103-provider.sql', '../provider/schema/104-provider-coldkeys.sql', '../provider/schema/105-sumsub.sql', 'schema/106-verified-capacity.sql', 'schema/106-hardware.sql', '../provider/schema/107-legacy-identity.sql']) await runMigration(sql, await Bun.file(join(import.meta.dir, '..', f)).text());
   await sql.begin(async tx => {
     const migration=await Bun.file(join(import.meta.dir,'../schema/107-paid-rosters.sql')).text();
     await tx.unsafe(migration.replace(/^BEGIN;\n/,'').replace(/COMMIT;\s*$/,'').replace(/^(?:GRANT|REVOKE).*subnet_paid_rosters.*;$/gm,''));
@@ -17,10 +17,10 @@ export async function initializeTestDatabase(sql: ReturnType<typeof database>) {
     const load=await Bun.file(join(import.meta.dir,'../schema/109-load-tests.sql')).text();
     await tx.unsafe(load.replace(/^--.*\n/gm,'').replace(/^BEGIN;\n/m,'').replace(/COMMIT;\s*$/,'').replace(/^(?:GRANT|REVOKE).*(?:kitani_app|PUBLIC);$/gm,''));
   });
-  await sql.unsafe(await Bun.file(join(import.meta.dir,'../schema/111-verifier-reviews.sql')).text());
-  await sql.unsafe(await Bun.file(join(import.meta.dir,'../schema/112-challenge-pause.sql')).text());
+  await runMigration(sql, await Bun.file(join(import.meta.dir,'../schema/111-verifier-reviews.sql')).text());
+  await runMigration(sql, await Bun.file(join(import.meta.dir,'../schema/112-challenge-pause.sql')).text());
   const launch=await Bun.file(join(import.meta.dir,'../schema/113-deepseek-launch.sql')).text();
-  await sql.unsafe(launch.replace(/^(?:GRANT|REVOKE).*;$/gm,''));
+  await runMigration(sql, launch.replace(/^(?:GRANT|REVOKE).*;$/gm,''));
   const preferences=await Bun.file(join(import.meta.dir,'../schema/114-roster-preferences.sql')).text();
   await sql.unsafe(preferences.replace(/^(?:BEGIN|COMMIT|GRANT .*);$/gm,''));
   await sql.unsafe('TRUNCATE subnet_roster_preferences, subnet_model_launches, models, jobs, api_keys, subnet_served, subnet_checks, subnet_verifier_reviews, subnet_epochs, subnet_verifications, subnet_zdr_providers, subnet_zdr_coldkeys, subnet_zdr_legacy_migration, subnet_miner_bans, subnet_customer_wallets, subnet_hardware_hosts, subnet_gpu_claims, subnet_hardware_results, subnet_capacity_identity_policy, provider_identity_bans, provider_sumsub_enrollments, provider_sumsub_identity_claims, subnet_paid_rosters, subnet_roster_challenges, subnet_capacity_vesting, subnet_verified_persons, subnet_load_tests');

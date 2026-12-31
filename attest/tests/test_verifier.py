@@ -113,22 +113,16 @@ def test_http_endpoint():
 
 def test_authenticated_device_requires_matching_nonce_single_gpu_and_uuid():
     from kitani_attest.gpu import verified_device
-    import base64
-    import json
     claims = {"eat_nonce": "abc", "x-nvidia-gpu-uuid": "00112233-4455-6677-8899-aabbccddeeff"}
-    payload = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode()
-    token = json.dumps([{}, {"REMOTE_GPU_CLAIMS": [[], {"gpu": "header." + payload + ".sig"}]}])
-    assert len(verified_device(token, "abc", b"one", 1)) == 64
-    assert verified_device(token, "abc", b"one", 1) != verified_device(token, "abc", b"two", 1)
-    assert verified_device(token, "other", b"one", 1) is None
-    assert verified_device(token, "abc", b"one", 2) is None
+    assert len(verified_device(claims, "abc", b"one", 1)) == 64
+    assert verified_device(claims, "abc", b"one", 1) != verified_device(claims, "abc", b"two", 1)
+    assert verified_device(claims, "other", b"one", 1) is None
+    assert verified_device(claims, "abc", b"one", 2) is None
 
     def device(ueid, **kwargs):
         claims.pop("x-nvidia-gpu-uuid", None)
         claims["ueid"] = ueid
-        encoded = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode()
-        evidence = json.dumps([{}, {"REMOTE_GPU_CLAIMS": [[], {"gpu": "header."+encoded+".sig"}]}])
-        return verified_device(evidence, "abc", b"one", 1, **kwargs)
+        return verified_device(claims, "abc", b"one", 1, **kwargs)
     assert device("123") is None
     assert device("123", open_pilot=True) != device("456", open_pilot=True)
     assert device("123", open_pilot=True) == device("0123", open_pilot=True)

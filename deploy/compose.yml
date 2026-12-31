@@ -81,7 +81,8 @@ services:
     depends_on: [gateway, registry]
     networks: [internal]
   caddy:
-    image: caddy:2.10.2
+    build: { context: ./caddy }
+    image: kitani-subnet-caddy:${TAG:-latest}
     restart: unless-stopped
     ports: ["80:80", "443:443"]
     environment: { SUBNET_DOMAIN: "${SUBNET_DOMAIN:-subnet.kitani.ai}", PROVIDER_DOMAIN: "${PROVIDER_DOMAIN:-provider.kitani.ai}", API_HOST_IP: "${API_HOST_IP:?set API_HOST_IP}" }

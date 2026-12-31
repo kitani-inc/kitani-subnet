@@ -10,7 +10,7 @@ permissions:
 jobs:
   gateway:
     runs-on: ubuntu-latest
-    container: oven/bun:1.4.2
+    container: oven/bun:1.4.5@sha256:3aa040e5445efa09d75bb428a64ba50db13e2b3ac9b6b0c7f145615f62b2ee18
     services:
       postgres:
         image: postgres:17-bookworm
@@ -29,7 +29,7 @@ jobs:
       run:
         working-directory: gateway
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - run: bun install --frozen-lockfile
       - run: bun run typecheck
       - run: bun test

@@ -1,3 +1,4 @@
+import { runMigration } from '../src/lib/database';
 import { hardwareKey } from '../src/load-test';
 import { capacityIdentitySamples } from '../src/reward-identity';
 import { countVersionSamples } from '../src/version-weights';
@@ -48,7 +49,7 @@ test('only fresh positive miner pool quotes on SN132 in burn mode are accepted',
 const sql = testDatabase();
 beforeAll(async () => {
   await initializeTestDatabase(sql);
-  await sql.unsafe(await Bun.file(new URL('../schema/105-rewards.sql', import.meta.url)).text());
+  await runMigration(sql, await Bun.file(new URL('../schema/105-rewards.sql', import.meta.url)).text());
   // Use the same column types and settlement ordering as the shared API database.
   await sql.unsafe(`
     DROP TRIGGER IF EXISTS subnet_job_settlement ON jobs;
@@ -67,7 +68,7 @@ beforeAll(async () => {
     INSERT INTO deposits VALUES('first','buyer',1000,'usd','paid','2026-11-01T00:00:00Z',0);
     INSERT INTO paypal_orders VALUES('first','capture',800);
   `);
-  await sql.unsafe(await Bun.file(new URL('../../deploy/reward-funding.sql', import.meta.url)).text());
+  await runMigration(sql, await Bun.file(new URL('../../deploy/reward-funding.sql', import.meta.url)).text());
 });
 afterAll(async () => {
   await sql.unsafe(

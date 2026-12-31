@@ -1,0 +1,18 @@
+[Unit]
+Description=Check deployed Kitani package versions against OSV
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/kitani-security
+DynamicUser=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+TimeoutStartSec=4min
+ExecStart=/usr/bin/python3 -IB security-check.py --snapshot deployed.json

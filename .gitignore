@@ -7,3 +7,5 @@ gateway/api2/
 
 provider/public/portal-ui.js
 provider/public/portal.css
+
+*.egg-info/

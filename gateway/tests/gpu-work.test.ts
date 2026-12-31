@@ -67,7 +67,7 @@ test('verifies the independent full-product roots and samples every claimed prod
   expect(await h.completed).toEqual({ nonce: h.nonce, products: 2, status: 'verified', elapsedMs: 3070, batch: 32 });
   h.receive(last);
   expect(h.results).toHaveLength(1);
-});
+}, 60_000); // CPU reconstruction of the full independent fixture on shared runners.
 
 test('rejects out-of-order, repeated, malformed, oversized and corrupt openings, giving zero partial credit', () => {
   const row = rowFrame(0, 0);

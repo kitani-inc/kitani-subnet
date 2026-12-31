@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import re
+import subprocess
 import os
 import uuid
 
@@ -34,15 +37,24 @@ def tdx_quote(data: bytes, tsm_root: str = TSM) -> bytes:
 
 def gpu_evidence(nonce_hex: str) -> list:
     """Collect NVIDIA CC evidence for every GPU, bound to `nonce_hex` (first 32 bytes of report_data)."""
-    from nv_attestation_sdk import attestation
-    client = attestation.Attestation()
-    client.set_name("kitani-miner")
-    client.set_nonce(nonce_hex)
-    client.add_verifier(attestation.Devices.GPU, attestation.Environment.LOCAL, "", "")
-    evidence = client.get_evidence()
-    if not evidence:
-        raise RuntimeError("no GPU evidence (is CC mode on?)")
-    return evidence
+    if not re.fullmatch(r"[0-9a-f]{64}", nonce_hex):
+        raise ValueError("invalid GPU challenge")
+    response = subprocess.run(
+        ["nvattest", "collect-evidence", "--device=gpu", "--gpu-evidence-source=nvml",
+         "--format=json", f"--nonce={nonce_hex}"],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        timeout=20, check=True,
+    )
+    report = json.loads(response.stdout)
+    devices = report.get("evidences")
+    if report.get("result_code") != 0 or not isinstance(devices, list) or not devices:
+        raise RuntimeError("NVIDIA NVAT could not collect GPU evidence")
+    output = []
+    for device in devices:
+        if device.get("nonce", "").lower() != nonce_hex:
+            raise ValueError("unexpected GPU challenge")
+        output.append({k: device[k] for k in ("arch", "certificate", "evidence")})
+    return output
 
 
 def attestation_frame(nonce: str, session_key: str, with_gpu: bool = True) -> dict:

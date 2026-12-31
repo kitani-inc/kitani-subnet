@@ -9,8 +9,8 @@ dependencies = [
   "websockets==17.4",
 ]
 [project.optional-dependencies]
-gpu = ["nv-attestation-sdk==2.7.3"]
-gpu-work = ["torch==2.12.0; sys_platform == 'linux'", "numpy==2.5.4; sys_platform == 'linux'"]
+gpu = []  # NVAT is now installed as a system package.
+gpu-work = ["torch==2.14.0; sys_platform == 'linux'", "numpy==2.5.4; sys_platform == 'linux'"]
 test = ["pytest"]
 [project.scripts]
 kitani-miner = "kitani_miner.main:main"

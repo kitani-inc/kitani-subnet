@@ -1,3 +1,4 @@
+import { runMigration } from './migration';
 import {SQL} from 'bun';
 import {test,expect} from 'bun:test';
 import {randomBytes,randomUUID} from 'node:crypto';
@@ -12,7 +13,7 @@ import {encodeAddress} from '@polkadot/util-crypto';
 test('mobile KYC pairs once, requires desktop consent and expires with the parent session',async()=>{
   const sql=new SQL(process.env.TEST_DATABASE_URL!);
   for(const schema of ['gateway/schema/100-subnet','gateway/schema/101-subnet-zdr','provider/schema/103-provider','gateway/schema/104-coldkey-zdr','provider/schema/104-provider-coldkeys','provider/schema/105-sumsub','provider/schema/108-kyc-sessions','provider/schema/110-kyc-handoffs','provider/schema/111-fraud-events'])
-    await sql.unsafe(readFileSync(join(import.meta.dir,'../..',schema+'.sql'),'utf8'));
+    await runMigration(sql, readFileSync(join(import.meta.dir,'../..',schema+'.sql'),'utf8'));
   const coldkey=encodeAddress(randomBytes(32),42),id=randomUUID(), desktop=randomBytes(32).toString('base64url');
   const actor={coldkey,message:randomUUID(),signature:'fixture'};
   const binding=sha256hex(actor.message);

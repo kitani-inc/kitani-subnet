@@ -31,7 +31,7 @@ import { OpenDevicePilot } from './open-device-pilot';
 import { deviceClaimer } from './device-claims';
 import { DatabaseZdrPolicy, readOwnerSnapshot } from './zdr';
 import { join } from 'node:path';
-import { database } from './lib/database';
+import { runMigration, database } from './lib/database';
 import { loadConfig } from './config';
 import { ContextLimits } from './context';
 import { Attestor } from './attestation';
@@ -60,14 +60,14 @@ const sql = database(dbUrl.toString(), {
   ...(config.databaseCa ? { tls: { ca: config.databaseCa, rejectUnauthorized: true as const } } : {}) });
 // Production logins may not create tables: then the owner applies schema/100-subnet.sql once and
 // the gateway only checks the tables are there.
-try { await sql.unsafe(await Bun.file(join(import.meta.dir, '../schema/100-subnet.sql')).text()); }
+try { await runMigration(sql, await Bun.file(join(import.meta.dir, '../schema/100-subnet.sql')).text()); }
 catch (e: any) {
   if (e?.errno !== '42501') throw e;
   try { await sql`SELECT 1 FROM subnet_served, subnet_checks, subnet_epochs, subnet_verifications LIMIT 0`; }
   catch { throw new Error('subnet tables missing and this database login cannot create them: apply gateway/schema/100-subnet.sql as the owner'); }
 }
 
-try {await sql.unsafe(await Bun.file(join(import.meta.dir,'../schema/101-subnet-zdr.sql')).text());}
+try {await runMigration(sql, await Bun.file(join(import.meta.dir,'../schema/101-subnet-zdr.sql')).text());}
 catch(e:any){
   if(e?.errno!=='42501')throw e;
   await sql`SELECT hotkey FROM subnet_zdr_providers LIMIT 0`;
@@ -78,7 +78,7 @@ await sql`SELECT capacity_identity_eligible FROM subnet_checks LIMIT 0`;
 try { await sql`SELECT check_id,restore_vesting FROM subnet_verifier_reviews LIMIT 0`; }
 catch (e: any) {
   if (e?.errno !== '42P01') throw e;
-  try { await sql.unsafe(await Bun.file(join(import.meta.dir, '../schema/111-verifier-reviews.sql')).text()); }
+  try { await runMigration(sql, await Bun.file(join(import.meta.dir, '../schema/111-verifier-reviews.sql')).text()); }
   catch (cause) { throw new Error('Apply gateway/schema/111-verifier-reviews.sql before running this gateway', {cause}); }
 }
 const [identityTrigger] = await sql`SELECT 1 FROM pg_trigger WHERE tgrelid='subnet_checks'::regclass
@@ -164,7 +164,7 @@ const fingerprints = loadFingerprints(process.env.KITANI_SUBNET_FINGERPRINTS ?? 
 const retake = referenceRetake();
 if (retake) console.info(JSON.stringify({ event: 'reference_retake', pairs: retake.pairs, after: new Date(retake.after).toISOString(), pinned_hotkeys: retake.hotkeys?.size ?? 0 }));
 let references: References | null = new References(sql, retake);
-try { await sql.unsafe(await Bun.file(join(import.meta.dir, '../schema/102-subnet-references.sql')).text()); }
+try { await runMigration(sql, await Bun.file(join(import.meta.dir, '../schema/102-subnet-references.sql')).text()); }
 catch (e: any) { if (e?.errno !== '42501') throw e; }
 try { await references.load(fingerprints); }
 catch (e) { console.error('subnet_references unavailable (apply schema/102-subnet-references.sql); GPU-class references off', e); references = null; }
@@ -339,7 +339,7 @@ const hwConfig = hardwareConfig(process.env);
 let hardware: { onRegistered: (key:string)=>void; config: NonNullable<typeof hwConfig>; store: HardwareStore; checker: Awaited<ReturnType<typeof loadChecker>> } | undefined;
 let hardwareTick: (() => Promise<void>) | undefined;
 if (hwConfig) {
-  try { await sql.unsafe(await Bun.file(join(import.meta.dir, '../schema/106-hardware.sql')).text()); }
+  try { await runMigration(sql, await Bun.file(join(import.meta.dir, '../schema/106-hardware.sql')).text()); }
   catch (e: any) {
     if (e?.errno !== '42501') throw e;
     await sql`SELECT 1 FROM subnet_hardware_hosts, subnet_gpu_claims, subnet_hardware_results LIMIT 0`;

@@ -5,7 +5,6 @@ description = "Kitani subnet attestation verifier: Intel TDX quotes (dcap-qvl) a
 requires-python = ">=3.12"
 dependencies = [
   "dcap-qvl==0.7.1",
-  "nv-attestation-sdk==2.7.3",
   "fastapi==0.165.0",
   "uvicorn==0.55.0",
 ]

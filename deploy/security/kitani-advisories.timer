@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily Kitani release dependency review
+
+[Timer]
+OnCalendar=*-*-* 06:42:00 UTC
+Persistent=yes
+RandomizedDelaySec=10min
+
+[Install]
+WantedBy=timers.target

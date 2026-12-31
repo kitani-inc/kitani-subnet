@@ -10,7 +10,7 @@ Run it on the API host (or anywhere that reaches that Postgres) as the API's dat
 | `gateway` | `gateway/Dockerfile` | 8090 (internal) | HTTP API + miner websocket. Applies `schema/100-subnet.sql` (additive) at start. |
 | `attest` | `attest/Dockerfile` | 8091 (internal) | TDX (dcap-qvl, Intel PCS) + NVIDIA NRAS. Needs outbound HTTPS. |
 | `registry` | `validator/Dockerfile` | 8092 (internal) | Metagraph view; fails closed if stale > 10 min. |
-| `caddy` | `caddy:2.10.2` | 80/443 | TLS for `SUBNET_DOMAIN`, streaming without buffering, `/metrics` blocked. |
+| `caddy` | `caddy:2.11.9 (rebuilt with Alpine updates)` | 80/443 | TLS for `SUBNET_DOMAIN`, streaming without buffering, `/metrics` blocked. |
 
 ## First deploy
 
@@ -349,3 +349,9 @@ read-only bearer secret. Never point it at customer routing or a miner endpoint.
 Without these settings only the third-peer review is available. The review
 cannot vote. Inspect spot_audit for independent_reference or third_peer
 and review_vs_peer scores and check qwen38_review_conflict events.
+
+## Security checks
+
+The daily GitHub workflow and the checks on changes query OSV using public dependency names and versions. Image checks verify the Trivy download and fail on fixable high or critical findings. Keep the runner isolated from wallets, private prompts and production secrets. An unavailable scanner must block release. Inspect failures before updating the locks, wheel hashes or image digests. The proxy uses a pinned Go builder and patched dependency versions.
+
+For an additional daily check of the deployed versions, generate a snapshot in each release checkout with `python3 ci/security-check.py --export /path/to/release.json`. Combine the API and subnet JSON lists into a single list, preserving all distinct entries. Install the combined list as `/opt/kitani-security/deployed.json` and the checker as `/opt/kitani-security/security-check.py`. Keep the directory and files root owned with read access for the unprivileged scanner. Refresh the snapshot at each release. Install the two units under `deploy/security` into `/etc/systemd/system`, reload systemd and enable the timer with `systemctl enable --now kitani-advisories.timer`. Monitor failures with `journalctl -u kitani-advisories.service`. This job reports findings and never updates services automatically.
