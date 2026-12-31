@@ -228,6 +228,14 @@ export function minerEffort(value: unknown, model?: unknown): string | undefined
   if (['off', 'false', 'disabled', 'disable', '0', 'no'].includes(effort)) effort = 'none';
   else if (['on', 'true', 'enabled', 'enable', '1', 'yes'].includes(effort)) effort = 'medium';
   if (!MINER_EFFORTS.has(effort)) return undefined;
+  // The pinned Qwen3.8 template accepts only low, medium and xhigh.
+  // Omission preserves thinking-off. Round high down to avoid increasing the budget.
+  if (model === 'qwen/qwen3.8-27b-uncensored') {
+    if (effort === 'none') return undefined;
+    if (effort === 'minimal') return 'low';
+    if (effort === 'high') return 'medium';
+    if (effort === 'max') return 'xhigh';
+  }
   return typeof model === 'string' && QWEN4_MODELS.has(model) ? QWEN4_EFFORT[effort] : effort;
 }
 

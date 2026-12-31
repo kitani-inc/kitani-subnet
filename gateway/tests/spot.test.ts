@@ -816,3 +816,19 @@ test('Qwen3.8 rotation spreads repeated pairings without introducing ineligible 
   }
   a.close();
 });
+
+test('Qwen3.8 uses supported effort levels for dispatch and verification', () => {
+  const model = 'qwen/qwen3.8-27b-uncensored';
+  for (const [value,expected] of Object.entries({
+    minimal:'low',low:'low',medium:'medium',high:'medium',' HIGH ':'medium',xhigh:'xhigh',max:'xhigh'
+  })) {
+    const request = minerRequest({model,reasoning_effort:value},64);
+    expect(request).toHaveProperty('reasoning_effort',expected);
+    expect(minerRequest(greedy(request),64)).toHaveProperty('reasoning_effort',expected);
+    expect(request.logprobs).toBe(true);
+  }
+  for (const value of ['none','disabled',false,null,undefined,'invalid']) {
+    expect(minerRequest({model,reasoning_effort:value},64)).not.toHaveProperty('reasoning_effort');
+  }
+  expect(minerEffort('high','z-ai/glm-5.3-flash-uncensored')).toBe('high');
+});
