@@ -1,3 +1,4 @@
+import { ApiError } from './lib/errors';
 import { AdmissionComparison } from './admission-comparison';
 import { rejectionDetail, type Detail } from './rejection-audit';
 import type { RecoveryTicket } from './qualification-controller';
@@ -99,11 +100,13 @@ interface Session {
   draining?: boolean; ordinaryStarts?: number;
   essayAudit?: { controller: AbortController; pauseRouting: boolean };
   spotReplay?: AbortController;
+  visionProbe?: AbortSignal;
   spotEviction?: true;
   observers?: Set<{meter: PassivePair; active: () => number; stop: (reason:string)=>void; signal: AbortSignal}>;
   nextStreamHold?: number;
   hello?: Hello; attestedAt?: number; verdict?: Verdict; servingSince?: number;
-  models: Map<string, { visionUntil?:number; nextVision?:number; max: number; active: number; verified: boolean; freeWork?: Set<() => void>; holding?: boolean; starts?: number; customerStarts?: number }>;
+  models: Map<string, { visionUntil?:number; nextVision?:number; yieldVision?:()=>void;
+    visionControlSent?:boolean; max: number; active: number; verified: boolean; freeWork?: Set<() => void>; holding?: boolean; starts?: number; customerStarts?: number }>;
 }
 
 /**
@@ -478,54 +481,103 @@ export class Hub {
 
   visionReady(hotkey:string,model:string) {
     const s=this.byHotkey.get(hotkey), slot=s?.models.get(model);
-    return s?.state==='serving'&&!s.draining&&!!slot?.verified&&(slot.visionUntil??0)>Date.now();
+    return s?.state==='serving' && !s.draining && !!slot?.verified &&
+      !isBlockedMiner(hotkey,s.owner) && (slot.visionUntil??0)>this.now();
   }
+
   private visionActive=0;
+  private visionAvailable(s:Session) {
+    return s.state==='serving' && !s.draining && !s.spotReplay && !s.essayAudit &&
+      ![...s.models.values()].some(m=>m.holding);
+  }
+
   async probeVision(){
+    if(this.visionActive>=2)return;
+    // Oldest due first. Busy slots on this session are fine, but never queue
+    // behind a full model, interrupt a spot replay, or overlap a held audit.
+    const now=this.now();
+    let due: {key:string; s:Session; model:string; at:number} | undefined;
     for(const [key,s] of this.byHotkey){
-      if(this.visionActive>=2)return;
-      if(s.state!=='serving'||s.draining||s.essayAudit||!this.spotIdle(s)||isBlockedMiner(key,s.owner))continue;
+      if(s.visionProbe || !this.visionAvailable(s) || isBlockedMiner(key,s.owner))continue;
       for(const [model,slot] of s.models){
-        if(!slot.verified||!grids.has(model)||(slot.nextVision??0)>Date.now())continue;
-        this.visionActive++;
-        slot.nextVision=Date.now()+15*60_000;
-        const glm=model==='z-ai/glm-5.3-flash-uncensored';
-        const signal=AbortSignal.timeout(glm?60000:25000);
-        let passed=0,reason='interrupted';
-        const current=()=>this.byHotkey.get(key)===s&&s.state==='serving'&&slot.verified&&
-          !s.draining&&!s.essayAudit&&this.spotIdle(s)&&!signal.aborted;
-        try{
-          for(const challenge of challenges()){
-            reason='interrupted';
-            if(!current())throw Error();
-            // The pinned GLM template starts in <think> and treats "none" as max.
-            // Limit only synthetic generation. Never accept reasoning as the answer.
-            const input={model,messages:challenge.messages,temperature:0,reasoning_effort:glm?'low':'none'};
-            const patches=await prepareImages(input);
-            if(!current())throw Error();
-            reason='stream_failed';
-            const chunks=await this.collectFrom(s,minerRequest(input,glm?256:32),Infinity,signal);
-            const failure=visionFailure(chunks,challenge.answer,patches);
-            reason=failure??'interrupted';
-            if(failure||!current())throw Error();
-            passed++;
-          }
-          if(passed!==3)throw Error();
-          slot.visionUntil=Date.now()+65*60_000;
-          slot.nextVision=Date.now()+60*60_000;
-          reason='pass';
-        }catch(e){
-          slot.visionUntil=0;
-          if(signal.aborted)reason='timeout';
-          else if(e instanceof Error&&/^miner_error:upstream_[45][0-9]{2}$/.test(e.message))
-            reason=e.message.slice('miner_error:'.length);
-        }
-        finally{
-          this.visionActive--;
-          console.info(JSON.stringify({event:'vision_check',model,hotkey:key,passed,reason}));
-        }
-        return;
+        const at=slot.nextVision ?? s.servingSince ?? 0;
+        if(!slot.verified || !grids.has(model) || slot.active>=slot.max || at>now)continue;
+        if(!due || at<due.at)due={key,s,model,at};
       }
+    }
+    if(!due)return;
+    const {key,s,model}=due;
+    const slot=s.models.get(model)!;
+    const glm=model==='z-ai/glm-5.3-flash-uncensored';
+    const signal=AbortSignal.timeout(glm?60000:25000);
+    const current=()=>this.byHotkey.get(key)===s && s.models.get(model)===slot &&
+      slot.verified && !signal.aborted && !isBlockedMiner(key,s.owner) && this.visionAvailable(s);
+    const available=()=>current() && slot.active<slot.max;
+    this.visionActive++;
+    s.visionProbe=signal;
+    let passed=0, reason='interrupted', detail:Detail|undefined;
+    let synthetic: Frame | undefined, textControl: string | undefined;
+    try{
+      for(const challenge of challenges()){
+        if(!available())return;
+        // The pinned GLM template starts in <think> and treats "none" as max.
+        const input={model,messages:challenge.messages,temperature:0,reasoning_effort:glm?'low':'none'};
+        const patches=await prepareImages(input);
+        if(!available())return;
+        // Synthetic work uses a real, reclaimable slot. No customer routing,
+        // accounting or qualification credit is attached to this stream.
+        synthetic=minerRequest(input,glm?256:32);
+        const chunks=await this.collectFrom(s,synthetic,Infinity,signal,{free:available});
+        const failure=visionFailure(chunks,challenge.answer,patches);
+        if(failure){reason=failure;return;}
+        passed++;
+      }
+      if(passed===3 && current()){
+        const finished=this.now();
+        slot.visionUntil=finished+65*60_000;
+        slot.nextVision=finished+45*60_000;
+        reason='pass';
+      }
+    }catch(e){
+      // Only gateway-side errors have these exact names. Wire errors always
+      // carry the miner_error: prefix, even if a miner claims preemption.
+      const message=e instanceof Error ? e.message : '';
+      if(/^miner_error:upstream_400(:context_length)?$/.test(message)){
+        reason='upstream_400';
+        const report=(e as {rejection?: Detail}).rejection;
+        detail=rejectionDetail(report?.reason,report?.parameter);
+        // Remove the image from this synthetic request only. A text response
+        // helps diagnose the rejection but is never evidence of vision support.
+        slot.visionUntil=0;
+        if(synthetic && !slot.visionControlSent && available() && this.spotIdle(s)){
+          slot.visionControlSent=true;
+          const messages=synthetic.messages.map((m:Frame)=>({...m,
+            content:m.content.filter((part:Frame)=>part.type==='text')}));
+          try{
+            const chunks=await this.collectFrom(s,{...synthetic,messages},1,signal,{free:available});
+            textControl=chunks.some(c=>chunkPositions(c).length>0)?'generated':'inconclusive';
+          }catch(control){
+            textControl=clientRejection(control)?'rejected':'inconclusive';
+          }
+        }
+      }else if(/^miner_error:upstream_[45][0-9]{2}$/.test(message)){
+        reason=message.slice('miner_error:'.length);
+      }else if(!(e instanceof ApiError && e.status===429) &&
+          !['free_preempted','miner_busy','free_capacity_unavailable','gateway_send'].includes(message)){
+        reason='stream_failed';
+      }
+    }finally{
+      if(signal.aborted && reason!=='upstream_400')reason='timeout';
+      if(reason==='interrupted'){
+        // A local interruption cannot create, refresh or extend a lease.
+        slot.nextVision=this.now()+60_000;
+      }else if(reason!=='pass'){
+        slot.visionUntil=0;
+        slot.nextVision=this.now()+15*60_000;
+      }
+      delete s.visionProbe;
+      this.visionActive--;
+      console.info(JSON.stringify({event:'vision_check',model,hotkey:key,passed,reason,detail,textControl}));
     }
   }
   hotkeys() { return [...this.byHotkey.values()].filter(s => s.state === 'serving').map(s => s.hello!.hotkey); }
@@ -1081,6 +1133,9 @@ export class Hub {
     }
     const spotReplay = s.spotReplay !== undefined && s.spotReplay.signal === signal;
     if (!spotReplay) s.spotReplay?.abort('other_work_started');
+    // Internal liveness checks and paid requests can reclaim the probe's
+    // slot. Do not displace a customer or let a probe cause a liveness miss.
+    if (!free && !capacityProbe && slot.active === slot.max) slot.yieldVision?.();
     if (priority === 'paid' && slot.active === slot.max) slot.freeWork?.values().next().value?.();
     if (slot.active >= slot.max - (capacityProbe === true ? 1 : 0)) throw new Error('miner_busy');
     // A customer already selected before the hold, or a scheduled integrity check, gets priority.
@@ -1108,12 +1163,19 @@ export class Hub {
     const onAbort = () => { cancel(); st.done = true; st.error ??= 'cancelled'; st.wake?.(); };
     // Free work is interruptible. Deliver cancel before the new paid serve frame on the same socket.
     let released = false;
+    const vision = !!signal && s.visionProbe === signal;
     const preempt = () => {
       if (released) return;
       released = true; slot.active--; slot.freeWork?.delete(preempt);
+      if (vision) {
+        delete slot.yieldVision;
+        // A completed response (including a rejection) still has to be graded.
+        if (st.done) return;
+      }
       st.chunks.length = 0; st.sizes.length = 0; st.error = 'free_preempted'; onAbort();
     };
     if (free) (slot.freeWork ??= new Set()).add(preempt);
+    if (vision) slot.yieldVision = preempt;
     const abort = spotReplay ? preempt : onAbort;
     signal?.addEventListener('abort', abort, { once: true });
     const timeout = this.o.requestTimeoutMs ?? 120_000;
@@ -1203,6 +1265,7 @@ export class Hub {
       signal?.removeEventListener('abort', abort);
       clearTimeout(st.idle); clearTimeout(deadline);
       if (!st.done) cancel();  // consumer stopped early
+      if (slot.yieldVision === preempt) delete slot.yieldVision;
       this.streams.delete(id); slot.freeWork?.delete(preempt); if (!released) slot.active--; this.reportDrain(s);
     }
   }
