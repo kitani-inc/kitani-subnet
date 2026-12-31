@@ -26,6 +26,8 @@ const norm = (value: unknown) => {
 };
 const registryUnavailable = () => new HttpError(503, 'The SN132 ownership registry is unavailable. Please retry shortly.');
 export const managementVersion = 'coldkey-v1';
+const transparencyStatement = "I am compliant with California's AI transparency laws.";
+
 export type OperatorSession = {coldkey: string; message: string; signature: string};
 
 export async function signedOperatorAgreement(sql: SQL, coldkey: string): Promise<boolean> {
@@ -60,7 +62,7 @@ export function createOperator(deps: Deps) {
   async function challenge(raw: unknown) {
     const coldkey = norm(raw);
     const message = [new URL(deps.baseUrl).origin, 'Sign in to manage Kitani SN132 ZDR hotkeys.',
-      'Coldkey: ' + coldkey, 'Nonce: ' + randomBytes(24).toString('base64url'), 'Valid for 5 minutes. No transaction is authorized.'].join('\n');
+      transparencyStatement, 'Coldkey: ' + coldkey, 'Nonce: ' + randomBytes(24).toString('base64url'), 'Valid for 5 minutes. No transaction is authorized.'].join('\n');
     await deps.sql`INSERT INTO provider_operator_challenges(digest,coldkey,expires_at)
       VALUES(${sha256hex(message)},${coldkey},now() + interval '5 minutes')`;
     return {message};
@@ -70,6 +72,8 @@ export function createOperator(deps: Deps) {
     const coldkey = norm(body?.coldkey), message = body?.message, signature = body?.signature;
     if (typeof message !== 'string' || message.length > 1024 || typeof signature !== 'string' || signature.length > 132)
       throw new HttpError(400, 'Invalid wallet proof.');
+    if (body.transparencyConfirmed !== true || !message.split('\n').includes(transparencyStatement))
+      throw new HttpError(400, 'Confirm California AI transparency compliance and sign a fresh message.');
     const digest = sha256hex(message);
     const [issued] = await deps.sql`SELECT 1 FROM provider_operator_challenges WHERE digest=${digest} AND coldkey=${coldkey} AND expires_at>now()`;
     if (!issued || !(await verifyHotkeySignature(coldkey, message, signature))) throw new HttpError(403, 'Invalid or expired wallet proof.');

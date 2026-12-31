@@ -66,7 +66,7 @@ async function proof(key = coldPair) {
   const coldkey = encodeAddress(key.publicKey,42);
   const {message} = await (await post('/api/operator/challenge',{coldkey},origin)).json();
   const signature = u8aToHex(sr25519Sign(new TextEncoder().encode(message),key));
-  return {coldkey, message, signature};
+  return {coldkey, message, signature, transparencyConfirmed:true};
 }
 async function operatorCookie(key = coldPair) {
   const r = await post('/api/operator/session',await proof(key),origin);
@@ -129,14 +129,27 @@ test('signed agreement survives reload; direct ID upload retired and private dat
   expect(JSON.stringify(acct)).not.toContain('Example GmbH');
 });
 
+test('coldkey sign-in requires the signed transparency statement and an explicit confirmation', async () => {
+  const payload = await proof();
+  const statement = "I am compliant with California's AI transparency laws.";
+  expect(payload.message.split('\n')).toContain(statement);
+  for (const transparencyConfirmed of [undefined, false, 'true', 1]) {
+    const r = await post('/api/operator/session', {...payload,transparencyConfirmed},origin);
+    expect(r.status).toBe(400);
+    expect(r.headers.get('set-cookie')).toBeNull();
+  }
+  expect((await post('/api/operator/session', {...payload,message:payload.message.replace(statement,'')},origin)).status).toBe(400);
+  expect((await post('/api/operator/session', payload,origin)).status).toBe(200);
+});
+
 test('a signature by another key or over another message is refused', async () => {
   const other = sr25519PairFromSeed(randomBytes(32));
   const {message} = await proof();
   const bad = u8aToHex(sr25519Sign(new TextEncoder().encode(message), other));
-  expect((await post('/api/operator/session', {coldkey, message, signature: bad},origin)).status).toBe(403);
+  expect((await post('/api/operator/session', {coldkey, message, signature: bad, transparencyConfirmed:true},origin)).status).toBe(403);
   const forged = message+'tampered';
   const sig = u8aToHex(sr25519Sign(new TextEncoder().encode(forged), pair));
-  expect((await post('/api/operator/session', {coldkey, message:forged, signature:sig},origin)).status).toBe(403);
+  expect((await post('/api/operator/session', {coldkey, message:forged, signature:sig, transparencyConfirmed:true},origin)).status).toBe(403);
   expect((await signedApplication({ accept: false })).status).toBe(400);
 });
 
